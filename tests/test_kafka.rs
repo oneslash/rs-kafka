@@ -11,21 +11,25 @@ extern crate lazy_static;
 #[cfg(feature = "integration_tests")]
 mod integration {
     use std::collections::HashMap;
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     use std::path::PathBuf;
 
     use tracing::debug;
 
-    use kafkang::client::{
-        Compression, GroupOffsetStorage, KafkaClient, SaslConfig, SecurityConfig, TlsConnector,
-    };
+    use kafkang::client::{Compression, GroupOffsetStorage, KafkaClient, SaslConfig};
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    use kafkang::client::{SecurityConfig, TlsBackend, TlsConnector, TlsConnectorBuilder};
 
     mod client;
     mod consumer_producer;
     mod sasl;
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     mod tls;
 
     pub const LOCAL_KAFKA_BOOTSTRAP_HOST_PLAINTEXT: &str = "localhost:9092";
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub const LOCAL_KAFKA_BOOTSTRAP_HOST_TLS: &str = "localhost:9094";
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub const LOCAL_KAFKA_BOOTSTRAP_HOST_TLS_IP: &str = "127.0.0.1:9094";
     pub const LOCAL_KAFKA_BOOTSTRAP_HOST_SASL_PLAINTEXT: &str = "localhost:9096";
 
@@ -37,6 +41,8 @@ mod integration {
 
     // env vars
     const KAFKA_CLIENT_SECURE: &str = "KAFKA_CLIENT_SECURE";
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    const KAFKA_CLIENT_TLS_BACKEND: &str = "KAFKA_CLIENT_TLS_BACKEND";
     const KAFKA_CLIENT_COMPRESSION: &str = "KAFKA_CLIENT_COMPRESSION";
 
     lazy_static! {
@@ -64,24 +70,49 @@ mod integration {
     pub(crate) fn bootstrap_host() -> &'static str {
         match secure_mode().as_str() {
             "" => LOCAL_KAFKA_BOOTSTRAP_HOST_PLAINTEXT,
+            #[cfg(any(feature = "rustls", feature = "openssl"))]
             "tls" | "mtls" => LOCAL_KAFKA_BOOTSTRAP_HOST_TLS,
             "sasl_plaintext" => LOCAL_KAFKA_BOOTSTRAP_HOST_SASL_PLAINTEXT,
             other => panic!("Unsupported KAFKA_CLIENT_SECURE={other:?}"),
         }
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    pub(crate) fn tls_backend() -> TlsBackend {
+        match std::env::var(KAFKA_CLIENT_TLS_BACKEND)
+            .unwrap_or_default()
+            .as_str()
+        {
+            "" => TlsBackend::default(),
+            #[cfg(feature = "rustls")]
+            "rustls" => TlsBackend::Rustls,
+            #[cfg(feature = "openssl")]
+            "openssl" => TlsBackend::OpenSsl,
+            other => panic!("Unsupported or disabled KAFKA_CLIENT_TLS_BACKEND={other:?}"),
+        }
+    }
+
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    pub(crate) fn tls_connector_builder() -> TlsConnectorBuilder {
+        TlsConnector::builder().with_backend(tls_backend())
+    }
+
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub(crate) fn tls_fixture_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls")
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub(crate) fn ca_cert_path() -> PathBuf {
         tls_fixture_dir().join("ca.crt.pem")
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub(crate) fn client_cert_path() -> PathBuf {
         tls_fixture_dir().join("client.crt.pem")
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub(crate) fn client_key_path() -> PathBuf {
         tls_fixture_dir().join("client.key.pem")
     }
@@ -98,11 +129,14 @@ mod integration {
     pub(crate) fn new_kafka_client() -> KafkaClient {
         let hosts = vec![bootstrap_host().to_owned()];
 
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
         let mut client = if let Some(security_config) = new_security_config() {
             KafkaClient::new_secure(hosts, security_config)
         } else {
             KafkaClient::new(hosts)
         };
+        #[cfg(not(any(feature = "rustls", feature = "openssl")))]
+        let mut client = KafkaClient::new(hosts);
 
         if secure_mode() == "sasl_plaintext" {
             client.set_sasl_config(Some(SaslConfig::plain("kafkang", "kafkang-secret")));
@@ -119,6 +153,7 @@ mod integration {
         client
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub(crate) fn new_security_config() -> Option<SecurityConfig> {
         match secure_mode().as_str() {
             "" => None,
@@ -129,8 +164,9 @@ mod integration {
         }
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     fn tls_security_config() -> SecurityConfig {
-        let connector = TlsConnector::builder()
+        let connector = tls_connector_builder()
             .add_ca_certs_pem_file(ca_cert_path())
             .unwrap()
             .build()
@@ -139,8 +175,9 @@ mod integration {
         SecurityConfig::new(connector)
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     fn mtls_security_config() -> SecurityConfig {
-        let connector = TlsConnector::builder()
+        let connector = tls_connector_builder()
             .add_ca_certs_pem_file(ca_cert_path())
             .unwrap()
             .with_client_auth_pem_files(client_cert_path(), client_key_path())

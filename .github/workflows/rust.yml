@@ -44,13 +44,25 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features
+        run: |
+          cargo clippy --all-targets --all-features
+          cargo clippy --all-targets
+          cargo clippy --all-targets --no-default-features --features openssl
+          cargo clippy --all-targets --no-default-features
+          cargo clippy --all-targets --no-default-features --features integration_tests
+          cargo clippy --all-targets --no-default-features --features integration_tests,openssl
 
       - name: Unit tests
-        run: cargo test --lib --all-features
+        run: |
+          cargo test --lib --all-features
+          cargo test --lib
+          cargo test --lib --no-default-features --features openssl
+          cargo test --lib --no-default-features
 
       - name: Doc tests
-        run: cargo test --doc --all-features
+        run: |
+          cargo test --doc --all-features
+          cargo test --doc --no-default-features --features openssl
 
       - name: Generate documentation
         run: cargo doc --no-deps --all-features
@@ -285,8 +297,9 @@ jobs:
           run_suite() {
             local compression="$1"
             local secure="$2"
-            echo "::group::Integration tests (COMPRESSION=${compression}, SECURE=${secure:-plaintext})"
-            KAFKA_CLIENT_COMPRESSION="$compression" KAFKA_CLIENT_SECURE="$secure" \
+            local tls_backend="${3:-}"
+            echo "::group::Integration tests (COMPRESSION=${compression}, SECURE=${secure:-plaintext}${tls_backend:+, TLS_BACKEND=${tls_backend}})"
+            KAFKA_CLIENT_COMPRESSION="$compression" KAFKA_CLIENT_SECURE="$secure" KAFKA_CLIENT_TLS_BACKEND="$tls_backend" \
               cargo test --test test_kafka --all-features -- --test-threads=1
             echo "::endgroup::"
           }
@@ -295,7 +308,8 @@ jobs:
           if [[ "$FULL_MATRIX" == "true" ]]; then
             run_suite GZIP ""
             run_suite SNAPPY ""
-            run_suite NONE tls
+            run_suite NONE tls rustls
+            run_suite NONE tls openssl
             run_suite NONE sasl_plaintext
           fi
 

@@ -2,7 +2,7 @@
 
 use std::{io, result, sync::Arc};
 
-#[cfg(feature = "security")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -13,7 +13,7 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
 
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     #[error(transparent)]
     Tls(#[from] TlsError),
 
@@ -89,7 +89,7 @@ pub enum Error {
     UnsetGroupId,
 }
 
-#[cfg(feature = "security")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 #[derive(Debug, Error)]
 pub enum TlsError {
     #[error(

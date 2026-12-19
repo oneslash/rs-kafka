@@ -1,6 +1,6 @@
 # Migrating TLS from OpenSSL to rustls
 
-This crate’s TLS support (`feature = "security"`) used to be implemented with OpenSSL (`openssl` / `openssl-sys`). It is now implemented with `rustls`, and the OpenSSL dependency has been removed from this repository.
+This crate’s TLS support (`feature = "security"`) used to be implemented exclusively with OpenSSL (`openssl` / `openssl-sys`) and exposed `openssl::ssl::SslConnector` directly. It now uses `rustls` by default through a backend-agnostic `TlsConnector` API. If you still want to use OpenSSL as the TLS backend, you can opt in with `default-features = false, features = ["snappy", "gzip", "openssl"]` while using the same `TlsConnector` API shown below.
 
 This guide shows how to migrate existing OpenSSL-based client setup code to the new rustls-based API while keeping the rest of your Kafka usage the same.
 
@@ -147,5 +147,5 @@ If you previously matched on `kafkang::Error::Ssl(..)`, update your code to hand
 
 ## Common migration gotchas
 
-- **Broker certificate must have SANs**: rustls/webpki requires the broker certificate to contain a Subject Alternative Name for the hostname you verify (for example `DNS:localhost`). Certificates that rely only on the legacy Common Name field will fail hostname verification.
+- **Broker certificate must have SANs (when using `rustls` or OpenSSL 4.x)**: `rustls`/webpki (and OpenSSL 4.x) requires the broker certificate to contain a Subject Alternative Name for the hostname you verify (for example `DNS:localhost`). Certificates that rely only on the legacy Common Name field will fail hostname verification, whereas OpenSSL 3.x and older still accept them.
 - **Wrong-host / wrong-CA errors are now surfaced**: the client now returns the last connection/TLS error when metadata fetch fails across all hosts, rather than only returning a generic “no host reachable”.

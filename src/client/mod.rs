@@ -24,8 +24,8 @@ pub use crate::protocol::produce::ProducerTimestamp;
 #[cfg(not(feature = "producer_timestamp"))]
 use crate::protocol::produce::ProducerTimestamp;
 
-#[cfg(feature = "security")]
-pub use self::tls::{SecurityConfig, TlsConnector, TlsConnectorBuilder};
+#[cfg(any(feature = "rustls", feature = "openssl"))]
+pub use self::tls::{SecurityConfig, TlsBackend, TlsConnector, TlsConnectorBuilder};
 
 use crate::codecs::{FromByte, ToByte};
 use crate::error::{Error, KafkaCode, Result};
@@ -36,7 +36,7 @@ use crate::client_internals::KafkaClientInternals;
 pub mod metadata;
 mod network;
 mod state;
-#[cfg(feature = "security")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 mod tls;
 
 pub mod sasl;
@@ -449,8 +449,8 @@ impl KafkaClient {
     ///
     /// fn main() {
     ///     // Default TLS connector:
-    ///     // - trusts native OS root CAs (when available)
-    ///     // - falls back to the Mozilla root set (webpki-roots) if native roots are unavailable
+    ///     // - uses `rustls` by default (or `openssl` when built with only the `openssl` feature)
+    ///     // - trusts system/default root CAs (with a `webpki-roots` fallback on `rustls`)
     ///     let connector = TlsConnector::default();
     ///
     ///     // For private CAs, append a PEM bundle:
@@ -472,7 +472,7 @@ impl KafkaClient {
     /// See also `KafkaClient::load_metadatata_all` and
     /// `KafkaClient::load_metadata` methods, the creates
     /// [Kafka's documentation](https://kafka.apache.org/documentation.html#security_ssl).
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     #[must_use]
     pub fn new_secure(hosts: Vec<String>, security: SecurityConfig) -> KafkaClient {
         KafkaClient {

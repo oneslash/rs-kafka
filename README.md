@@ -6,7 +6,7 @@ This project is a fork of the original kafka-rust project; because it was not we
 
 This project has new features such as:
 
-- Rustls instead of OpenSSL
+- Configurable TLS backend: Rustls (default) or OpenSSL
 - Supports only maintained versions of Kafka
 - Rust 2024
 
@@ -37,12 +37,28 @@ This crate targets the Rust 2024 edition and requires Rust **1.85.0 or newer** (
 
 ## TLS (SSL)
 
-TLS support is enabled by default via the `security` feature and is implemented using `rustls` (no OpenSSL dependency in default builds).
+TLS support is enabled by default via the `security` feature, which uses `rustls` (no OpenSSL dependency in default builds). You can switch between `rustls` and `openssl` using Cargo features while keeping the same client code:
+
+```toml
+# Default: rustls (via `security`)
+[dependencies]
+kafkang = "0.4"
+
+# OpenSSL only (without compiling rustls)
+[dependencies]
+kafkang = { version = "0.4", default-features = false, features = ["snappy", "gzip", "openssl"] }
+```
+
+If you need a vendored OpenSSL build, add `openssl = { version = "0.10", features = ["vendored"] }` to your manifest so Cargo enables `openssl/vendored` via feature unification.
 
 At a high level:
 
 - Use `KafkaClient::new_secure(..)` and pass a `SecurityConfig`.
-- Construct a `TlsConnector` using `TlsConnector::default()` (native roots, with a bundled-root fallback), or use `TlsConnector::builder()` to append a custom CA bundle and/or configure client authentication (mTLS).
+- Construct a `TlsConnector` using `TlsConnector::default()`, or use `TlsConnector::builder()` to append a custom CA bundle and/or configure client authentication (mTLS).
+- Both `rustls` and `openssl` features are additive. When both are enabled in a dependency graph, `TlsConnector` defaults to `TlsBackend::Rustls`; call `TlsConnector::builder().with_backend(TlsBackend::OpenSsl)` to select OpenSSL explicitly.
+- **Root store differences**:
+  - `rustls` loads native OS root CAs (`rustls-native-certs`) and falls back to `webpki-roots` if none are available.
+  - `openssl` uses OpenSSL's default verify paths (`OPENSSLDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and does not read the macOS Keychain or Windows Certificate Store automatically (`with_webpki_roots_fallback` applies only to `rustls`).
 - Migration guide for older OpenSSL-based code: `docs/migration-openssl-to-rustls.md`.
 
 ## SASL authentication

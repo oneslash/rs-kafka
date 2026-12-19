@@ -2,7 +2,7 @@ fn main() {
     example::main();
 }
 
-#[cfg(feature = "security")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 mod example {
     use kafkang;
     use tracing::info;
@@ -10,7 +10,9 @@ mod example {
     use std::env;
     use std::process;
 
-    use self::kafkang::client::{FetchOffset, KafkaClient, SecurityConfig, TlsConnector};
+    use self::kafkang::client::{
+        FetchOffset, KafkaClient, SecurityConfig, TlsBackend, TlsConnector,
+    };
 
     pub fn main() {
         tracing_subscriber::fmt::init();
@@ -24,7 +26,7 @@ mod example {
             }
         };
 
-        let mut builder = TlsConnector::builder();
+        let mut builder = TlsConnector::builder().with_backend(cfg.tls_backend);
         if let (Some(ccert), Some(ckey)) = (cfg.client_cert, cfg.client_key) {
             info!("loading cert-file={}, key-file={}", ccert, ckey);
 
@@ -38,6 +40,7 @@ mod example {
         }
 
         let connector = builder.build().unwrap();
+        info!("using TLS backend={:?}", connector.backend());
 
         // ~ instantiate KafkaClient with the configured TLS setup
         let mut client = KafkaClient::new_secure(
@@ -92,6 +95,7 @@ mod example {
         client_key: Option<String>,
         ca_cert: Option<String>,
         verify_hostname: bool,
+        tls_backend: TlsBackend,
     }
 
     impl Config {
@@ -111,6 +115,12 @@ mod example {
                 "client-key",
                 "Specify key for the client certificate",
                 "FILE",
+            );
+            opts.optopt(
+                "",
+                "tls-backend",
+                "Specify TLS backend (rustls or openssl)",
+                "BACKEND",
             );
             opts.optflag(
                 "",
@@ -142,23 +152,37 @@ mod example {
                 return Err("Invalid --brokers specified!".to_owned());
             }
 
+            let tls_backend = match m.opt_str("tls-backend").as_deref() {
+                None => TlsBackend::default(),
+                #[cfg(feature = "rustls")]
+                Some("rustls") => TlsBackend::Rustls,
+                #[cfg(feature = "openssl")]
+                Some("openssl") => TlsBackend::OpenSsl,
+                Some(other) => {
+                    return Err(format!("Unsupported or disabled --tls-backend={other:?}"));
+                }
+            };
+
             Ok(Config {
                 brokers,
                 client_cert: m.opt_str("client-cert"),
                 client_key: m.opt_str("client-key"),
                 ca_cert: m.opt_str("ca-cert"),
                 verify_hostname: !m.opt_present("no-hostname-verification"),
+                tls_backend,
             })
         }
     }
 }
 
-#[cfg(not(feature = "security"))]
+#[cfg(not(any(feature = "rustls", feature = "openssl")))]
 mod example {
     use std::process;
 
     pub fn main() {
-        println!("example relevant only with the \"security\" feature enabled!");
+        println!(
+            "example relevant only with the \"security\", \"rustls\", or \"openssl\" feature enabled!"
+        );
         process::exit(1);
     }
 }
