@@ -1,6 +1,6 @@
 [package]
 name = "kafkang"
-version = "0.3.0"
+version = "0.3.1"
 authors = ["Sardorbek Pulatov <sardo@hey.com>"]
 categories = ["api-bindings"]
 documentation = "https://docs.rs/kafkang/"

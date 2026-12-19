@@ -24,7 +24,7 @@ expect the version number to grow quickly).
 
 ```toml
 [dependencies]
-kafkang = "0.3.0"
+kafkang = "0.3.1"
 ```
 
 To build **kafkang** the usual `cargo build` should suffice. The crate
