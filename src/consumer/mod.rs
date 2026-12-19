@@ -231,23 +231,20 @@ impl Consumer {
                 continue;
             }
 
-            if !other_err
-                && !stale_metadata
-                && !out_of_range.is_empty()
-                && !reset_offsets
-                && let Some(reset_offset) = self.config.auto_offset_reset
-            {
-                reset_offsets = true;
-                if let Some(tp) = retry_tp {
-                    self.state.retry_partitions.push_front(tp);
+            if !other_err && !stale_metadata && !out_of_range.is_empty() && !reset_offsets {
+                if let Some(reset_offset) = self.config.auto_offset_reset {
+                    reset_offsets = true;
+                    if let Some(tp) = retry_tp {
+                        self.state.retry_partitions.push_front(tp);
+                    }
+                    debug!(
+                        "poll: resetting {} out-of-range partition(s) using {:?}",
+                        out_of_range.len(),
+                        reset_offset
+                    );
+                    self.reset_partition_offsets(&out_of_range, reset_offset)?;
+                    continue;
                 }
-                debug!(
-                    "poll: resetting {} out-of-range partition(s) using {:?}",
-                    out_of_range.len(),
-                    reset_offset
-                );
-                self.reset_partition_offsets(&out_of_range, reset_offset)?;
-                continue;
             }
 
             return self.process_fetch_responses(n, resps);

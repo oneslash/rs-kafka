@@ -16,7 +16,7 @@ description = "Rust client for Apache Kafka"
 byteorder = "1.5"
 crc = "3.4"
 fnv = "1.0.7"
-twox-hash = "2.1.2"
+twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash32"] }
 
 flate2 = { version = "1.0", optional = true }
 rustls = { version = "0.23", optional = true }
@@ -29,8 +29,7 @@ webpki-roots = { version = "1.0.4", optional = true }
 
 [dev-dependencies]
 getopts = "0.2.24"
-tracing-subscriber = "0.3"
-time = "0.3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 rand = "0.8.5"
 lazy_static = "1.5"
 anyhow = "1.0"
