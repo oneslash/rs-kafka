@@ -67,11 +67,11 @@ impl Config {
     #[cfg(not(feature = "security"))]
     fn new_conn(&self, id: u32, host: &str) -> Result<KafkaConnection> {
         let mut conn = KafkaConnection::new(id, host, self.rw_timeout)?;
+        // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43),
+        // so we can validate SASL API versions before starting SASL authentication.
+        conn.negotiate_api_versions(id as i32, &self.client_id, self.sasl.is_some())?;
         if let Some(sasl) = self.sasl.as_ref() {
-            conn.authenticate_sasl(id as i32, &self.client_id, sasl)?;
-            conn.negotiate_api_versions((id as i32).wrapping_add(2), &self.client_id, true)?;
-        } else {
-            conn.negotiate_api_versions(id as i32, &self.client_id, false)?;
+            conn.authenticate_sasl((id as i32).wrapping_add(1), &self.client_id, sasl)?;
         }
         debug!("Established: {:?}", conn);
         Ok(conn)
@@ -80,11 +80,11 @@ impl Config {
     #[cfg(feature = "security")]
     fn new_conn(&self, id: u32, host: &str) -> Result<KafkaConnection> {
         let mut conn = KafkaConnection::new(id, host, self.rw_timeout, self.security.as_ref())?;
+        // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43),
+        // so we can validate SASL API versions before starting SASL authentication.
+        conn.negotiate_api_versions(id as i32, &self.client_id, self.sasl.is_some())?;
         if let Some(sasl) = self.sasl.as_ref() {
-            conn.authenticate_sasl(id as i32, &self.client_id, sasl)?;
-            conn.negotiate_api_versions((id as i32).wrapping_add(2), &self.client_id, true)?;
-        } else {
-            conn.negotiate_api_versions(id as i32, &self.client_id, false)?;
+            conn.authenticate_sasl((id as i32).wrapping_add(1), &self.client_id, sasl)?;
         }
         debug!("Established: {:?}", conn);
         Ok(conn)
@@ -429,31 +429,24 @@ impl KafkaConnection {
     }
 
     pub fn read_exact_alloc(&mut self, size: usize) -> Result<Vec<u8>> {
-        // Grow incrementally rather than pre-allocating `size` upfront so an
-        // untrusted or corrupt length prefix (up to `i32::MAX`) cannot trigger
-        // a multi-gigabyte allocation before bytes actually arrive.
+        // `take(size).read_to_end()` grows incrementally as bytes arrive (so an
+        // untrusted or corrupt length prefix cannot trigger a multi-GiB upfront
+        // allocation) and retries `ErrorKind::Interrupted` automatically.
         const INITIAL_CAP: usize = 64 * 1024;
-        const CHUNK_SIZE: usize = 16 * 1024;
 
         let mut buffer = Vec::with_capacity(size.min(INITIAL_CAP));
-        let mut chunk = [0u8; CHUNK_SIZE];
-        let mut remaining = size;
-
-        while remaining > 0 {
-            let to_read = remaining.min(chunk.len());
-            let read_res = self.stream.read(&mut chunk[..to_read]);
-            #[cfg(feature = "security")]
-            let n = read_res.map_err(KafkaConnection::map_tls_io_error)?;
-            #[cfg(not(feature = "security"))]
-            let n = read_res?;
-            if n == 0 {
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                )));
-            }
-            buffer.extend_from_slice(&chunk[..n]);
-            remaining -= n;
+        let read_res = (&mut self.stream)
+            .take(size as u64)
+            .read_to_end(&mut buffer);
+        #[cfg(feature = "security")]
+        let n = read_res.map_err(KafkaConnection::map_tls_io_error)?;
+        #[cfg(not(feature = "security"))]
+        let n = read_res?;
+        if n < size {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            )));
         }
         trace!("Read {} bytes from: {:?}", buffer.len(), self);
         Ok(buffer)

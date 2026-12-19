@@ -167,6 +167,20 @@ impl Consumer {
 
         loop {
             let retry_tp = self.state.retry_partitions.pop_front();
+
+            if self.has_missing_leader(retry_tp.as_ref()) {
+                if let Some(tp) = retry_tp {
+                    self.state.retry_partitions.push_front(tp);
+                }
+                if !refreshed_metadata {
+                    refreshed_metadata = true;
+                    debug!("poll: refreshing metadata for leaderless partition(s)");
+                    self.refresh_assigned_metadata()?;
+                    continue;
+                }
+                return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+            }
+
             let (n, resps) = self.fetch_messages_for(retry_tp.as_ref());
             let resps = match resps {
                 Ok(resps) => resps,
@@ -212,19 +226,17 @@ impl Consumer {
                 if let Some(tp) = retry_tp {
                     self.state.retry_partitions.push_front(tp);
                 }
-                let topics: Vec<String> = self
-                    .state
-                    .assignments
-                    .as_slice()
-                    .iter()
-                    .map(|a| a.topic().to_owned())
-                    .collect();
                 debug!("poll: refreshing metadata after stale leader error");
-                self.client.load_metadata(&topics)?;
+                self.refresh_assigned_metadata()?;
                 continue;
             }
 
-            if !other_err && !stale_metadata && !out_of_range.is_empty() && !reset_offsets {
+            if !other_err
+                && !stale_metadata
+                && !out_of_range.is_empty()
+                && !reset_offsets
+                && let Some(reset_offset) = self.config.auto_offset_reset
+            {
                 reset_offsets = true;
                 if let Some(tp) = retry_tp {
                     self.state.retry_partitions.push_front(tp);
@@ -232,9 +244,9 @@ impl Consumer {
                 debug!(
                     "poll: resetting {} out-of-range partition(s) using {:?}",
                     out_of_range.len(),
-                    self.config.fallback_offset
+                    reset_offset
                 );
-                self.reset_partition_offsets(&out_of_range)?;
+                self.reset_partition_offsets(&out_of_range, reset_offset)?;
                 continue;
             }
 
@@ -242,7 +254,38 @@ impl Consumer {
         }
     }
 
-    fn reset_partition_offsets(&mut self, tps: &[TopicPartition]) -> Result<()> {
+    fn has_missing_leader(&self, retry_tp: Option<&TopicPartition>) -> bool {
+        let topics = self.client.topics();
+        let has_leader = |tp: &TopicPartition| {
+            let topic = self.state.topic_name(tp.topic_ref);
+            topics
+                .partitions(topic)
+                .and_then(|ps| ps.partition(tp.partition))
+                .is_some_and(|p| p.is_available())
+        };
+        if let Some(tp) = retry_tp {
+            !has_leader(tp)
+        } else {
+            self.state.fetch_offsets.keys().any(|tp| !has_leader(tp))
+        }
+    }
+
+    fn refresh_assigned_metadata(&mut self) -> Result<()> {
+        let topics: Vec<String> = self
+            .state
+            .assignments
+            .as_slice()
+            .iter()
+            .map(|a| a.topic().to_owned())
+            .collect();
+        self.client.load_metadata_no_auto_create(&topics)
+    }
+
+    fn reset_partition_offsets(
+        &mut self,
+        tps: &[TopicPartition],
+        reset_offset: FetchOffset,
+    ) -> Result<()> {
         let mut topics: Vec<String> = Vec::new();
         for tp in tps {
             let name = self.state.topic_name(tp.topic_ref);
@@ -251,11 +294,7 @@ impl Consumer {
             }
         }
         let topic_refs: Vec<&str> = topics.iter().map(String::as_str).collect();
-        let offsets = state::load_partition_offsets(
-            &mut self.client,
-            &topic_refs,
-            self.config.fallback_offset,
-        )?;
+        let offsets = state::load_partition_offsets(&mut self.client, &topic_refs, reset_offset)?;
         let mut latest_cache = None;
         let default_max_bytes = self.client.fetch_max_bytes_per_partition();
 
@@ -264,9 +303,7 @@ impl Consumer {
             let Some(&raw_offset) = offsets.get(topic).and_then(|ps| ps.get(&tp.partition)) else {
                 return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
             };
-            let new_offset = if raw_offset == -1
-                && matches!(self.config.fallback_offset, FetchOffset::ByTime(_))
-            {
+            let new_offset = if raw_offset == -1 && matches!(reset_offset, FetchOffset::ByTime(_)) {
                 if latest_cache.is_none() {
                     latest_cache = Some(state::load_partition_offsets(
                         &mut self.client,
@@ -291,6 +328,10 @@ impl Consumer {
                 fetch_state.offset = new_offset;
                 fetch_state.max_bytes = default_max_bytes;
             }
+            // Clear stale consumed_offsets so lower offsets after a backward
+            // reset (e.g. topic recreation/truncation) can be consumed and
+            // committed instead of being ignored by `consume_message`.
+            self.state.consumed_offsets.remove(tp);
         }
         Ok(())
     }
@@ -964,6 +1005,7 @@ mod tests {
         let config = config::Config {
             group: String::new(),
             fallback_offset: FetchOffset::Earliest,
+            auto_offset_reset: Some(FetchOffset::Earliest),
             retry_max_bytes_limit: 0,
         };
 
@@ -1091,31 +1133,14 @@ mod tests {
     }
 
     #[test]
-    fn poll_auto_resets_offset_on_offset_out_of_range() {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
+    fn poll_auto_resets_offset_and_clears_consumed_offsets_on_offset_out_of_range() {
+        use std::net::TcpListener;
         use std::thread;
 
-        fn read_frame(stream: &mut TcpStream) -> Option<(i16, i32)> {
-            let mut len_buf = [0u8; 4];
-            if stream.read_exact(&mut len_buf).is_err() {
-                return None;
-            }
-            let len = i32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            stream.read_exact(&mut body).ok()?;
-            Some((
-                i16::from_be_bytes([body[0], body[1]]),
-                i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
-            ))
-        }
-
-        fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
-            stream
-                .write_all(&(payload.len() as i32).to_be_bytes())
-                .unwrap();
-            stream.write_all(payload).unwrap();
-        }
+        use crate::test_support::{
+            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            read_frame, write_frame,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1124,83 +1149,28 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut fetch_calls = 0usize;
-            while let Some((api_key, corr)) = read_frame(&mut stream) {
-                let mut buf = Vec::new();
-                corr.encode(&mut buf).unwrap();
-                match api_key {
-                    18 => {
-                        // ApiVersions v2
-                        (0i16).encode(&mut buf).unwrap();
-                        let keys: &[(i16, i16, i16)] = &[
-                            (0, 0, 8),
-                            (1, 0, 11),
-                            (2, 0, 5),
-                            (3, 0, 8),
-                            (8, 0, 7),
-                            (9, 0, 5),
-                            (10, 0, 2),
-                            (18, 0, 2),
-                        ];
-                        (keys.len() as i32).encode(&mut buf).unwrap();
-                        for &(k, min, max) in keys {
-                            k.encode(&mut buf).unwrap();
-                            min.encode(&mut buf).unwrap();
-                            max.encode(&mut buf).unwrap();
-                        }
-                        (0i32).encode(&mut buf).unwrap();
-                    }
-                    3 => {
-                        // Metadata v8
-                        (0i32).encode(&mut buf).unwrap(); // throttle
-                        (1i32).encode(&mut buf).unwrap(); // brokers
-                        (1i32).encode(&mut buf).unwrap();
-                        "127.0.0.1".encode(&mut buf).unwrap();
-                        port.encode(&mut buf).unwrap();
-                        "".encode(&mut buf).unwrap();
-                        "cluster".encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap(); // controller
-                        (1i32).encode(&mut buf).unwrap(); // topics
-                        (0i16).encode(&mut buf).unwrap();
-                        TOPIC.encode(&mut buf).unwrap();
-                        (0i8).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap(); // partitions
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                    }
-                    2 => {
-                        // ListOffsets v5 -> earliest offset = 50
-                        (0i32).encode(&mut buf).unwrap(); // throttle
-                        (1i32).encode(&mut buf).unwrap(); // topics
-                        TOPIC.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap(); // partitions
-                        (0i32).encode(&mut buf).unwrap(); // partition 0
-                        (0i16).encode(&mut buf).unwrap(); // error_code
-                        (0i64).encode(&mut buf).unwrap(); // timestamp
-                        (50i64).encode(&mut buf).unwrap(); // offset
-                        (0i32).encode(&mut buf).unwrap(); // leader_epoch
-                    }
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => encode_single_partition_metadata_v8(corr, port, TOPIC, 1),
+                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 5),
                     1 => {
-                        // Fetch v11: first call returns OffsetOutOfRange, second delivers record at 50
                         fetch_calls += 1;
-                        (0i32).encode(&mut buf).unwrap(); // throttle
-                        (0i16).encode(&mut buf).unwrap(); // top-level error
-                        (0i32).encode(&mut buf).unwrap(); // session_id
-                        (1i32).encode(&mut buf).unwrap(); // topics
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
                         TOPIC.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap(); // partitions
+                        (1i32).encode(&mut buf).unwrap();
                         if fetch_calls == 1 {
                             encode_fetch_partition(
                                 &mut buf,
                                 0,
                                 KafkaCode::OffsetOutOfRange as i16,
-                                51,
+                                6,
                                 &[],
                             );
                         } else {
@@ -1209,13 +1179,14 @@ mod tests {
                                 Compression::NONE,
                             )
                             .unwrap();
-                            batch[0..8].copy_from_slice(&50i64.to_be_bytes());
-                            encode_fetch_partition(&mut buf, 0, 0, 51, &batch);
+                            batch[0..8].copy_from_slice(&5i64.to_be_bytes());
+                            encode_fetch_partition(&mut buf, 0, 0, 6, &batch);
                         }
+                        buf
                     }
-                    other => panic!("unexpected api_key {other}"),
-                }
-                write_frame(&mut stream, &buf);
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
             }
             fetch_calls
         });
@@ -1226,47 +1197,102 @@ mod tests {
             .create()
             .unwrap();
 
-        // Simulate stale offset behind log retention.
-        consumer.seek(TOPIC, 0, 0).unwrap();
+        // Simulate a consumer that previously consumed a high offset (e.g. 100)
+        // before the topic was truncated/recreated down to offset 5.
+        consumer.consume_message(TOPIC, 0, 100).unwrap();
+        consumer.seek(TOPIC, 0, 101).unwrap();
 
         let mss = consumer.poll().unwrap();
-        drop(consumer);
-        let fetch_calls = server.join().unwrap();
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
+        for ms in mss.iter() {
+            consumer.consume_messageset(&ms).unwrap();
+        }
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), Some(5));
 
-        assert_eq!(fetch_calls, 2);
         let fetched: Vec<_> = mss
             .iter()
             .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
             .collect();
-        assert_eq!(fetched, vec![(50, b"recovered".to_vec())]);
+        drop(consumer);
+        let fetch_calls = server.join().unwrap();
+
+        assert_eq!(fetch_calls, 2);
+        assert_eq!(fetched, vec![(5, b"recovered".to_vec())]);
     }
 
     #[test]
-    fn poll_refreshes_metadata_after_not_leader_for_partition() {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
+    fn poll_returns_offset_out_of_range_when_auto_reset_disabled() {
+        use std::net::TcpListener;
         use std::thread;
 
-        fn read_frame(stream: &mut TcpStream) -> Option<(i16, i32)> {
-            let mut len_buf = [0u8; 4];
-            if stream.read_exact(&mut len_buf).is_err() {
-                return None;
-            }
-            let len = i32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            stream.read_exact(&mut body).ok()?;
-            Some((
-                i16::from_be_bytes([body[0], body[1]]),
-                i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
-            ))
-        }
+        use crate::test_support::{
+            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            read_frame, write_frame,
+        };
 
-        fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
-            stream
-                .write_all(&(payload.len() as i32).to_be_bytes())
-                .unwrap();
-            stream.write_all(payload).unwrap();
-        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut fetch_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => encode_single_partition_metadata_v8(corr, port, TOPIC, 1),
+                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 50),
+                    1 => {
+                        fetch_calls += 1;
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        TOPIC.encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        encode_fetch_partition(
+                            &mut buf,
+                            0,
+                            KafkaCode::OffsetOutOfRange as i16,
+                            51,
+                            &[],
+                        );
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            fetch_calls
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .with_auto_offset_reset(None)
+            .create()
+            .unwrap();
+
+        let err = consumer.poll().unwrap_err();
+        drop(consumer);
+        let fetch_calls = server.join().unwrap();
+
+        assert_eq!(fetch_calls, 1);
+        assert_eq!(unwrap_kafka_code(&err), Some(KafkaCode::OffsetOutOfRange));
+    }
+
+    #[test]
+    fn poll_refreshes_metadata_without_auto_create_after_not_leader() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::test_support::{
+            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            read_frame, write_frame,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1276,68 +1302,23 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut metadata_calls = 0usize;
             let mut fetch_calls = 0usize;
-            while let Some((api_key, corr)) = read_frame(&mut stream) {
-                let mut buf = Vec::new();
-                corr.encode(&mut buf).unwrap();
-                match api_key {
-                    18 => {
-                        (0i16).encode(&mut buf).unwrap();
-                        let keys: &[(i16, i16, i16)] = &[
-                            (0, 0, 8),
-                            (1, 0, 11),
-                            (2, 0, 5),
-                            (3, 0, 8),
-                            (8, 0, 7),
-                            (9, 0, 5),
-                            (10, 0, 2),
-                            (18, 0, 2),
-                        ];
-                        (keys.len() as i32).encode(&mut buf).unwrap();
-                        for &(k, min, max) in keys {
-                            k.encode(&mut buf).unwrap();
-                            min.encode(&mut buf).unwrap();
-                            max.encode(&mut buf).unwrap();
-                        }
-                        (0i32).encode(&mut buf).unwrap();
-                    }
+            let mut refresh_auto_create = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
                     3 => {
                         metadata_calls += 1;
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        "127.0.0.1".encode(&mut buf).unwrap();
-                        port.encode(&mut buf).unwrap();
-                        "".encode(&mut buf).unwrap();
-                        "cluster".encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        TOPIC.encode(&mut buf).unwrap();
-                        (0i8).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
+                        if metadata_calls == 2 {
+                            refresh_auto_create = Some(req.body[req.body.len() - 3]);
+                        }
+                        encode_single_partition_metadata_v8(corr, port, TOPIC, 1)
                     }
-                    2 => {
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        TOPIC.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i64).encode(&mut buf).unwrap();
-                        (0i64).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                    }
+                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 0),
                     1 => {
                         fetch_calls += 1;
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
                         (0i32).encode(&mut buf).unwrap();
                         (0i16).encode(&mut buf).unwrap();
                         (0i32).encode(&mut buf).unwrap();
@@ -1360,12 +1341,13 @@ mod tests {
                             .unwrap();
                             encode_fetch_partition(&mut buf, 0, 0, 1, &batch);
                         }
+                        buf
                     }
-                    other => panic!("unexpected api_key {other}"),
-                }
-                write_frame(&mut stream, &buf);
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
             }
-            (metadata_calls, fetch_calls)
+            (metadata_calls, fetch_calls, refresh_auto_create)
         });
 
         let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
@@ -1376,14 +1358,82 @@ mod tests {
 
         let mss = consumer.poll().unwrap();
         drop(consumer);
-        let (metadata_calls, fetch_calls) = server.join().unwrap();
+        let (metadata_calls, fetch_calls, refresh_auto_create) = server.join().unwrap();
 
         assert_eq!(metadata_calls, 2);
         assert_eq!(fetch_calls, 2);
+        assert_eq!(refresh_auto_create, Some(0));
         let fetched: Vec<_> = mss
             .iter()
             .flat_map(|ms| ms.messages().iter().map(|m| m.value.to_vec()))
             .collect();
         assert_eq!(fetched, vec![b"after-leader-change".to_vec()]);
+    }
+
+    #[test]
+    fn poll_returns_leader_not_available_when_refresh_leaves_partition_leaderless() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::test_support::{
+            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            read_frame, write_frame,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        // Startup has leader 1; refresh during election returns leader -1.
+                        let leader = if metadata_calls == 1 { 1 } else { -1 };
+                        encode_single_partition_metadata_v8(corr, port, TOPIC, leader)
+                    }
+                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 0),
+                    1 => {
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        TOPIC.encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        encode_fetch_partition(
+                            &mut buf,
+                            0,
+                            KafkaCode::NotLeaderForPartition as i16,
+                            1,
+                            &[],
+                        );
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            metadata_calls
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+
+        let err = consumer.poll().unwrap_err();
+        drop(consumer);
+        let metadata_calls = server.join().unwrap();
+
+        assert_eq!(metadata_calls, 2);
+        assert!(matches!(err, Error::Kafka(KafkaCode::LeaderNotAvailable)));
     }
 }

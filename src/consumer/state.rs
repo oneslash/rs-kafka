@@ -156,14 +156,23 @@ fn determine_partitions<'a>(
     })?;
 
     let ps = if req_partitions.is_empty() {
-        // ~ no partitions configured ... use all available (with an assigned leader)
-        let ps = avail_partitions.available_ids();
-        if ps.is_empty() {
-            return Err(Error::Kafka(if avail_partitions.is_empty() {
-                KafkaCode::UnknownTopicOrPartition
-            } else {
-                KafkaCode::LeaderNotAvailable
-            }));
+        // ~ no partitions configured ... subscribe to all partitions, requiring
+        // every partition to have an assigned leader rather than silently
+        // dropping leaderless partitions for the lifetime of the consumer.
+        if avail_partitions.is_empty() {
+            return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+        }
+        let mut ps: Vec<i32> = Vec::with_capacity(avail_partitions.len());
+        for part in &avail_partitions {
+            if !part.is_available() {
+                debug!(
+                    "determine_partitions: partition has no leader: \"{}:{}\"",
+                    topic,
+                    part.id()
+                );
+                return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+            }
+            ps.push(part.id());
         }
         ps
     } else {
@@ -587,5 +596,72 @@ mod tests {
             err,
             Error::Kafka(KafkaCode::UnknownTopicOrPartition)
         ));
+    }
+
+    #[test]
+    fn determine_partitions_rejects_leaderless_partition_on_whole_topic() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::ToByte;
+        use crate::test_support::{encode_api_versions_v2, read_frame, write_frame};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => {
+                        // Two partitions: p0 has leader 1, p1 is leaderless (-1).
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        "127.0.0.1".encode(&mut buf).unwrap();
+                        port.encode(&mut buf).unwrap();
+                        "".encode(&mut buf).unwrap();
+                        "cluster".encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        "t1".encode(&mut buf).unwrap();
+                        (0i8).encode(&mut buf).unwrap();
+                        (2i32).encode(&mut buf).unwrap();
+                        for (pid, leader) in [(0i32, 1i32), (1i32, -1i32)] {
+                            (0i16).encode(&mut buf).unwrap();
+                            pid.encode(&mut buf).unwrap();
+                            leader.encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                        }
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let mut client = KafkaClient::new(vec![addr.to_string()]);
+        client.load_metadata_all().unwrap();
+        drop(client.topics());
+        let assignments = assignment::from_map(HashMap::from([("t1".to_owned(), vec![])]));
+        let err = determine_partitions(&assignments.as_slice()[0], &client.topics())
+            .err()
+            .unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        assert!(matches!(err, Error::Kafka(KafkaCode::LeaderNotAvailable)));
     }
 }

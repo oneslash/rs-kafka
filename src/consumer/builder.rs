@@ -15,6 +15,12 @@ use crate::client::SecurityConfig;
 #[cfg(not(feature = "security"))]
 type SecurityConfig = ();
 
+#[derive(Debug, Copy, Clone)]
+enum AutoOffsetReset {
+    Default,
+    Explicit(Option<FetchOffset>),
+}
+
 /// A Kafka Consumer builder easing the process of setting up various
 /// configuration settings.
 #[derive(Debug)]
@@ -24,6 +30,7 @@ pub struct Builder {
     group: String,
     assignments: HashMap<String, Vec<i32>>,
     fallback_offset: FetchOffset,
+    auto_offset_reset: AutoOffsetReset,
     fetch_max_wait_time: Duration,
     fetch_min_bytes: i32,
     fetch_max_bytes_per_partition: i32,
@@ -51,6 +58,7 @@ pub fn new(client: Option<KafkaClient>, hosts: Vec<String>) -> Builder {
         group: String::new(),
         assignments: HashMap::new(),
         fallback_offset: DEFAULT_FALLBACK_OFFSET,
+        auto_offset_reset: AutoOffsetReset::Default,
         security_config: None,
         group_offset_storage: client::DEFAULT_GROUP_OFFSET_STORAGE,
         conn_idle_timeout: Duration::from_millis(client::DEFAULT_CONNECTION_IDLE_TIMEOUT_MILLIS),
@@ -134,6 +142,25 @@ impl Builder {
     #[must_use]
     pub fn with_fallback_offset(mut self, fallback_offset: FetchOffset) -> Builder {
         self.fallback_offset = fallback_offset;
+        self
+    }
+
+    /// Configures how `Consumer::poll` handles `KafkaCode::OffsetOutOfRange`
+    /// errors at runtime (for example after log retention passes the current
+    /// fetch offset).
+    ///
+    /// - `Some(offset)` resets the out-of-range partition to `offset` (clearing
+    ///   its cached consumed offset so subsequent commits move to the new
+    ///   position) and retries once.
+    /// - `None` disables automatic reset and returns `OffsetOutOfRange` to the
+    ///   caller.
+    ///
+    /// When not explicitly configured, defaults to `Some(fallback_offset)` for
+    /// `FetchOffset::Earliest` and `FetchOffset::Latest`, and `None` for
+    /// `FetchOffset::ByTime(_)` (to avoid reusing a stale startup timestamp).
+    #[must_use]
+    pub fn with_auto_offset_reset(mut self, policy: Option<FetchOffset>) -> Builder {
+        self.auto_offset_reset = AutoOffsetReset::Explicit(policy);
         self
     }
 
@@ -273,9 +300,17 @@ impl Builder {
             client.load_metadata_all()?;
         }
         // ~ load consumer state
+        let auto_offset_reset = match self.auto_offset_reset {
+            AutoOffsetReset::Explicit(policy) => policy,
+            AutoOffsetReset::Default => match self.fallback_offset {
+                FetchOffset::Earliest | FetchOffset::Latest => Some(self.fallback_offset),
+                FetchOffset::ByTime(_) => None,
+            },
+        };
         let config = Config {
             group: self.group,
             fallback_offset: self.fallback_offset,
+            auto_offset_reset,
             retry_max_bytes_limit: self.retry_max_bytes_limit,
         };
         let state = State::new(&mut client, &config, assignment::from_map(self.assignments))?;

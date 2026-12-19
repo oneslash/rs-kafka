@@ -38,6 +38,8 @@ pub mod consumer;
 pub mod error;
 pub mod producer;
 mod protocol;
+#[cfg(test)]
+mod test_support;
 mod utils;
 
 pub use self::error::{Error, Result};

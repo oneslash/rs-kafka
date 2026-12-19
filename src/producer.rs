@@ -103,8 +103,7 @@ pub trait AsBytes {
     /// Returns `None` for Kafka `null` (no key / tombstone) or `Some(bytes)`
     /// for a present payload (including zero-length payloads).
     fn as_optional_bytes(&self) -> Option<&[u8]> {
-        let bytes = self.as_bytes();
-        if bytes.is_empty() { None } else { Some(bytes) }
+        Some(self.as_bytes())
     }
 }
 
@@ -138,18 +137,10 @@ impl AsBytes for String {
     fn as_bytes(&self) -> &[u8] {
         self.as_ref()
     }
-
-    fn as_optional_bytes(&self) -> Option<&[u8]> {
-        Some(self.as_bytes())
-    }
 }
 impl AsBytes for Vec<u8> {
     fn as_bytes(&self) -> &[u8] {
         self.as_ref()
-    }
-
-    fn as_optional_bytes(&self) -> Option<&[u8]> {
-        Some(self.as_bytes())
     }
 }
 
@@ -157,18 +148,10 @@ impl AsBytes for &[u8] {
     fn as_bytes(&self) -> &[u8] {
         self
     }
-
-    fn as_optional_bytes(&self) -> Option<&[u8]> {
-        Some(self)
-    }
 }
 impl AsBytes for &str {
     fn as_bytes(&self) -> &[u8] {
         str::as_bytes(self)
-    }
-
-    fn as_optional_bytes(&self) -> Option<&[u8]> {
-        Some(str::as_bytes(self))
     }
 }
 
@@ -309,6 +292,12 @@ impl<P> Producer<P> {
         self.state.refresh_partitions(&self.client);
         Ok(())
     }
+
+    fn refresh_topics_metadata(&mut self, topics: &[&str]) -> Result<()> {
+        self.client.load_metadata_no_auto_create(topics)?;
+        self.state.refresh_partitions(&self.client);
+        Ok(())
+    }
 }
 
 impl<P: Partitioner> Producer<P> {
@@ -361,9 +350,10 @@ impl<P: Partitioner> Producer<P> {
             Ok(confirms) => confirms,
             Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)) => {
                 // Topic or partition leader may have appeared or moved since
-                // metadata was last loaded. Refresh once without auto-creating
-                // missing topics, re-resolve partitions, and retry.
-                self.refresh_metadata()?;
+                // metadata was last loaded. Refresh only the batch's topics
+                // without auto-creating missing topics, re-resolve, and retry.
+                let batch_topics = unique_topics(recs.iter().map(|r| r.topic));
+                self.refresh_topics_metadata(&batch_topics)?;
                 resolved = self.resolve_records(recs);
                 self.client.internal_produce_messages(
                     self.config.required_acks,
@@ -389,7 +379,8 @@ impl<P: Partitioner> Producer<P> {
                 "send_all: refreshing metadata and retrying {} stale partition(s)",
                 stale_partitions.len()
             );
-            self.refresh_metadata()?;
+            let stale_topics = unique_topics(stale_partitions.iter().map(|(t, _)| t.as_str()));
+            self.refresh_topics_metadata(&stale_topics)?;
             let retry_msgs: Vec<&client::ProduceMessage<'_, '_>> = resolved
                 .iter()
                 .filter(|m| stale_partitions.contains(&(m.topic.to_owned(), m.partition)))
@@ -430,6 +421,16 @@ impl<P: Partitioner> Producer<P> {
             })
             .collect()
     }
+}
+
+fn unique_topics<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut topics = Vec::new();
+    for topic in iter {
+        if !topics.contains(&topic) {
+            topics.push(topic);
+        }
+    }
+    topics
 }
 
 fn is_stale_metadata_code(code: Option<KafkaCode>) -> bool {
@@ -1010,6 +1011,13 @@ mod default_partitioner_tests {
     fn as_bytes_distinguishes_null_from_empty_payload() {
         use super::AsBytes;
 
+        struct CustomBytes(Vec<u8>);
+        impl AsBytes for CustomBytes {
+            fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
         assert_eq!(().as_optional_bytes(), None);
         assert_eq!(Option::<&[u8]>::None.as_optional_bytes(), None);
         assert_eq!("".as_optional_bytes(), Some(&[][..]));
@@ -1017,37 +1025,19 @@ mod default_partitioner_tests {
         assert_eq!((&[][..]).as_optional_bytes(), Some(&[][..]));
         assert_eq!(Vec::<u8>::new().as_optional_bytes(), Some(&[][..]));
         assert_eq!(Some("").as_optional_bytes(), Some(&[][..]));
+        assert_eq!(CustomBytes(Vec::new()).as_optional_bytes(), Some(&[][..]));
     }
 
     #[test]
     fn producer_send_refreshes_metadata_and_retries_on_not_leader() {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpListener;
         use std::thread;
 
         use crate::codecs::ToByte;
         use crate::error::KafkaCode;
-
-        fn read_frame(stream: &mut TcpStream) -> Option<(i16, i32)> {
-            let mut len_buf = [0u8; 4];
-            if stream.read_exact(&mut len_buf).is_err() {
-                return None;
-            }
-            let len = i32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            stream.read_exact(&mut body).ok()?;
-            Some((
-                i16::from_be_bytes([body[0], body[1]]),
-                i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
-            ))
-        }
-
-        fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
-            stream
-                .write_all(&(payload.len() as i32).to_be_bytes())
-                .unwrap();
-            stream.write_all(payload).unwrap();
-        }
+        use crate::test_support::{
+            encode_api_versions_v2, encode_single_partition_metadata_v8, read_frame, write_frame,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1057,54 +1047,18 @@ mod default_partitioner_tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut metadata_calls = 0usize;
             let mut produce_calls = 0usize;
-            while let Some((api_key, corr)) = read_frame(&mut stream) {
-                let mut buf = Vec::new();
-                corr.encode(&mut buf).unwrap();
-                match api_key {
-                    18 => {
-                        (0i16).encode(&mut buf).unwrap();
-                        let keys: &[(i16, i16, i16)] = &[
-                            (0, 0, 8),
-                            (1, 0, 11),
-                            (2, 0, 5),
-                            (3, 0, 8),
-                            (8, 0, 7),
-                            (9, 0, 5),
-                            (10, 0, 2),
-                            (18, 0, 2),
-                        ];
-                        (keys.len() as i32).encode(&mut buf).unwrap();
-                        for &(k, min, max) in keys {
-                            k.encode(&mut buf).unwrap();
-                            min.encode(&mut buf).unwrap();
-                            max.encode(&mut buf).unwrap();
-                        }
-                        (0i32).encode(&mut buf).unwrap();
-                    }
+            let mut refresh_auto_create = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
                     3 => {
                         metadata_calls += 1;
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        "127.0.0.1".encode(&mut buf).unwrap();
-                        port.encode(&mut buf).unwrap();
-                        "".encode(&mut buf).unwrap();
-                        "cluster".encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        "t1".encode(&mut buf).unwrap();
-                        (0i8).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
+                        if metadata_calls == 2 {
+                            // Last 3 bytes: allow_auto_topic_creation, cluster_auth, topic_auth
+                            refresh_auto_create = Some(req.body[req.body.len() - 3]);
+                        }
+                        encode_single_partition_metadata_v8(corr, port, "t1", 1)
                     }
                     0 => {
                         produce_calls += 1;
@@ -1113,6 +1067,8 @@ mod default_partitioner_tests {
                         } else {
                             0
                         };
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
                         (1i32).encode(&mut buf).unwrap(); // topics
                         "t1".encode(&mut buf).unwrap();
                         (1i32).encode(&mut buf).unwrap(); // partitions
@@ -1124,12 +1080,13 @@ mod default_partitioner_tests {
                         (0i32).encode(&mut buf).unwrap(); // record_errors
                         (-1i16).encode(&mut buf).unwrap(); // error_message null
                         (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
+                        buf
                     }
-                    other => panic!("unexpected api_key {other}"),
-                }
-                write_frame(&mut stream, &buf);
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
             }
-            (metadata_calls, produce_calls)
+            (metadata_calls, produce_calls, refresh_auto_create)
         });
 
         let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
@@ -1140,40 +1097,22 @@ mod default_partitioner_tests {
             .unwrap();
         drop(producer);
 
-        let (metadata_calls, produce_calls) = server.join().unwrap();
+        let (metadata_calls, produce_calls, refresh_auto_create) = server.join().unwrap();
         assert_eq!(metadata_calls, 2);
         assert_eq!(produce_calls, 2);
+        assert_eq!(refresh_auto_create, Some(0));
     }
 
     #[test]
     fn producer_send_returns_codec_error_on_empty_produce_response() {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpListener;
         use std::thread;
 
         use crate::codecs::ToByte;
         use crate::error::Error;
-
-        fn read_frame(stream: &mut TcpStream) -> Option<(i16, i32)> {
-            let mut len_buf = [0u8; 4];
-            if stream.read_exact(&mut len_buf).is_err() {
-                return None;
-            }
-            let len = i32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            stream.read_exact(&mut body).ok()?;
-            Some((
-                i16::from_be_bytes([body[0], body[1]]),
-                i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
-            ))
-        }
-
-        fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
-            stream
-                .write_all(&(payload.len() as i32).to_be_bytes())
-                .unwrap();
-            stream.write_all(payload).unwrap();
-        }
+        use crate::test_support::{
+            encode_api_versions_v2, encode_single_partition_metadata_v8, read_frame, write_frame,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1181,62 +1120,21 @@ mod default_partitioner_tests {
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            while let Some((api_key, corr)) = read_frame(&mut stream) {
-                let mut buf = Vec::new();
-                corr.encode(&mut buf).unwrap();
-                match api_key {
-                    18 => {
-                        (0i16).encode(&mut buf).unwrap();
-                        let keys: &[(i16, i16, i16)] = &[
-                            (0, 0, 8),
-                            (1, 0, 11),
-                            (2, 0, 5),
-                            (3, 0, 8),
-                            (8, 0, 7),
-                            (9, 0, 5),
-                            (10, 0, 2),
-                            (18, 0, 2),
-                        ];
-                        (keys.len() as i32).encode(&mut buf).unwrap();
-                        for &(k, min, max) in keys {
-                            k.encode(&mut buf).unwrap();
-                            min.encode(&mut buf).unwrap();
-                            max.encode(&mut buf).unwrap();
-                        }
-                        (0i32).encode(&mut buf).unwrap();
-                    }
-                    3 => {
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        "127.0.0.1".encode(&mut buf).unwrap();
-                        port.encode(&mut buf).unwrap();
-                        "".encode(&mut buf).unwrap();
-                        "cluster".encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        "t1".encode(&mut buf).unwrap();
-                        (0i8).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                    }
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => encode_single_partition_metadata_v8(corr, port, "t1", 1),
                     0 => {
-                        // Malformed empty ProduceResponse (0 topics).
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
                         (0i32).encode(&mut buf).unwrap();
                         (0i32).encode(&mut buf).unwrap();
+                        buf
                     }
-                    other => panic!("unexpected api_key {other}"),
-                }
-                write_frame(&mut stream, &buf);
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
             }
         });
 

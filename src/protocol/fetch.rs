@@ -313,7 +313,6 @@ impl Response {
                 return Err(err);
             }
         }
-        let mut remaining_decompressed_bytes = max_decompressed_bytes;
         let topics = array_of!(
             r,
             Topic::read(
@@ -321,8 +320,7 @@ impl Response {
                 reqs,
                 validate_crc,
                 api_version,
-                max_decompressed_bytes,
-                &mut remaining_decompressed_bytes,
+                max_decompressed_bytes
             )
         );
         Ok(Response {
@@ -366,20 +364,12 @@ impl<'a> Topic<'a> {
         validate_crc: bool,
         api_version: i16,
         max_decompressed_bytes: usize,
-        remaining_decompressed_bytes: &mut usize,
     ) -> Result<Topic<'a>> {
         let name = r.read_str()?;
         let preqs = reqs.and_then(|reqs| reqs.get(name));
         let partitions = array_of!(
             r,
-            Partition::read(
-                r,
-                preqs,
-                validate_crc,
-                api_version,
-                max_decompressed_bytes,
-                remaining_decompressed_bytes,
-            )
+            Partition::read(r, preqs, validate_crc, api_version, max_decompressed_bytes)
         );
         Ok(Topic {
             topic: name,
@@ -426,7 +416,6 @@ impl<'a> Partition<'a> {
         validate_crc: bool,
         api_version: i16,
         max_decompressed_bytes: usize,
-        remaining_decompressed_bytes: &mut usize,
     ) -> Result<Partition<'a>> {
         let partition = r.read_i32()?;
         let proffs = preqs
@@ -467,13 +456,17 @@ impl<'a> Partition<'a> {
             });
         }
 
+        // Enforce `max_decompressed_bytes` cumulatively across all batches
+        // within this partition (not across unrelated partitions in the same
+        // fetch response).
+        let mut remaining_decompressed_bytes = max_decompressed_bytes;
         let msgset = if api_version >= 4 {
             MessageSet::from_record_set_slice(
                 record_set,
                 proffs,
                 validate_crc,
                 max_decompressed_bytes,
-                remaining_decompressed_bytes,
+                &mut remaining_decompressed_bytes,
             )?
         } else {
             MessageSet::from_slice(
@@ -481,7 +474,7 @@ impl<'a> Partition<'a> {
                 proffs,
                 validate_crc,
                 max_decompressed_bytes,
-                remaining_decompressed_bytes,
+                &mut remaining_decompressed_bytes,
             )?
         };
 
@@ -1249,7 +1242,7 @@ mod tests {
 
     #[cfg(feature = "gzip")]
     #[test]
-    fn test_fetch_response_enforces_decompression_limit_across_partitions() {
+    fn test_fetch_response_applies_decompression_limit_per_partition() {
         let mut req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
         req.add("t1", 0, 0, 1024);
         req.add("t1", 1, 0, 1024);
@@ -1277,13 +1270,10 @@ mod tests {
             batch.as_slice().encode(&mut response).unwrap();
         }
 
-        // Large enough for one partition's decompressed records (~110 bytes),
-        // but too small for two partitions combined (~220 bytes).
-        let err = Response::from_vec(response, Some(&req), true, 150).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::DecompressionLimitExceeded { limit: 150 }
-        ));
+        // Limit of 150 bytes is enough for each partition individually (~110 bytes
+        // each) even though the sum across both partitions (~220 bytes) exceeds 150.
+        let parsed = Response::from_vec(response, Some(&req), true, 150).unwrap();
+        assert_eq!(into_messages(&parsed).len(), 2);
     }
 
     #[cfg(all(feature = "nightly", kafka_rust_nightly))]

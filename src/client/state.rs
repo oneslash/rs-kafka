@@ -287,10 +287,23 @@ impl ClientState {
         // ~ now update partitions
         for t in md.topics {
             if let Some(err_code) = KafkaCode::from_protocol(t.error) {
-                debug!(
-                    "update_metadata: skipping topic '{}' with error {:?}",
-                    t.topic, err_code
-                );
+                match err_code {
+                    KafkaCode::UnknownTopicOrPartition
+                    | KafkaCode::TopicAuthorizationFailed
+                    | KafkaCode::InvalidTopic => {
+                        debug!(
+                            "update_metadata: removing/skipping topic '{}' due to {:?}",
+                            t.topic, err_code
+                        );
+                        topic_partitions.remove(&t.topic);
+                    }
+                    _ => {
+                        debug!(
+                            "update_metadata: skipping topic '{}' with transient error {:?}",
+                            t.topic, err_code
+                        );
+                    }
+                }
                 continue;
             }
             // ~ get a mutable reference to the partitions vector
@@ -776,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_metadata_skips_errored_topics() {
+    fn test_update_metadata_handles_errored_topics() {
         let mut state = ClientState::new();
         state.update_metadata(metadata_response_initial()).unwrap();
 
@@ -791,8 +804,14 @@ mod tests {
                     ..Default::default()
                 },
                 md::TopicMetadata {
-                    error: crate::error::KafkaCode::TopicAuthorizationFailed as i16,
+                    error: crate::error::KafkaCode::LeaderNotAvailable as i16,
                     topic: "tee-one".to_owned(),
+                    partitions: vec![],
+                    ..Default::default()
+                },
+                md::TopicMetadata {
+                    error: crate::error::KafkaCode::TopicAuthorizationFailed as i16,
+                    topic: "tee-two".to_owned(),
                     partitions: vec![],
                     ..Default::default()
                 },
@@ -801,9 +820,12 @@ mod tests {
         };
         state.update_metadata(err_md).unwrap();
 
+        // Non-existent topics are not inserted with 0 partitions.
         assert!(!state.contains_topic("missing-topic"));
-        // Existing known partitions for "tee-one" must not be truncated by an errored entry.
+        // Transient topic errors preserve existing cached partitions.
         assert_eq!(state.partitions_for("tee-one").unwrap().len(), 5);
+        // Deleted/unauthorized topics drop stale cached leaders instead of keeping them.
+        assert!(!state.contains_topic("tee-two"));
     }
 
     #[test]

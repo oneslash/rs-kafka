@@ -288,12 +288,18 @@ fn build_root_store(
     // 2) Native roots (default).
     // 3) webpki-roots fallback if native roots are unavailable.
     if !extra_root_certs.is_empty() {
-        let (_added, invalid) = roots.add_parsable_certificates(extra_root_certs.iter().cloned());
+        let (added, invalid) = roots.add_parsable_certificates(extra_root_certs.iter().cloned());
         if invalid > 0 {
+            warn!(
+                "Ignored {} invalid user-provided CA certificate(s) (added={})",
+                invalid, added
+            );
+        }
+        if added == 0 {
             return Err(crate::Error::Tls(TlsError::CaCertParseFailed(
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("{invalid} CA certificate(s) could not be parsed"),
+                    "no valid CA certificates could be parsed from user-provided PEM",
                 ),
             )));
         }
@@ -546,5 +552,19 @@ mod tests {
             err,
             crate::Error::Tls(TlsError::CaCertParseFailed(_))
         ));
+    }
+
+    #[test]
+    fn tls_connector_builder_allows_bundle_with_valid_and_invalid_certs() {
+        let mut mixed_pem = CA_CERT_PEM.to_vec();
+        mixed_pem
+            .extend_from_slice(b"\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        let _connector = TlsConnector::builder()
+            .with_native_roots(false)
+            .with_webpki_roots_fallback(false)
+            .add_ca_certs_pem(&mixed_pem)
+            .unwrap()
+            .build()
+            .unwrap();
     }
 }

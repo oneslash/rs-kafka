@@ -840,7 +840,7 @@ impl KafkaClient {
     /// client.
     #[inline]
     pub fn load_metadata_all(&mut self) -> Result<()> {
-        let resp = self.fetch_metadata::<&str>(&[])?;
+        let resp = self.fetch_metadata_with_auto_create::<&str>(&[], false)?;
         self.reset_metadata();
         self.state.update_metadata(resp)?;
         Ok(())
@@ -871,7 +871,16 @@ impl KafkaClient {
     /// method call.)
     #[inline]
     pub fn load_metadata<T: AsRef<str>>(&mut self, topics: &[T]) -> Result<()> {
-        let resp = self.fetch_metadata(topics)?;
+        let resp = self.fetch_metadata_with_auto_create(topics, !topics.is_empty())?;
+        self.state.update_metadata(resp)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_metadata_no_auto_create<T: AsRef<str>>(
+        &mut self,
+        topics: &[T],
+    ) -> Result<()> {
+        let resp = self.fetch_metadata_with_auto_create(topics, false)?;
         self.state.update_metadata(resp)?;
         Ok(())
     }
@@ -885,9 +894,10 @@ impl KafkaClient {
 
     /// Fetches metadata about the specified topics from the configured
     /// bootstrap hosts and any already discovered cluster brokers.
-    fn fetch_metadata<T: AsRef<str>>(
+    fn fetch_metadata_with_auto_create<T: AsRef<str>>(
         &mut self,
         topics: &[T],
+        allow_auto_topic_creation: bool,
     ) -> Result<protocol::MetadataResponse> {
         let correlation = self.state.next_correlation_id();
         let mut last_error: Option<Error> = None;
@@ -902,7 +912,12 @@ impl KafkaClient {
         for host in &hosts {
             debug!("fetch_metadata: requesting metadata from {}", host);
             let now = Instant::now();
-            let req = protocol::MetadataRequest::new(correlation, &self.config.client_id, topics);
+            let req = protocol::MetadataRequest::new_with_auto_topic_creation(
+                correlation,
+                &self.config.client_id,
+                topics,
+                allow_auto_topic_creation,
+            );
             match __send_receive::<_, protocol::MetadataResponse>(
                 &mut self.conn_pool,
                 host,
@@ -1888,87 +1903,17 @@ fn __retry_sleep(cfg: &ClientConfig) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
 
     use super::{DEFAULT_MAX_DECOMPRESSED_BYTES, GroupOffsetStorage, KafkaClient};
-    use crate::codecs::ToByte;
     use crate::error::{Error, KafkaCode};
     use crate::protocol;
-
-    fn read_frame(stream: &mut TcpStream) -> Option<(i16, i32)> {
-        let mut len_buf = [0u8; 4];
-        if stream.read_exact(&mut len_buf).is_err() {
-            return None;
-        }
-        let len = i32::from_be_bytes(len_buf) as usize;
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).ok()?;
-        let api_key = i16::from_be_bytes([body[0], body[1]]);
-        let correlation_id = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-        Some((api_key, correlation_id))
-    }
-
-    fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
-        let len = payload.len() as i32;
-        stream.write_all(&len.to_be_bytes()).unwrap();
-        stream.write_all(payload).unwrap();
-    }
-
-    fn encode_api_versions_v2(correlation_id: i32) -> Vec<u8> {
-        let keys: &[(i16, i16, i16)] = &[
-            (0, 0, 8),
-            (1, 0, 11),
-            (2, 0, 5),
-            (3, 0, 8),
-            (8, 0, 7),
-            (9, 0, 5),
-            (10, 0, 2),
-            (18, 0, 2),
-        ];
-        let mut buf = Vec::new();
-        correlation_id.encode(&mut buf).unwrap();
-        (0i16).encode(&mut buf).unwrap(); // error_code
-        (keys.len() as i32).encode(&mut buf).unwrap();
-        for &(key, min, max) in keys {
-            key.encode(&mut buf).unwrap();
-            min.encode(&mut buf).unwrap();
-            max.encode(&mut buf).unwrap();
-        }
-        (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
-        buf
-    }
-
-    fn encode_find_coordinator_v2(correlation_id: i32, host: &str, port: i32) -> Vec<u8> {
-        let mut buf = Vec::new();
-        correlation_id.encode(&mut buf).unwrap();
-        (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut buf).unwrap(); // error_code
-        "".encode(&mut buf).unwrap(); // error_message
-        (1i32).encode(&mut buf).unwrap(); // node_id
-        host.encode(&mut buf).unwrap();
-        port.encode(&mut buf).unwrap();
-        buf
-    }
-
-    fn encode_offset_commit_v7(
-        correlation_id: i32,
-        topic: &str,
-        partition: i32,
-        err: i16,
-    ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        correlation_id.encode(&mut buf).unwrap();
-        (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
-        (1i32).encode(&mut buf).unwrap(); // topics len
-        topic.encode(&mut buf).unwrap();
-        (1i32).encode(&mut buf).unwrap(); // partitions len
-        partition.encode(&mut buf).unwrap();
-        err.encode(&mut buf).unwrap();
-        buf
-    }
+    use crate::test_support::{
+        encode_api_versions_v2, encode_find_coordinator_v2, encode_offset_commit_v7, read_frame,
+        write_frame,
+    };
 
     #[test]
     fn test_new_client_uses_default_max_decompressed_bytes() {
@@ -1996,8 +1941,9 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut commit_attempts = 0u32;
-            while let Some((api_key, corr)) = read_frame(&mut stream) {
-                match api_key {
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                match req.api_key {
                     18 => write_frame(&mut stream, &encode_api_versions_v2(corr)),
                     10 => write_frame(
                         &mut stream,
@@ -2013,7 +1959,7 @@ mod tests {
                         );
                         write_frame(&mut stream, &resp);
                     }
-                    other => panic!("unexpected api_key {other}"),
+                    _ => panic!("unexpected api_key"),
                 }
             }
             commit_attempts
@@ -2063,12 +2009,12 @@ mod tests {
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let (api_key, corr) = read_frame(&mut stream).unwrap();
-            assert_eq!(api_key, 18);
-            write_frame(&mut stream, &encode_api_versions_v2(corr));
+            let req = read_frame(&mut stream).unwrap();
+            assert_eq!(req.api_key, 18);
+            write_frame(&mut stream, &encode_api_versions_v2(req.correlation_id));
             // Read the OffsetCommit request and close socket abruptly.
-            let (api_key, _) = read_frame(&mut stream).unwrap();
-            assert_eq!(api_key, 8);
+            let req = read_frame(&mut stream).unwrap();
+            assert_eq!(req.api_key, 8);
             drop(stream);
         });
 
