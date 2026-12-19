@@ -40,5 +40,5 @@ From `tests/`:
 To run only the SASL mode:
 
 ```
-SECURES=":sasl_plaintext" ./run-all-tests 4.4.0
+SECURES="sasl_plaintext" ./run-all-tests 4.4.0
 ```

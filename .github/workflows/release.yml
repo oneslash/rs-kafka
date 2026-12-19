@@ -29,6 +29,7 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -39,8 +40,14 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          HAS_CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
         run: |
           set -euo pipefail
+
+          if [[ "$HAS_CARGO_REGISTRY_TOKEN" != "true" ]]; then
+            echo >&2 "Repository secret CARGO_REGISTRY_TOKEN is not set."
+            exit 1
+          fi
 
           if [[ "$GITHUB_REF_TYPE" != "branch" || ( "$GITHUB_REF_NAME" != "main" && "$GITHUB_REF_NAME" != "master" ) ]]; then
             echo >&2 "Releases must be run from the main or master branch."
@@ -102,12 +109,6 @@ jobs:
             echo >&2 "Cargo.toml version is $manifest_version, but workflow input was $INPUT_VERSION."
             exit 1
           fi
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ci-checks
-          save-if: "false"
 
       - name: Publish dry run
         if: ${{ steps.release.outputs.dry_run == 'true' }}
