@@ -19,7 +19,7 @@ fnv = "1.0.7"
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash32"] }
 
 flate2 = { version = "1.0", optional = true }
-openssl = { version = "0.10", optional = true }
+openssl = { version = "0.10.72", optional = true }
 rustls = { version = "0.23", optional = true }
 rustls-native-certs = { version = "0.8.2", optional = true }
 rustls-pki-types = { version = "1.9", features = ["std"], optional = true }

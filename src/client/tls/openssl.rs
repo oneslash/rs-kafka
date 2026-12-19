@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::io;
 use std::net::TcpStream;
 
@@ -7,10 +8,10 @@ use ::openssl::error::ErrorStack;
 use ::openssl::pkey::{PKey, Private};
 use ::openssl::rsa::Rsa;
 use ::openssl::ssl::{
-    HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode, SslVersion,
+    ErrorCode, HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode, SslVersion,
 };
-use ::openssl::x509::X509;
 use ::openssl::x509::store::X509StoreBuilder;
+use ::openssl::x509::{X509, X509VerifyResult};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
 use crate::error::{Result, TlsError};
@@ -192,6 +193,24 @@ fn configure_alpn(
         .map_err(|e| crate::Error::Tls(TlsError::ClientConfigFailed(Box::new(e))))
 }
 
+#[derive(Debug)]
+struct HandshakeVerifyError {
+    verify_result: X509VerifyResult,
+    source: ::openssl::ssl::Error,
+}
+
+impl fmt::Display for HandshakeVerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.source, self.verify_result)
+    }
+}
+
+impl std::error::Error for HandshakeVerifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 pub(super) fn connect(
     connector: &OpenSslConnector,
     server_name: &ServerName<'static>,
@@ -210,16 +229,24 @@ pub(super) fn connect(
         Err(HandshakeError::SetupFailure(err)) => Err(crate::Error::Tls(
             TlsError::ClientConfigFailed(Box::new(err)),
         )),
-        Err(HandshakeError::Failure(mid)) => match mid.into_error().into_io_error() {
-            Ok(io_err) => Err(crate::Error::Io(io_err)),
-            Err(ssl_err) if is_unexpected_eof(&ssl_err) => Err(crate::Error::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                ssl_err,
-            ))),
-            Err(ssl_err) => Err(crate::Error::Tls(TlsError::HandshakeFailed(Box::new(
-                ssl_err,
-            )))),
-        },
+        Err(HandshakeError::Failure(mid)) => {
+            let verify_result = mid.ssl().verify_result();
+            match mid.into_error().into_io_error() {
+                Ok(io_err) => Err(crate::Error::Io(io_err)),
+                Err(ssl_err) if is_unexpected_eof(&ssl_err) => Err(crate::Error::Io(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, ssl_err),
+                )),
+                Err(ssl_err) if verify_result != X509VerifyResult::OK => Err(crate::Error::Tls(
+                    TlsError::HandshakeFailed(Box::new(HandshakeVerifyError {
+                        verify_result,
+                        source: ssl_err,
+                    })),
+                )),
+                Err(ssl_err) => Err(crate::Error::Tls(TlsError::HandshakeFailed(Box::new(
+                    ssl_err,
+                )))),
+            }
+        }
         Err(HandshakeError::WouldBlock(mid)) => {
             let io_err = match mid.into_error().into_io_error() {
                 Ok(io_err) => io_err,
@@ -250,6 +277,11 @@ pub(super) fn try_map_io_error(err: io::Error) -> std::result::Result<crate::Err
 }
 
 fn is_unexpected_eof(err: &::openssl::ssl::Error) -> bool {
+    // OpenSSL 3.x reports a TCP EOF during handshake as SSL_ERROR_SYSCALL with no inner io::Error.
+    if err.code() == ErrorCode::SYSCALL && err.io_error().is_none() {
+        return true;
+    }
+
     err.ssl_error().is_some_and(|stack| {
         stack.errors().iter().any(|e| {
             // OpenSSL 3+ reports peer disconnect without close_notify as

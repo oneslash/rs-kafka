@@ -116,6 +116,9 @@ fi
 
 if [[ -z "${TLS_BACKENDS+x}" ]]; then
   TLS_BACKENDS=$DEFAULT_TLS_BACKENDS
+elif [[ -z "${TLS_BACKENDS}" ]]; then
+  echo >&2 "TLS_BACKENDS must not be empty"
+  exit 1
 fi
 
 IFS=':'

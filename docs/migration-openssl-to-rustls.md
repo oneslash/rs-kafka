@@ -147,5 +147,5 @@ If you previously matched on `kafkang::Error::Ssl(..)`, update your code to hand
 
 ## Common migration gotchas
 
-- **Broker certificate must have SANs (when using `rustls`)**: `rustls`/webpki requires the broker certificate to contain a Subject Alternative Name for the hostname you verify (for example `DNS:localhost`). Certificates that rely only on the legacy Common Name field will fail hostname verification with `rustls` (though the optional `openssl` backend still accepts them).
+- **Broker certificate must have SANs (when using `rustls` or OpenSSL 4.x)**: `rustls`/webpki (and OpenSSL 4.x) requires the broker certificate to contain a Subject Alternative Name for the hostname you verify (for example `DNS:localhost`). Certificates that rely only on the legacy Common Name field will fail hostname verification, whereas OpenSSL 3.x and older still accept them.
 - **Wrong-host / wrong-CA errors are now surfaced**: the client now returns the last connection/TLS error when metadata fetch fails across all hosts, rather than only returning a generic “no host reachable”.

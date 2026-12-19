@@ -221,6 +221,9 @@ impl TlsConnectorBuilder {
     }
 
     /// Append one or more PEM-encoded CA certificates to the trust store.
+    ///
+    /// Note: OpenSSL requires a root trust anchor (a full chain up to a trusted root CA), whereas
+    /// `rustls` also accepts intermediate CA certificates as trust anchors.
     pub fn add_ca_certs_pem(mut self, pem: &[u8]) -> Result<Self> {
         let certs = load_certs_from_pem(pem)
             .map_err(|e| crate::Error::Tls(TlsError::CaCertParseFailed(e)))?;
@@ -654,8 +657,8 @@ mod tests {
             .unwrap();
         let debug = format!("{builder:?}");
         assert!(
-            !debug.contains("BEGIN EC PRIVATE KEY"),
-            "private key PEM must not appear in Debug output"
+            debug.contains("[secret key elided]"),
+            "private key must be elided in Debug output, got: {debug}"
         );
     }
 
@@ -1000,6 +1003,83 @@ mod tests {
                 assert!(
                     matches!(&err, crate::Error::Io(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof),
                     "backend {backend:?}: expected Error::Io(UnexpectedEof), got {err:?}"
+                );
+                server.join().unwrap();
+            }
+
+            // 7) Wrong hostname with default verify_hostname(true) fails with Error::Tls
+            //    and includes a specific verification reason.
+            {
+                let (addr, server) = spawn_server(false, false);
+                let connector = TlsConnector::builder()
+                    .with_backend(backend)
+                    .with_native_roots(false)
+                    .with_webpki_roots_fallback(false)
+                    .add_ca_certs_pem(CA_CERT_PEM)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let tcp = TcpStream::connect(addr).unwrap();
+                let err = connect(
+                    &addr.to_string(),
+                    tcp,
+                    Some(std::time::Duration::from_secs(5)),
+                    &SecurityConfig::new(connector),
+                )
+                .err()
+                .expect("hostname mismatch must fail when verify_hostname is true");
+                match &err {
+                    crate::Error::Tls(TlsError::HandshakeFailed(source)) => {
+                        let msg = source.to_string().to_ascii_lowercase();
+                        assert!(
+                            msg.contains("ip address mismatch")
+                                || msg.contains("hostname mismatch")
+                                || msg.contains("not valid for name"),
+                            "backend {backend:?}: expected name/IP mismatch reason, got: {msg}"
+                        );
+                    }
+                    other => panic!(
+                        "backend {backend:?}: expected TlsError::HandshakeFailed, got {other:?}"
+                    ),
+                }
+                server.join().unwrap();
+            }
+
+            // 8) Peer closing TCP socket before TLS handshake maps to Error::Io.
+            {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = thread::spawn(move || {
+                    let (tcp, _) = listener.accept().unwrap();
+                    drop(tcp);
+                });
+                let connector = TlsConnector::builder()
+                    .with_backend(backend)
+                    .with_native_roots(false)
+                    .with_webpki_roots_fallback(false)
+                    .add_ca_certs_pem(CA_CERT_PEM)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let tcp = TcpStream::connect(addr).unwrap();
+                let err = connect(
+                    &addr.to_string(),
+                    tcp,
+                    Some(std::time::Duration::from_secs(5)),
+                    &SecurityConfig::new(connector).with_server_name("localhost"),
+                )
+                .err()
+                .expect("peer closing before handshake should fail");
+                assert!(
+                    matches!(
+                        &err,
+                        crate::Error::Io(io_err)
+                            if matches!(
+                                io_err.kind(),
+                                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                            )
+                    ),
+                    "backend {backend:?}: expected Error::Io(UnexpectedEof|ConnectionReset), got {err:?}"
                 );
                 server.join().unwrap();
             }

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   - Added `kafkang::client::TlsBackend`, `TlsConnectorBuilder::with_backend(..)`, and `TlsConnector::backend()`.
   - Replaced unmaintained `rustls-pemfile` with `rustls-pki-types` (`PemObject`).
   - Switched optional TLS dependencies to `dep:` syntax, removing the previously implicit `rustls-native-certs`, `rustls-pemfile`, and `webpki-roots` Cargo features.
+  - `integration_tests` no longer enables `security` implicitly, so OpenSSL-only and plaintext-only integration test builds do not pull in `rustls`.
 
 
 ## [0.2.0] 2025-12-14
