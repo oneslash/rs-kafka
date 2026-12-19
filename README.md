@@ -24,7 +24,7 @@ expect the version number to grow quickly).
 
 ```toml
 [dependencies]
-kafkang = "0.3.1"
+kafkang = "0.4.0"
 ```
 
 To build **kafkang** the usual `cargo build` should suffice. The crate
@@ -42,11 +42,11 @@ TLS support is enabled by default via the `security` feature, which uses `rustls
 ```toml
 # Default: rustls (via `security`)
 [dependencies]
-kafkang = "0.4"
+kafkang = "0.4.0"
 
 # OpenSSL only (without compiling rustls)
 [dependencies]
-kafkang = { version = "0.4", default-features = false, features = ["snappy", "gzip", "openssl"] }
+kafkang = { version = "0.4.0", default-features = false, features = ["snappy", "gzip", "openssl"] }
 ```
 
 If you need a vendored OpenSSL build, add `openssl = { version = "0.10", features = ["vendored"] }` to your manifest so Cargo enables `openssl/vendored` via feature unification.
