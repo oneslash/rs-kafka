@@ -17,7 +17,8 @@ use crate::error::KafkaCode;
 use crate::{Error, Result};
 
 use super::records::{
-    decode_uncompressed_record_set, decompress_record_set, record_set_has_compressed_batches,
+    decode_uncompressed_record_set_with_next_offset, decompress_record_set_with_budget,
+    record_set_has_compressed_batches,
 };
 use super::to_crc;
 use super::zreader::ZReader;
@@ -176,7 +177,8 @@ impl ToByte for FetchRequest<'_, '_> {
             self.session_epoch.encode(buffer)?;
         }
         // encode the hashmap as a vector
-        (self.topic_partitions.len() as i32).encode(buffer)?;
+        let len = i32::try_from(self.topic_partitions.len()).map_err(|_| Error::CodecError)?;
+        len.encode(buffer)?;
         for (name, tp) in &self.topic_partitions {
             tp.encode(name, self.header.api_version, buffer)?;
         }
@@ -201,7 +203,8 @@ impl TopicPartitionFetchRequest {
     fn encode<W: Write>(&self, topic: &str, api_version: i16, buffer: &mut W) -> Result<()> {
         topic.encode(buffer)?;
         // encode the hashmap as a vector
-        (self.partitions.len() as i32).encode(buffer)?;
+        let len = i32::try_from(self.partitions.len()).map_err(|_| Error::CodecError)?;
+        len.encode(buffer)?;
         for (&pid, p) in &self.partitions {
             p.encode(pid, api_version, buffer)?;
         }
@@ -254,7 +257,8 @@ impl super::ResponseParser for ResponseParser<'_, '_, '_> {
 macro_rules! array_of {
     ($zreader:ident, $parse_elem:expr) => {{
         let n_elems = $zreader.read_array_len()?;
-        let mut array = Vec::with_capacity(n_elems);
+        let cap = n_elems.min($zreader.rest().len()).min(1024);
+        let mut array = Vec::with_capacity(cap);
         for _ in 0..n_elems {
             array.push($parse_elem?);
         }
@@ -267,18 +271,21 @@ macro_rules! array_of {
 /// partitions.
 #[derive(Debug)]
 pub struct Response {
-    // used to "own" the data all other references of this struct
-    // point to.
-    #[allow(dead_code)]
-    raw_data: Vec<u8>,
-
     correlation_id: i32,
 
     // ~ Static is used here to get around the fact that we don't want
     // Response have to a lifetime parameter as well.  The field is
     // exposed only through an accessor which binds the exposed
     // lifetime to the lifetime of the Response instance.
+    //
+    // Declared BEFORE `raw_data` so references are dropped before the backing
+    // buffer is freed.
     topics: Vec<Topic<'static>>,
+
+    // used to "own" the data all other references of this struct
+    // point to.
+    #[allow(dead_code)]
+    raw_data: Vec<u8>,
 }
 
 impl Response {
@@ -300,8 +307,11 @@ impl Response {
         }
         if api_version >= 7 {
             // error_code, session_id
-            let _ = r.read_i16()?;
+            let error_code = r.read_i16()?;
             let _ = r.read_i32()?;
+            if let Some(err) = Error::from_protocol(error_code) {
+                return Err(err);
+            }
         }
         let topics = array_of!(
             r,
@@ -314,9 +324,9 @@ impl Response {
             )
         );
         Ok(Response {
-            raw_data: response,
             correlation_id,
             topics,
+            raw_data: response,
         })
     }
 
@@ -413,10 +423,10 @@ impl<'a> Partition<'a> {
             .map_or(0, |preq| preq.offset);
 
         let err = Error::from_protocol(r.read_i16()?);
-        // we need to parse the rest even if there was an error to
-        // consume the input stream (zreader)
+        // we need to consume the rest of the partition header/bytes even if
+        // there was an error so ZReader stays aligned for subsequent partitions.
         let highwatermark = r.read_i64()?;
-        let msgset = if api_version >= 4 {
+        let record_set = if api_version >= 4 {
             // last_stable_offset
             let _ = r.read_i64()?;
             if api_version >= 5 {
@@ -434,31 +444,46 @@ impl<'a> Partition<'a> {
                 // preferred_read_replica
                 let _ = r.read_i32()?;
             }
-            let record_set = r.read_bytes()?;
+            r.read_bytes()?
+        } else {
+            r.read_bytes()?
+        };
+
+        if let Some(err) = err {
+            return Ok(Partition {
+                partition,
+                data: Err(Arc::new(err)),
+            });
+        }
+
+        // Enforce `max_decompressed_bytes` cumulatively across all batches
+        // within this partition (not across unrelated partitions in the same
+        // fetch response).
+        let mut remaining_decompressed_bytes = max_decompressed_bytes;
+        let msgset = if api_version >= 4 {
             MessageSet::from_record_set_slice(
                 record_set,
                 proffs,
                 validate_crc,
                 max_decompressed_bytes,
+                &mut remaining_decompressed_bytes,
             )?
         } else {
             MessageSet::from_slice(
-                r.read_bytes()?,
+                record_set,
                 proffs,
                 validate_crc,
                 max_decompressed_bytes,
+                &mut remaining_decompressed_bytes,
             )?
         };
 
         Ok(Partition {
             partition,
-            data: match err {
-                Some(err) => Err(Arc::new(err)),
-                None => Ok(Data {
-                    highwatermark_offset: highwatermark,
-                    message_set: msgset,
-                }),
-            },
+            data: Ok(Data {
+                highwatermark_offset: highwatermark,
+                message_set: msgset,
+            }),
         })
     }
 
@@ -502,13 +527,26 @@ impl<'a> Data<'a> {
     pub fn messages(&self) -> &[Message<'a>] {
         &self.message_set.messages
     }
+
+    /// Retrieves the next offset from which a subsequent fetch should start.
+    ///
+    /// This advances past every complete decoded batch, including control
+    /// batches and compacted batches that contain no application messages.
+    #[inline]
+    #[must_use]
+    pub fn next_offset(&self) -> i64 {
+        self.message_set.next_offset
+    }
 }
 
 #[derive(Debug)]
 struct MessageSet<'a> {
+    // Declared BEFORE `raw_data` so borrowed message slices are dropped before
+    // any owned backing buffer is freed.
+    messages: Vec<Message<'a>>,
+    next_offset: i64,
     #[allow(dead_code)]
     raw_data: Cow<'a, [u8]>, // ~ this field is used to potentially "own" the underlying vector
-    messages: Vec<Message<'a>>,
 }
 
 /// A fetched message from a remote Kafka broker for a particular
@@ -535,6 +573,7 @@ impl<'a> MessageSet<'a> {
         req_offset: i64,
         validate_crc: bool,
         max_decompressed_bytes: usize,
+        remaining_decompressed_bytes: &mut usize,
     ) -> Result<MessageSet<'a>> {
         // since we're going to keep the original
         // uncompressed vector around without
@@ -542,22 +581,36 @@ impl<'a> MessageSet<'a> {
         // publicly no mutability possibilities
         // this is safe
         let slice: &'a [u8] = unsafe { mem::transmute::<&[u8], &'a [u8]>(&data[..]) };
-        let ms = MessageSet::from_slice(slice, req_offset, validate_crc, max_decompressed_bytes)?;
+        let ms = MessageSet::from_slice(
+            slice,
+            req_offset,
+            validate_crc,
+            max_decompressed_bytes,
+            remaining_decompressed_bytes,
+        )?;
         Ok(MessageSet {
-            raw_data: Cow::Owned(data),
             messages: ms.messages,
+            next_offset: ms.next_offset,
+            raw_data: Cow::Owned(data),
         })
     }
 
     fn from_slice(
-        raw_data: &[u8],
+        raw_data: &'a [u8],
         req_offset: i64,
         validate_crc: bool,
         max_decompressed_bytes: usize,
-    ) -> Result<MessageSet<'_>> {
+        remaining_decompressed_bytes: &mut usize,
+    ) -> Result<MessageSet<'a>> {
+        #[cfg(not(any(feature = "gzip", feature = "snappy")))]
+        let _ = (max_decompressed_bytes, &*remaining_decompressed_bytes);
+
         let mut r = ZReader::new(raw_data);
         let mut msgs = Vec::new();
+        let mut expanded: Option<Vec<u8>> = None;
+
         while !r.is_empty() {
+            let entry_start = raw_data.len() - r.rest().len();
             match MessageSet::next_message(&mut r, validate_crc) {
                 // this is the last messages which might be
                 // incomplete; a valid case to be handled by
@@ -569,13 +622,17 @@ impl<'a> MessageSet<'a> {
                     return Err(e);
                 }
                 Ok((offset, pmsg)) => {
+                    let entry_end = raw_data.len() - r.rest().len();
+                    let entry_slice = &raw_data[entry_start..entry_end];
                     // handle compression (denoted by the last 3 bits
                     // of the attr field)
                     match pmsg.attr & 0x07 {
                         c if c == Compression::NONE as i8 => {
-                            // skip messages with a lower offset
-                            // than the request one
-                            if offset >= req_offset {
+                            if let Some(ref mut buf) = expanded {
+                                buf.extend_from_slice(entry_slice);
+                            } else if offset >= req_offset {
+                                // skip messages with a lower offset
+                                // than the request one
                                 msgs.push(Message {
                                     offset,
                                     key: pmsg.key,
@@ -583,38 +640,74 @@ impl<'a> MessageSet<'a> {
                                 });
                             }
                         }
-                        // XXX handle recursive compression in future
                         #[cfg(feature = "gzip")]
                         c if c == Compression::GZIP as i8 => {
-                            let v = gzip::uncompress_limited(pmsg.value, max_decompressed_bytes)?;
-                            return MessageSet::from_vec(
-                                v,
-                                req_offset,
-                                validate_crc,
-                                max_decompressed_bytes,
-                            );
+                            let budget = *remaining_decompressed_bytes;
+                            let v =
+                                gzip::uncompress_limited(pmsg.value, budget).map_err(
+                                    |e| match e {
+                                        Error::DecompressionLimitExceeded { .. } => {
+                                            Error::DecompressionLimitExceeded {
+                                                limit: max_decompressed_bytes,
+                                            }
+                                        }
+                                        other => other,
+                                    },
+                                )?;
+                            *remaining_decompressed_bytes = remaining_decompressed_bytes
+                                .checked_sub(v.len())
+                                .ok_or(Error::DecompressionLimitExceeded {
+                                    limit: max_decompressed_bytes,
+                                })?;
+                            let buf =
+                                expanded.get_or_insert_with(|| raw_data[..entry_start].to_vec());
+                            buf.extend_from_slice(&v);
                         }
                         #[cfg(feature = "snappy")]
                         c if c == Compression::SNAPPY as i8 => {
+                            let budget = *remaining_decompressed_bytes;
                             let v = crate::compression::snappy::uncompress_xerial_limited(
-                                pmsg.value,
-                                max_decompressed_bytes,
-                            )?;
-                            return MessageSet::from_vec(
-                                v,
-                                req_offset,
-                                validate_crc,
-                                max_decompressed_bytes,
-                            );
+                                pmsg.value, budget,
+                            )
+                            .map_err(|e| match e {
+                                Error::DecompressionLimitExceeded { .. } => {
+                                    Error::DecompressionLimitExceeded {
+                                        limit: max_decompressed_bytes,
+                                    }
+                                }
+                                other => other,
+                            })?;
+                            *remaining_decompressed_bytes = remaining_decompressed_bytes
+                                .checked_sub(v.len())
+                                .ok_or(Error::DecompressionLimitExceeded {
+                                    limit: max_decompressed_bytes,
+                                })?;
+                            let buf =
+                                expanded.get_or_insert_with(|| raw_data[..entry_start].to_vec());
+                            buf.extend_from_slice(&v);
                         }
                         _ => return Err(Error::UnsupportedCompression),
                     }
                 }
             }
         }
+        if let Some(combined) = expanded {
+            return MessageSet::from_vec(
+                combined,
+                req_offset,
+                validate_crc,
+                max_decompressed_bytes,
+                remaining_decompressed_bytes,
+            );
+        }
+        let next_offset = match msgs.last() {
+            Some(msg) => msg.offset.checked_add(1).ok_or(Error::CodecError)?,
+            None => req_offset,
+        };
         Ok(MessageSet {
-            raw_data: Cow::Borrowed(raw_data),
             messages: msgs,
+            next_offset,
+            raw_data: Cow::Borrowed(raw_data),
         })
     }
 
@@ -623,17 +716,26 @@ impl<'a> MessageSet<'a> {
         req_offset: i64,
         validate_crc: bool,
         max_decompressed_bytes: usize,
+        remaining_decompressed_bytes: &mut usize,
     ) -> Result<MessageSet<'a>> {
         let (raw_data_cow, records) = if record_set_has_compressed_batches(raw_data)? {
-            let data = decompress_record_set(raw_data, validate_crc, max_decompressed_bytes)?;
+            let data = decompress_record_set_with_budget(
+                raw_data,
+                validate_crc,
+                max_decompressed_bytes,
+                remaining_decompressed_bytes,
+            )?;
             let slice: &'a [u8] = unsafe { mem::transmute::<&[u8], &'a [u8]>(&data[..]) };
             (Cow::Owned(data), slice)
         } else {
             (Cow::Borrowed(raw_data), raw_data)
         };
 
-        let mut msgs = Vec::new();
-        for rm in decode_uncompressed_record_set(records, req_offset, validate_crc)? {
+        let decoded =
+            decode_uncompressed_record_set_with_next_offset(records, req_offset, validate_crc)?;
+        let next_offset = decoded.next_offset;
+        let mut msgs = Vec::with_capacity(decoded.messages.len());
+        for rm in decoded.messages {
             msgs.push(Message {
                 offset: rm.offset,
                 key: rm.key,
@@ -641,8 +743,9 @@ impl<'a> MessageSet<'a> {
             });
         }
         Ok(MessageSet {
-            raw_data: raw_data_cow,
             messages: msgs,
+            next_offset,
+            raw_data: raw_data_cow,
         })
     }
 
@@ -700,11 +803,15 @@ impl ProtocolMessage<'_> {
 mod tests {
     use std::str;
 
-    use super::{FetchRequest, Message, MessageSet, Response};
+    #[cfg(any(feature = "gzip", feature = "snappy"))]
+    use super::MessageSet;
+    use super::{FetchRequest, Message, Response};
     use crate::client::DEFAULT_MAX_DECOMPRESSED_BYTES;
     use crate::codecs::ToByte;
+    #[cfg(any(feature = "gzip", feature = "snappy"))]
     use crate::compression::Compression;
     use crate::error::{Error, KafkaCode};
+    #[cfg(any(feature = "gzip", feature = "snappy"))]
     use crate::protocol::records::encode_record_batch;
 
     static FETCH1_TXT: &str = include_str!("../../test-data/fetch1.txt");
@@ -1019,14 +1126,21 @@ mod tests {
         let batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::GZIP).unwrap();
 
-        let msg_set =
-            MessageSet::from_record_set_slice(&batch, 0, true, DEFAULT_MAX_DECOMPRESSED_BYTES)
-                .unwrap();
+        let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
+        let msg_set = MessageSet::from_record_set_slice(
+            &batch,
+            0,
+            true,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            &mut remaining,
+        )
+        .unwrap();
         assert_eq!(msg_set.messages.len(), 1);
         assert_eq!(msg_set.messages[0].value, b"hello");
 
+        let mut remaining = 1;
         assert!(matches!(
-            MessageSet::from_record_set_slice(&batch, 0, true, 1),
+            MessageSet::from_record_set_slice(&batch, 0, true, 1, &mut remaining),
             Err(Error::DecompressionLimitExceeded { limit: 1 })
         ));
     }
@@ -1037,16 +1151,129 @@ mod tests {
         let batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::SNAPPY).unwrap();
 
-        let msg_set =
-            MessageSet::from_record_set_slice(&batch, 0, true, DEFAULT_MAX_DECOMPRESSED_BYTES)
-                .unwrap();
+        let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
+        let msg_set = MessageSet::from_record_set_slice(
+            &batch,
+            0,
+            true,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            &mut remaining,
+        )
+        .unwrap();
         assert_eq!(msg_set.messages.len(), 1);
         assert_eq!(msg_set.messages[0].value, b"hello");
 
+        let mut remaining = 1;
         assert!(matches!(
-            MessageSet::from_record_set_slice(&batch, 0, true, 1),
+            MessageSet::from_record_set_slice(&batch, 0, true, 1, &mut remaining),
             Err(Error::DecompressionLimitExceeded { limit: 1 })
         ));
+    }
+
+    #[test]
+    fn test_fetch_response_v11_surfaces_top_level_error_code() {
+        let req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        let mut response = Vec::new();
+        (1i32).encode(&mut response).unwrap(); // correlation_id
+        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
+        (KafkaCode::ClusterAuthorizationFailed as i16)
+            .encode(&mut response)
+            .unwrap();
+        (0i32).encode(&mut response).unwrap(); // session_id
+        (0i32).encode(&mut response).unwrap(); // topics len
+
+        let err = Response::from_vec(response, Some(&req), true, DEFAULT_MAX_DECOMPRESSED_BYTES)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Kafka(KafkaCode::ClusterAuthorizationFailed)
+        ));
+    }
+
+    #[test]
+    fn test_errored_partition_skips_parsing_corrupt_record_set_bytes() {
+        let mut req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        req.add("t1", 0, 0, 1024);
+
+        let mut response = Vec::new();
+        (1i32).encode(&mut response).unwrap(); // correlation_id
+        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
+        (0i16).encode(&mut response).unwrap(); // top-level error_code
+        (0i32).encode(&mut response).unwrap(); // session_id
+        (1i32).encode(&mut response).unwrap(); // topics len
+        "t1".encode(&mut response).unwrap();
+        (1i32).encode(&mut response).unwrap(); // partitions len
+        (0i32).encode(&mut response).unwrap(); // partition 0
+        (KafkaCode::NotLeaderForPartition as i16)
+            .encode(&mut response)
+            .unwrap();
+        (0i64).encode(&mut response).unwrap(); // highwatermark
+        (0i64).encode(&mut response).unwrap(); // last_stable_offset
+        (0i64).encode(&mut response).unwrap(); // log_start_offset
+        (0i32).encode(&mut response).unwrap(); // aborted_transactions
+        (-1i32).encode(&mut response).unwrap(); // preferred_read_replica
+        // Corrupt record batch bytes (negative batch_length) must not mask the partition error.
+        let corrupt = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        corrupt.as_slice().encode(&mut response).unwrap();
+
+        let parsed =
+            Response::from_vec(response, Some(&req), true, DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap();
+        let part_err = parsed.topics()[0].partitions()[0].data().unwrap_err();
+        assert!(matches!(
+            part_err.as_ref(),
+            Error::Kafka(KafkaCode::NotLeaderForPartition)
+        ));
+    }
+
+    #[test]
+    fn test_huge_truncated_topics_array_fails_without_oom() {
+        let req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        let mut response = Vec::new();
+        (1i32).encode(&mut response).unwrap(); // correlation_id
+        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
+        (0i16).encode(&mut response).unwrap(); // top-level error_code
+        (0i32).encode(&mut response).unwrap(); // session_id
+        i32::MAX.encode(&mut response).unwrap(); // bogus topics len
+
+        let err = Response::from_vec(response, Some(&req), true, DEFAULT_MAX_DECOMPRESSED_BYTES)
+            .unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEOF));
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn test_fetch_response_applies_decompression_limit_per_partition() {
+        let mut req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        req.add("t1", 0, 0, 1024);
+        req.add("t1", 1, 0, 1024);
+
+        let payload = vec![b'a'; 100];
+        let batch =
+            encode_record_batch(&[(None, Some(payload.as_slice()))], Compression::GZIP).unwrap();
+
+        let mut response = Vec::new();
+        (1i32).encode(&mut response).unwrap(); // correlation_id
+        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
+        (0i16).encode(&mut response).unwrap(); // top-level error_code
+        (0i32).encode(&mut response).unwrap(); // session_id
+        (1i32).encode(&mut response).unwrap(); // topics len
+        "t1".encode(&mut response).unwrap();
+        (2i32).encode(&mut response).unwrap(); // partitions len
+        for partition in [0i32, 1i32] {
+            partition.encode(&mut response).unwrap();
+            (0i16).encode(&mut response).unwrap();
+            (1i64).encode(&mut response).unwrap();
+            (1i64).encode(&mut response).unwrap();
+            (0i64).encode(&mut response).unwrap();
+            (0i32).encode(&mut response).unwrap();
+            (-1i32).encode(&mut response).unwrap();
+            batch.as_slice().encode(&mut response).unwrap();
+        }
+
+        // Limit of 150 bytes is enough for each partition individually (~110 bytes
+        // each) even though the sum across both partitions (~220 bytes) exceeds 150.
+        let parsed = Response::from_vec(response, Some(&req), true, 150).unwrap();
+        assert_eq!(into_messages(&parsed).len(), 2);
     }
 
     #[cfg(all(feature = "nightly", kafka_rust_nightly))]

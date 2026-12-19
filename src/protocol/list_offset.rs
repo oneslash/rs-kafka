@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 
 use crate::codecs::{FromByte, ToByte};
-use crate::error::{KafkaCode, Result};
+use crate::error::{Error, KafkaCode, Result};
 use crate::utils::TimestampedPartitionOffset;
 
 use super::{API_KEY_OFFSET, HeaderRequest, HeaderResponse};
@@ -110,7 +110,8 @@ impl super::KafkaRequest for ListOffsetsRequest<'_> {
 impl ToByte for TopicListOffsetsRequest<'_> {
     fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
         self.topic.encode(buffer)?;
-        (self.partitions.len() as i32).encode(buffer)?;
+        let len = i32::try_from(self.partitions.len()).map_err(|_| Error::CodecError)?;
+        len.encode(buffer)?;
         for p in &self.partitions {
             p.encode_with_version(self.api_version, buffer)?;
         }

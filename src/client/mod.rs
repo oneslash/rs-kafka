@@ -840,8 +840,10 @@ impl KafkaClient {
     /// client.
     #[inline]
     pub fn load_metadata_all(&mut self) -> Result<()> {
+        let resp = self.fetch_metadata_with_auto_create::<&str>(&[], false)?;
         self.reset_metadata();
-        self.load_metadata::<&str>(&[])
+        self.state.update_metadata(resp)?;
+        Ok(())
     }
 
     /// Reloads metadata for a list of supplied topics.
@@ -869,7 +871,16 @@ impl KafkaClient {
     /// method call.)
     #[inline]
     pub fn load_metadata<T: AsRef<str>>(&mut self, topics: &[T]) -> Result<()> {
-        let resp = self.fetch_metadata(topics)?;
+        let resp = self.fetch_metadata_with_auto_create(topics, !topics.is_empty())?;
+        self.state.update_metadata(resp)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_metadata_no_auto_create<T: AsRef<str>>(
+        &mut self,
+        topics: &[T],
+    ) -> Result<()> {
+        let resp = self.fetch_metadata_with_auto_create(topics, false)?;
         self.state.update_metadata(resp)?;
         Ok(())
     }
@@ -881,19 +892,32 @@ impl KafkaClient {
         self.state.clear_metadata();
     }
 
-    /// Fetches metadata about the specified topics from all of the
-    /// underlying brokers (`self.hosts`).
-    fn fetch_metadata<T: AsRef<str>>(
+    /// Fetches metadata about the specified topics from the configured
+    /// bootstrap hosts and any already discovered cluster brokers.
+    fn fetch_metadata_with_auto_create<T: AsRef<str>>(
         &mut self,
         topics: &[T],
+        allow_auto_topic_creation: bool,
     ) -> Result<protocol::MetadataResponse> {
         let correlation = self.state.next_correlation_id();
-        let now = Instant::now();
         let mut last_error: Option<Error> = None;
 
-        for host in &self.config.hosts {
+        let mut hosts = self.config.hosts.clone();
+        for host in self.state.broker_hosts() {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+
+        for host in &hosts {
             debug!("fetch_metadata: requesting metadata from {}", host);
-            let req = protocol::MetadataRequest::new(correlation, &self.config.client_id, topics);
+            let now = Instant::now();
+            let req = protocol::MetadataRequest::new_with_auto_topic_creation(
+                correlation,
+                &self.config.client_id,
+                topics,
+                allow_auto_topic_creation,
+            );
             match __send_receive::<_, protocol::MetadataResponse>(
                 &mut self.conn_pool,
                 host,
@@ -1489,29 +1513,37 @@ fn __get_group_coordinator<'a>(
     state: &'a mut state::ClientState,
     conn_pool: &mut network::Connections,
     config: &ClientConfig,
-    now: Instant,
 ) -> Result<&'a str> {
     if state.group_coordinator(group).is_none() {
         let correlation_id = state.next_correlation_id();
         let req = protocol::GroupCoordinatorRequest::new(group, correlation_id, &config.client_id);
+        let mut fallback_hosts = state.broker_hosts();
+        for host in &config.hosts {
+            if !fallback_hosts.contains(host) {
+                fallback_hosts.push(host.clone());
+            }
+        }
         let mut attempt = 1;
         loop {
-            // ~ idealy we'd make this work even if `load_metadata` has not
-            // been called yet; if there are no connections available we can
-            // try connecting to the user specified bootstrap server similar
-            // to the way `load_metadata` works.
             debug!(
                 "get_group_coordinator: asking for coordinator of '{}'",
                 group
             );
-            let r =
-                __send_receive_any::<_, protocol::GroupCoordinatorResponse>(conn_pool, now, &req)?;
+            let now = Instant::now();
+            let r = __send_receive_any::<_, protocol::GroupCoordinatorResponse>(
+                conn_pool,
+                &fallback_hosts,
+                now,
+                &req,
+            )?;
             let retry_code = match r.into_result() {
                 Ok(r) => {
                     state.set_group_coordinator(group, &r);
                     break;
                 }
-                Err(Error::Kafka(e @ KafkaCode::GroupCoordinatorNotAvailable)) => e,
+                Err(Error::Kafka(
+                    e @ (KafkaCode::GroupCoordinatorNotAvailable | KafkaCode::GroupLoadInProgress),
+                )) => e,
                 Err(e) => {
                     return Err(e);
                 }
@@ -1545,13 +1577,18 @@ fn __commit_offsets(
         let now = Instant::now();
 
         let tps = {
-            let host = __get_group_coordinator(req.group, state, conn_pool, config, now)?;
+            let host = __get_group_coordinator(req.group, state, conn_pool, config)?;
             debug!(
                 "__commit_offsets: sending offset commit request '{:?}' to: {}",
                 req, host
             );
-            __send_receive::<_, protocol::OffsetCommitResponse>(conn_pool, host, now, &req)?
-                .topic_partitions
+            match __send_receive::<_, protocol::OffsetCommitResponse>(conn_pool, host, now, &req) {
+                Ok(resp) => resp.topic_partitions,
+                Err(e) => {
+                    state.remove_group_coordinator(req.group);
+                    return Err(e);
+                }
+            }
         };
 
         let mut retry_code = None;
@@ -1564,7 +1601,10 @@ fn __commit_offsets(
                         retry_code = Some(e);
                         break 'rproc;
                     }
-                    Some(e @ KafkaCode::NotCoordinatorForGroup) => {
+                    Some(
+                        e @ (KafkaCode::NotCoordinatorForGroup
+                        | KafkaCode::GroupCoordinatorNotAvailable),
+                    ) => {
                         debug!(
                             "commit_offsets: resetting group coordinator for '{}'",
                             req.group
@@ -1589,6 +1629,8 @@ fn __commit_offsets(
                     );
                     attempt += 1;
                     __retry_sleep(config);
+                } else {
+                    return Err(Error::Kafka(e));
                 }
             }
             None => {
@@ -1609,12 +1651,18 @@ fn __fetch_group_offsets(
         let now = Instant::now();
 
         let r = {
-            let host = __get_group_coordinator(req.group, state, conn_pool, config, now)?;
+            let host = __get_group_coordinator(req.group, state, conn_pool, config)?;
             debug!(
                 "fetch_group_offsets: sending request {:?} to: {}",
                 req, host
             );
-            __send_receive::<_, protocol::OffsetFetchResponse>(conn_pool, host, now, &req)?
+            match __send_receive::<_, protocol::OffsetFetchResponse>(conn_pool, host, now, &req) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    state.remove_group_coordinator(req.group);
+                    return Err(e);
+                }
+            }
         };
 
         debug!("fetch_group_offsets: received response: {:#?}", r);
@@ -1625,7 +1673,10 @@ fn __fetch_group_offsets(
                 Error::Kafka(e @ KafkaCode::GroupLoadInProgress) => {
                     retry_code = Some(e);
                 }
-                Error::Kafka(e @ KafkaCode::NotCoordinatorForGroup) => {
+                Error::Kafka(
+                    e @ (KafkaCode::NotCoordinatorForGroup
+                    | KafkaCode::GroupCoordinatorNotAvailable),
+                ) => {
                     debug!(
                         "fetch_group_offsets: resetting group coordinator for '{}'",
                         req.group
@@ -1657,7 +1708,10 @@ fn __fetch_group_offsets(
                         retry_code = Some(e);
                         break 'rproc;
                     }
-                    Err(Error::Kafka(e @ KafkaCode::NotCoordinatorForGroup)) => {
+                    Err(Error::Kafka(
+                        e @ (KafkaCode::NotCoordinatorForGroup
+                        | KafkaCode::GroupCoordinatorNotAvailable),
+                    )) => {
                         debug!(
                             "fetch_group_offsets: resetting group coordinator for '{}'",
                             req.group
@@ -1761,6 +1815,7 @@ where
 
 fn __send_receive_any<T, V>(
     conn_pool: &mut network::Connections,
+    fallback_hosts: &[String],
     now: Instant,
     req: T,
 ) -> Result<V::R>
@@ -1769,7 +1824,7 @@ where
     V: FromByte,
 {
     let (correlation_id, request) = __encode_request(req)?;
-    let response = conn_pool.with_conn_any(now, |conn| {
+    let response = conn_pool.with_conn_any(fallback_hosts, now, |conn| {
         conn.send(&request)?;
         __get_response(conn, correlation_id)
     })?;
@@ -1798,7 +1853,7 @@ fn __encode_request<T: KafkaRequest>(request: T) -> Result<(i32, Vec<u8>)> {
     // ~ encode the request data
     request.encode(&mut buffer)?;
     // ~ put the size of the request data into the reserved area
-    let size = buffer.len() as i32 - 4;
+    let size = i32::try_from(buffer.len().saturating_sub(4)).map_err(|_| Error::CodecError)?;
     size.encode(&mut &mut buffer[..])?;
 
     trace!("__send_request: Sending bytes: {:?}", &buffer);
@@ -1848,7 +1903,17 @@ fn __retry_sleep(cfg: &ClientConfig) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MAX_DECOMPRESSED_BYTES, KafkaClient};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{DEFAULT_MAX_DECOMPRESSED_BYTES, GroupOffsetStorage, KafkaClient};
+    use crate::error::{Error, KafkaCode};
+    use crate::protocol;
+    use crate::test_support::{
+        encode_api_versions_v2, encode_find_coordinator_v2, encode_offset_commit_v7, read_frame,
+        write_frame,
+    };
 
     #[test]
     fn test_new_client_uses_default_max_decompressed_bytes() {
@@ -1864,5 +1929,138 @@ mod tests {
         let mut client = KafkaClient::new(vec!["localhost:9092".to_owned()]);
         client.set_max_decompressed_bytes(1024);
         assert_eq!(client.max_decompressed_bytes(), 1024);
+    }
+
+    #[test]
+    fn commit_offsets_stops_after_retry_max_attempts_on_group_load_in_progress() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = addr.to_string();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commit_attempts = 0u32;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                match req.api_key {
+                    18 => write_frame(&mut stream, &encode_api_versions_v2(corr)),
+                    10 => write_frame(
+                        &mut stream,
+                        &encode_find_coordinator_v2(corr, "127.0.0.1", port),
+                    ),
+                    8 => {
+                        commit_attempts += 1;
+                        let resp = encode_offset_commit_v7(
+                            corr,
+                            "t1",
+                            0,
+                            KafkaCode::GroupLoadInProgress as i16,
+                        );
+                        write_frame(&mut stream, &resp);
+                    }
+                    _ => panic!("unexpected api_key"),
+                }
+            }
+            commit_attempts
+        });
+
+        let mut client = KafkaClient::new(vec![host]);
+        client.set_group_offset_storage(Some(GroupOffsetStorage::Kafka));
+        client.set_retry_backoff_time(Duration::from_millis(1));
+        client.set_retry_max_attempts(3);
+        client
+            .state
+            .update_metadata(protocol::MetadataResponse {
+                brokers: vec![protocol::metadata::BrokerMetadata {
+                    node_id: 1,
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                    rack: String::new(),
+                }],
+                topics: vec![protocol::metadata::TopicMetadata {
+                    error: 0,
+                    topic: "t1".to_owned(),
+                    partitions: vec![protocol::metadata::PartitionMetadata {
+                        id: 0,
+                        leader: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let err = client.commit_offset("g1", "t1", 0, 10).unwrap_err();
+        drop(client);
+        let attempts = server.join().unwrap();
+
+        assert!(matches!(err, Error::Kafka(KafkaCode::GroupLoadInProgress)));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn commit_offsets_evicts_cached_coordinator_on_io_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = addr.to_string();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_frame(&mut stream).unwrap();
+            assert_eq!(req.api_key, 18);
+            write_frame(&mut stream, &encode_api_versions_v2(req.correlation_id));
+            // Read the OffsetCommit request and close socket abruptly.
+            let req = read_frame(&mut stream).unwrap();
+            assert_eq!(req.api_key, 8);
+            drop(stream);
+        });
+
+        let mut client = KafkaClient::new(vec![host]);
+        client.set_group_offset_storage(Some(GroupOffsetStorage::Kafka));
+        client
+            .state
+            .update_metadata(protocol::MetadataResponse {
+                brokers: vec![protocol::metadata::BrokerMetadata {
+                    node_id: 1,
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                    rack: String::new(),
+                }],
+                topics: vec![protocol::metadata::TopicMetadata {
+                    error: 0,
+                    topic: "t1".to_owned(),
+                    partitions: vec![protocol::metadata::PartitionMetadata {
+                        id: 0,
+                        leader: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        client.state.set_group_coordinator(
+            "g1",
+            &protocol::GroupCoordinatorResponse {
+                broker_id: 1,
+                host: "127.0.0.1".to_owned(),
+                port,
+                ..Default::default()
+            },
+        );
+        assert!(client.state.group_coordinator("g1").is_some());
+
+        let err = client.commit_offset("g1", "t1", 0, 10).unwrap_err();
+        server.join().unwrap();
+
+        assert!(matches!(err, Error::Io(_)));
+        assert_eq!(
+            client.state.group_coordinator("g1"),
+            None,
+            "cached group coordinator must be evicted on I/O error"
+        );
     }
 }

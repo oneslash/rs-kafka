@@ -60,8 +60,8 @@
 // XXX 2) Handle recoverable errors behind the scenes through retry attempts
 
 use crate::client::{self, KafkaClient};
-use crate::error::{Error, Result};
-use std::collections::HashMap;
+use crate::error::{Error, KafkaCode, Result};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::slice::from_ref;
@@ -93,13 +93,37 @@ pub const DEFAULT_REQUIRED_ACKS: RequiredAcks = RequiredAcks::One;
 /// A trait used by `Producer` to obtain the bytes `Record::key` and
 /// `Record::value` represent.  This leaves the choice of the types
 /// for `key` and `value` with the client.
+///
+/// Use `()` or `Option::None` to represent Kafka `null` (keyless records or
+/// compaction tombstones). Empty slices (`&[]`) and empty strings (`""`)
+/// represent present zero-length payloads rather than `null`.
 pub trait AsBytes {
     fn as_bytes(&self) -> &[u8];
+
+    /// Returns `None` for Kafka `null` (no key / tombstone) or `Some(bytes)`
+    /// for a present payload (including zero-length payloads).
+    fn as_optional_bytes(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
+    }
 }
 
 impl AsBytes for () {
     fn as_bytes(&self) -> &[u8] {
         &[]
+    }
+
+    fn as_optional_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+impl<T: AsBytes> AsBytes for Option<T> {
+    fn as_bytes(&self) -> &[u8] {
+        self.as_ref().map_or(&[], AsBytes::as_bytes)
+    }
+
+    fn as_optional_bytes(&self) -> Option<&[u8]> {
+        self.as_ref().and_then(AsBytes::as_optional_bytes)
     }
 }
 
@@ -241,7 +265,9 @@ impl Producer {
     pub fn from_hosts(hosts: Vec<String>) -> Builder<DefaultPartitioner> {
         Builder::new(None, hosts)
     }
+}
 
+impl<P> Producer<P> {
     /// Borrows the underlying kafka client.
     #[must_use]
     pub fn client(&self) -> &KafkaClient {
@@ -257,6 +283,20 @@ impl Producer {
     #[must_use]
     pub fn into_client(self) -> KafkaClient {
         self.client
+    }
+
+    /// Refreshes cluster metadata on the underlying client and updates this
+    /// producer's cached partition table.
+    pub fn refresh_metadata(&mut self) -> Result<()> {
+        self.client.load_metadata_all()?;
+        self.state.refresh_partitions(&self.client);
+        Ok(())
+    }
+
+    fn refresh_topics_metadata(&mut self, topics: &[&str]) -> Result<()> {
+        self.client.load_metadata_no_auto_create(topics)?;
+        self.state.refresh_partitions(&self.client);
+        Ok(())
     }
 }
 
@@ -274,14 +314,18 @@ impl<P: Partitioner> Producer<P> {
             // consider the send-data request blindly as successful
             Ok(())
         } else {
-            assert_eq!(1, rs.len());
-            let mut produce_confirm = rs.pop().unwrap();
+            if rs.len() != 1 {
+                return Err(Error::CodecError);
+            }
+            let mut produce_confirm = rs.pop().ok_or(Error::CodecError)?;
 
-            assert_eq!(1, produce_confirm.partition_confirms.len());
+            if produce_confirm.partition_confirms.len() != 1 {
+                return Err(Error::CodecError);
+            }
             produce_confirm
                 .partition_confirms
                 .pop()
-                .unwrap()
+                .ok_or(Error::CodecError)?
                 .offset
                 .map_err(Error::Kafka)?;
             Ok(())
@@ -296,36 +340,143 @@ impl<P: Partitioner> Producer<P> {
         K: AsBytes,
         V: AsBytes,
     {
+        let mut resolved = self.resolve_records(recs);
+
+        let mut confirms = match self.client.internal_produce_messages(
+            self.config.required_acks,
+            self.config.ack_timeout,
+            &resolved,
+        ) {
+            Ok(confirms) => confirms,
+            Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)) => {
+                // Topic or partition leader may have appeared or moved since
+                // metadata was last loaded. Refresh only the batch's topics
+                // without auto-creating missing topics, re-resolve, and retry.
+                let batch_topics = unique_topics(recs.iter().map(|r| r.topic));
+                self.refresh_topics_metadata(&batch_topics)?;
+                resolved = self.resolve_records(recs);
+                self.client.internal_produce_messages(
+                    self.config.required_acks,
+                    self.config.ack_timeout,
+                    &resolved,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+
+        let stale_partitions: HashSet<(String, i32)> = confirms
+            .iter()
+            .flat_map(|c| {
+                c.partition_confirms
+                    .iter()
+                    .filter(|pc| is_stale_metadata_code(pc.offset.err()))
+                    .map(move |pc| (c.topic.clone(), pc.partition))
+            })
+            .collect();
+
+        if !stale_partitions.is_empty() {
+            debug!(
+                "send_all: refreshing metadata and retrying {} stale partition(s)",
+                stale_partitions.len()
+            );
+            let stale_topics = unique_topics(stale_partitions.iter().map(|(t, _)| t.as_str()));
+            self.refresh_topics_metadata(&stale_topics)?;
+            let retry_msgs: Vec<&client::ProduceMessage<'_, '_>> = resolved
+                .iter()
+                .filter(|m| stale_partitions.contains(&(m.topic.to_owned(), m.partition)))
+                .collect();
+            if !retry_msgs.is_empty() {
+                let retry_confirms = self.client.internal_produce_messages(
+                    self.config.required_acks,
+                    self.config.ack_timeout,
+                    retry_msgs,
+                )?;
+                merge_produce_confirms(&mut confirms, retry_confirms);
+            }
+        }
+
+        Ok(confirms)
+    }
+
+    fn resolve_records<'a, 'b, K, V>(
+        &mut self,
+        recs: &'b [Record<'a, K, V>],
+    ) -> Vec<client::ProduceMessage<'a, 'b>>
+    where
+        K: AsBytes,
+        V: AsBytes,
+    {
         let partitioner = &mut self.state.partitioner;
         let partitions = &self.state.partitions;
-        let client = &mut self.client;
-        let config = &self.config;
-
-        client.internal_produce_messages(
-            config.required_acks,
-            config.ack_timeout,
-            recs.iter().map(|r| {
+        recs.iter()
+            .map(|r| {
                 let mut m = client::ProduceMessage {
-                    key: to_option(r.key.as_bytes()),
-                    value: to_option(r.value.as_bytes()),
+                    key: r.key.as_optional_bytes(),
+                    value: r.value.as_optional_bytes(),
                     topic: r.topic,
                     partition: r.partition,
                 };
                 partitioner.partition(Topics::new(partitions), &mut m);
                 m
-            }),
-        )
+            })
+            .collect()
     }
 }
 
-fn to_option(data: &[u8]) -> Option<&[u8]> {
-    if data.is_empty() { None } else { Some(data) }
+fn unique_topics<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut topics = Vec::new();
+    for topic in iter {
+        if !topics.contains(&topic) {
+            topics.push(topic);
+        }
+    }
+    topics
+}
+
+fn is_stale_metadata_code(code: Option<KafkaCode>) -> bool {
+    matches!(
+        code,
+        Some(
+            KafkaCode::NotLeaderForPartition
+                | KafkaCode::LeaderNotAvailable
+                | KafkaCode::UnknownTopicOrPartition
+        )
+    )
+}
+
+fn merge_produce_confirms(base: &mut Vec<ProduceConfirm>, updates: Vec<ProduceConfirm>) {
+    for update in updates {
+        if let Some(existing_topic) = base.iter_mut().find(|c| c.topic == update.topic) {
+            for pc in update.partition_confirms {
+                if let Some(existing_pc) = existing_topic
+                    .partition_confirms
+                    .iter_mut()
+                    .find(|ep| ep.partition == pc.partition)
+                {
+                    *existing_pc = pc;
+                } else {
+                    existing_topic.partition_confirms.push(pc);
+                }
+            }
+        } else {
+            base.push(update);
+        }
+    }
 }
 
 // --------------------------------------------------------------------
 
 impl<P> State<P> {
-    fn new(client: &mut KafkaClient, partitioner: P) -> State<P> {
+    fn new(client: &KafkaClient, partitioner: P) -> State<P> {
+        let mut state = State {
+            partitions: HashMap::new(),
+            partitioner,
+        };
+        state.refresh_partitions(client);
+        state
+    }
+
+    fn refresh_partitions(&mut self, client: &KafkaClient) {
         let ts = client.topics();
         let mut ids = HashMap::with_capacity(ts.len());
         for t in ts {
@@ -338,10 +489,7 @@ impl<P> State<P> {
                 },
             );
         }
-        State {
-            partitions: ids,
-            partitioner,
-        }
+        self.partitions = ids;
     }
 }
 
@@ -383,10 +531,16 @@ impl Builder {
         if let Some(ref c) = b.client {
             b.compression = c.compression();
             b.conn_idle_timeout = c.connection_idle_timeout();
+            #[cfg(feature = "producer_timestamp")]
+            {
+                b.producer_timestamp = c.producer_timestamp();
+            }
         }
         b
     }
+}
 
+impl<P> Builder<P> {
     /// Specifies the security config to use.
     /// See `KafkaClient::new_secure` for more info.
     #[cfg(feature = "security")]
@@ -442,7 +596,7 @@ impl Builder {
     }
 
     #[cfg(feature = "producer_timestamp")]
-    /// Sets the compression algorithm to use when sending out data.
+    /// Sets the timestamp type to use when sending out data.
     ///
     /// See `KafkaClient::set_producer_timestamp`.
     #[must_use]
@@ -450,9 +604,7 @@ impl Builder {
         self.producer_timestamp = Some(timestamp);
         self
     }
-}
 
-impl<P> Builder<P> {
     /// Sets the partitioner to dispatch when sending messages without
     /// an explicit partition assignment.
     pub fn with_partitioner<Q: Partitioner>(self, partitioner: Q) -> Builder<Q> {
@@ -464,10 +616,10 @@ impl<P> Builder<P> {
             conn_idle_timeout: self.conn_idle_timeout,
             required_acks: self.required_acks,
             partitioner,
-            security_config: None,
-            client_id: None,
+            security_config: self.security_config,
+            client_id: self.client_id,
             #[cfg(feature = "producer_timestamp")]
-            producer_timestamp: None,
+            producer_timestamp: self.producer_timestamp,
         }
     }
 
@@ -513,7 +665,7 @@ impl<P> Builder<P> {
             client.load_metadata_all()?;
         }
         // ~ create producer state
-        let state = State::new(&mut client, self.partitioner);
+        let state = State::new(&client, self.partitioner);
         Ok(Producer {
             client,
             state,
@@ -826,5 +978,175 @@ mod default_partitioner_tests {
         // here it is a topic with a total of 10 partitions
         let p2 = assert_partitioning(&h, &mut p, "contents", "B" /* ascii: 66 */);
         assert_eq!(6, p2);
+    }
+
+    #[test]
+    fn builder_with_partitioner_preserves_client_id_and_security() {
+        struct FixedPartitioner;
+        impl Partitioner for FixedPartitioner {
+            fn partition(&mut self, _: Topics<'_>, msg: &mut client::ProduceMessage<'_, '_>) {
+                msg.partition = 0;
+            }
+        }
+
+        let builder = super::Producer::from_hosts(vec!["localhost:9092".to_owned()])
+            .with_client_id("my-producer".to_owned());
+        #[cfg(feature = "security")]
+        let builder = builder.with_security(crate::client::SecurityConfig::new(
+            crate::client::TlsConnector::default(),
+        ));
+        let builder = builder.with_partitioner(FixedPartitioner);
+        assert_eq!(builder.client_id.as_deref(), Some("my-producer"));
+        #[cfg(feature = "security")]
+        assert!(builder.security_config.is_some());
+
+        // Also ensure builder methods can be chained after `with_partitioner`.
+        let builder2 = super::Producer::from_hosts(vec!["localhost:9092".to_owned()])
+            .with_partitioner(FixedPartitioner)
+            .with_client_id("after-partitioner".to_owned());
+        assert_eq!(builder2.client_id.as_deref(), Some("after-partitioner"));
+    }
+
+    #[test]
+    fn as_bytes_distinguishes_null_from_empty_payload() {
+        use super::AsBytes;
+
+        struct CustomBytes(Vec<u8>);
+        impl AsBytes for CustomBytes {
+            fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        assert_eq!(().as_optional_bytes(), None);
+        assert_eq!(Option::<&[u8]>::None.as_optional_bytes(), None);
+        assert_eq!("".as_optional_bytes(), Some(&[][..]));
+        assert_eq!(String::new().as_optional_bytes(), Some(&[][..]));
+        assert_eq!((&[][..]).as_optional_bytes(), Some(&[][..]));
+        assert_eq!(Vec::<u8>::new().as_optional_bytes(), Some(&[][..]));
+        assert_eq!(Some("").as_optional_bytes(), Some(&[][..]));
+        assert_eq!(CustomBytes(Vec::new()).as_optional_bytes(), Some(&[][..]));
+    }
+
+    #[test]
+    fn producer_send_refreshes_metadata_and_retries_on_not_leader() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::ToByte;
+        use crate::error::KafkaCode;
+        use crate::test_support::{
+            encode_api_versions_v2, encode_single_partition_metadata_v8, read_frame, write_frame,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut produce_calls = 0usize;
+            let mut refresh_auto_create = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        if metadata_calls == 2 {
+                            // Last 3 bytes: allow_auto_topic_creation, cluster_auth, topic_auth
+                            refresh_auto_create = Some(req.body[req.body.len() - 3]);
+                        }
+                        encode_single_partition_metadata_v8(corr, port, "t1", 1)
+                    }
+                    0 => {
+                        produce_calls += 1;
+                        let err_code = if produce_calls == 1 {
+                            KafkaCode::NotLeaderForPartition as i16
+                        } else {
+                            0
+                        };
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap(); // topics
+                        "t1".encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap(); // partitions
+                        (0i32).encode(&mut buf).unwrap(); // partition 0
+                        err_code.encode(&mut buf).unwrap();
+                        (42i64).encode(&mut buf).unwrap(); // base_offset
+                        (-1i64).encode(&mut buf).unwrap(); // log_append_time
+                        (0i64).encode(&mut buf).unwrap(); // log_start_offset
+                        (0i32).encode(&mut buf).unwrap(); // record_errors
+                        (-1i16).encode(&mut buf).unwrap(); // error_message null
+                        (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            (metadata_calls, produce_calls, refresh_auto_create)
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
+            .create()
+            .unwrap();
+        producer
+            .send(&super::Record::from_value("t1", b"payload".as_slice()))
+            .unwrap();
+        drop(producer);
+
+        let (metadata_calls, produce_calls, refresh_auto_create) = server.join().unwrap();
+        assert_eq!(metadata_calls, 2);
+        assert_eq!(produce_calls, 2);
+        assert_eq!(refresh_auto_create, Some(0));
+    }
+
+    #[test]
+    fn producer_send_returns_codec_error_on_empty_produce_response() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::ToByte;
+        use crate::error::Error;
+        use crate::test_support::{
+            encode_api_versions_v2, encode_single_partition_metadata_v8, read_frame, write_frame,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => encode_single_partition_metadata_v8(corr, port, "t1", 1),
+                    0 => {
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
+            .create()
+            .unwrap();
+        let err = producer
+            .send(&super::Record::from_value("t1", b"payload".as_slice()))
+            .unwrap_err();
+        drop(producer);
+        server.join().unwrap();
+
+        assert!(matches!(err, Error::CodecError));
     }
 }

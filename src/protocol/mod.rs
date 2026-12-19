@@ -94,7 +94,7 @@ pub trait ResponseParser {
 // --------------------------------------------------------------------
 
 impl KafkaCode {
-    fn from_protocol(n: i16) -> Option<KafkaCode> {
+    pub(crate) fn from_protocol(n: i16) -> Option<KafkaCode> {
         match n {
             0 => None,
             -1 => Some(KafkaCode::Unknown),

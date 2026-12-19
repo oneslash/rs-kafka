@@ -156,14 +156,28 @@ fn determine_partitions<'a>(
     })?;
 
     let ps = if req_partitions.is_empty() {
-        // ~ no partitions configured ... use all available
+        // ~ no partitions configured ... subscribe to all partitions, requiring
+        // every partition to have an assigned leader rather than silently
+        // dropping leaderless partitions for the lifetime of the consumer.
+        if avail_partitions.is_empty() {
+            return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+        }
         let mut ps: Vec<i32> = Vec::with_capacity(avail_partitions.len());
-
-        ps.extend(avail_partitions.iter().map(|p| p.id()));
+        for part in &avail_partitions {
+            if !part.is_available() {
+                debug!(
+                    "determine_partitions: partition has no leader: \"{}:{}\"",
+                    topic,
+                    part.id()
+                );
+                return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+            }
+            ps.push(part.id());
+        }
         ps
     } else {
-        // ~ validate that all partitions we're going to consume are
-        // available
+        // ~ validate that all partitions we're going to consume exist and are
+        // currently available (have an assigned leader)
         let mut ps: Vec<i32> = Vec::with_capacity(req_partitions.len());
         for &p in req_partitions {
             match avail_partitions.partition(p) {
@@ -174,6 +188,13 @@ fn determine_partitions<'a>(
                         topic, p, metadata
                     );
                     return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+                }
+                Some(part) if !part.is_available() => {
+                    debug!(
+                        "determine_partitions: partition has no leader: \"{}:{}\"",
+                        topic, p
+                    );
+                    return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
                 }
                 Some(_) => ps.push(p),
             }
@@ -213,27 +234,93 @@ fn load_consumed_offsets(
         }),
     )?;
     for (topic, pos) in tpos {
+        let topic_ref = assignments.topic_ref(&topic).ok_or(Error::CodecError)?;
         for po in pos {
-            if po.offset != -1 {
-                offs.insert(
-                    TopicPartition {
-                        topic_ref: assignments.topic_ref(&topic).expect("non-assigned topic"),
-                        partition: po.partition,
-                    },
-                    // the committed offset is the next message to be fetched, so
-                    // the last consumed message is that - 1
-                    ConsumedOffset {
-                        offset: po.offset - 1,
-                        dirty: false,
-                    },
-                );
+            if po.offset == -1 {
+                continue;
             }
+            if po.offset < -1 {
+                return Err(Error::CodecError);
+            }
+            offs.insert(
+                TopicPartition {
+                    topic_ref,
+                    partition: po.partition,
+                },
+                // the committed offset is the next message to be fetched, so
+                // the last consumed message is that - 1
+                ConsumedOffset {
+                    offset: po.offset - 1,
+                    dirty: false,
+                },
+            );
         }
     }
 
     debug!("load_consumed_offsets: constructed consumed: {:#?}", offs);
 
     Ok(offs)
+}
+
+pub(crate) fn load_partition_offsets(
+    client: &mut KafkaClient,
+    topics: &[&str],
+    offset: FetchOffset,
+) -> Result<HashMap<String, HashMap<i32, i64, PartitionHasher>>> {
+    let toffs = client.fetch_offsets(topics, offset)?;
+    let mut m = HashMap::with_capacity(toffs.len());
+    for (topic, poffs) in toffs {
+        let mut pidx = HashMap::with_capacity_and_hasher(poffs.len(), PartitionHasher::default());
+
+        for poff in poffs {
+            pidx.insert(poff.partition, poff.offset);
+        }
+
+        m.insert(topic, pidx);
+    }
+    Ok(m)
+}
+
+fn committed_next_offset_in_range(
+    consumed_offset: Option<i64>,
+    e_off: i64,
+    l_off: i64,
+) -> Option<i64> {
+    let next_offset = consumed_offset?.checked_add(1)?;
+    if e_off >= 0 && l_off >= 0 && next_offset >= e_off && next_offset <= l_off {
+        Some(next_offset)
+    } else {
+        None
+    }
+}
+
+fn resolve_committed_or_fallback_offset(
+    consumed_offset: Option<i64>,
+    e_off: i64,
+    l_off: i64,
+    fallback_offset: FetchOffset,
+    by_time_offset: Option<i64>,
+) -> Result<i64> {
+    if e_off < 0 || l_off < 0 {
+        return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+    }
+
+    if let Some(next_offset) = committed_next_offset_in_range(consumed_offset, e_off, l_off) {
+        return Ok(next_offset);
+    }
+
+    match fallback_offset {
+        FetchOffset::Latest => Ok(l_off),
+        FetchOffset::Earliest => Ok(e_off),
+        FetchOffset::ByTime(_) => match by_time_offset {
+            Some(offset) if offset >= 0 => Ok(offset),
+            // Kafka returns -1 when no record has timestamp >= requested time;
+            // fall back to latest so polling begins at newly arriving records.
+            Some(-1) => Ok(l_off),
+            Some(_) => Err(Error::CodecError),
+            None => Err(Error::Kafka(KafkaCode::LeaderNotAvailable)),
+        },
+    }
 }
 
 /// Fetches the "next fetch" offsets/states based on the specified
@@ -246,26 +333,6 @@ fn load_fetch_states(
     consumed_offsets: &HashMap<TopicPartition, ConsumedOffset, PartitionHasher>,
     result_capacity: usize,
 ) -> Result<HashMap<TopicPartition, FetchState, PartitionHasher>> {
-    fn load_partition_offsets(
-        client: &mut KafkaClient,
-        topics: &[&str],
-        offset: FetchOffset,
-    ) -> Result<HashMap<String, HashMap<i32, i64, PartitionHasher>>> {
-        let toffs = client.fetch_offsets(topics, offset)?;
-        let mut m = HashMap::with_capacity(toffs.len());
-        for (topic, poffs) in toffs {
-            let mut pidx =
-                HashMap::with_capacity_and_hasher(poffs.len(), PartitionHasher::default());
-
-            for poff in poffs {
-                pidx.insert(poff.partition, poff.offset);
-            }
-
-            m.insert(topic, pidx);
-        }
-        Ok(m)
-    }
-
     let mut fetch_offsets =
         HashMap::with_capacity_and_hasher(result_capacity, PartitionHasher::default());
     let max_bytes = client.fetch_max_bytes_per_partition();
@@ -274,78 +341,110 @@ fn load_fetch_states(
         // ~ if there are no offsets on behalf of the consumer
         // group - if any - we can directly use the fallback offsets.
         let offsets = load_partition_offsets(client, &subscription_topics, config.fallback_offset)?;
+        let mut latest_cache = None;
         for s in subscriptions {
+            let topic = s.assignment.topic();
             let topic_ref = assignments
-                .topic_ref(s.assignment.topic())
+                .topic_ref(topic)
                 .expect("unassigned subscription");
-            match offsets.get(s.assignment.topic()) {
-                None => {
-                    debug!(
-                        "load_fetch_states: failed to load fallback offsets for: {}",
-                        s.assignment.topic()
-                    );
-                    return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
-                }
-                Some(offsets) => {
-                    for p in &s.partitions {
-                        fetch_offsets.insert(
-                            TopicPartition {
-                                topic_ref,
-                                partition: *p,
-                            },
-                            FetchState {
-                                offset: *offsets.get(p).unwrap_or(&-1),
-                                max_bytes,
-                            },
-                        );
+            let Some(topic_offsets) = offsets.get(topic) else {
+                debug!(
+                    "load_fetch_states: failed to load fallback offsets for: {}",
+                    topic
+                );
+                return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+            };
+            for &p in &s.partitions {
+                let Some(&raw_offset) = topic_offsets.get(&p) else {
+                    return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+                };
+                let offset = if raw_offset == -1
+                    && matches!(config.fallback_offset, FetchOffset::ByTime(_))
+                {
+                    if latest_cache.is_none() {
+                        latest_cache = Some(load_partition_offsets(
+                            client,
+                            &subscription_topics,
+                            FetchOffset::Latest,
+                        )?);
                     }
-                }
+                    latest_cache
+                        .as_ref()
+                        .and_then(|m| m.get(topic))
+                        .and_then(|ps| ps.get(&p))
+                        .copied()
+                        .filter(|&o| o >= 0)
+                        .ok_or(Error::Kafka(KafkaCode::LeaderNotAvailable))?
+                } else if raw_offset < 0 {
+                    return Err(Error::CodecError);
+                } else {
+                    raw_offset
+                };
+                fetch_offsets.insert(
+                    TopicPartition {
+                        topic_ref,
+                        partition: p,
+                    },
+                    FetchState { offset, max_bytes },
+                );
             }
         }
     } else {
         // fetch the earliest and latest available offsets
         let latest = load_partition_offsets(client, &subscription_topics, FetchOffset::Latest)?;
         let earliest = load_partition_offsets(client, &subscription_topics, FetchOffset::Earliest)?;
+        let mut by_time_cache = None;
         // ~ for each subscribed partition if we have a
-        // consumed_offset verify it is in the earliest/latest range
-        // and use that consumed_offset+1 as the fetch_message.
+        // consumed_offset verify its next offset (consumed_offset + 1)
+        // is in the [earliest, latest] range and use it.
         for s in subscriptions {
+            let topic = s.assignment.topic();
             let topic_ref = assignments
-                .topic_ref(s.assignment.topic())
+                .topic_ref(topic)
                 .expect("unassigned subscription");
-            for p in &s.partitions {
-                let l_off = *latest
-                    .get(s.assignment.topic())
-                    .and_then(|ps| ps.get(p))
-                    .unwrap_or(&-1);
-                let e_off = *earliest
-                    .get(s.assignment.topic())
-                    .and_then(|ps| ps.get(p))
-                    .unwrap_or(&-1);
+            for &p in &s.partitions {
+                let l_off = latest
+                    .get(topic)
+                    .and_then(|ps| ps.get(&p))
+                    .copied()
+                    .unwrap_or(-1);
+                let e_off = earliest
+                    .get(topic)
+                    .and_then(|ps| ps.get(&p))
+                    .copied()
+                    .unwrap_or(-1);
 
                 let tp = TopicPartition {
                     topic_ref,
-                    partition: *p,
+                    partition: p,
+                };
+                let co = consumed_offsets.get(&tp).map(|c| c.offset);
+                let by_time_offset = if committed_next_offset_in_range(co, e_off, l_off).is_none()
+                    && matches!(config.fallback_offset, FetchOffset::ByTime(_))
+                {
+                    if by_time_cache.is_none() {
+                        by_time_cache = Some(load_partition_offsets(
+                            client,
+                            &subscription_topics,
+                            config.fallback_offset,
+                        )?);
+                    }
+                    by_time_cache
+                        .as_ref()
+                        .and_then(|m| m.get(topic))
+                        .and_then(|ps| ps.get(&p))
+                        .copied()
+                } else {
+                    None
                 };
 
-                // the "latest" offset is the offset of the "next coming message"
-                let offset = match consumed_offsets.get(&tp) {
-                    Some(co) if co.offset >= e_off && co.offset < l_off => co.offset + 1,
-                    _ => match config.fallback_offset {
-                        FetchOffset::Latest => l_off,
-                        FetchOffset::Earliest => e_off,
-                        FetchOffset::ByTime(_) => {
-                            debug!(
-                                "cannot determine fetch offset \
-                                        (group: {} / topic: {} / partition: {})",
-                                &config.group,
-                                s.assignment.topic(),
-                                p
-                            );
-                            return Err(Error::Kafka(KafkaCode::Unknown));
-                        }
-                    },
-                };
+                let offset = resolve_committed_or_fallback_offset(
+                    co,
+                    e_off,
+                    l_off,
+                    config.fallback_offset,
+                    by_time_offset,
+                )?;
                 fetch_offsets.insert(tp, FetchState { offset, max_bytes });
             }
         }
@@ -392,5 +491,177 @@ impl fmt::Debug for TopicPartitionsDebug<'_> {
             )?;
         }
         write!(f, "]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{determine_partitions, resolve_committed_or_fallback_offset};
+    use crate::client::{FetchOffset, KafkaClient};
+    use crate::consumer::assignment;
+    use crate::error::{Error, KafkaCode};
+    use std::collections::HashMap;
+
+    #[test]
+    fn committed_offset_equal_to_earliest_is_in_range() {
+        // Simulates `kafka-consumer-groups --reset-offsets --to-earliest` or
+        // log retention advancing up to the consumer's committed offset (100).
+        // Stored `consumed_offset` is `committed - 1 = 99`.
+        let next =
+            resolve_committed_or_fallback_offset(Some(99), 100, 150, FetchOffset::Latest, None)
+                .unwrap();
+        assert_eq!(next, 100);
+    }
+
+    #[test]
+    fn committed_offset_zero_is_in_range() {
+        // Committed offset 0 -> stored consumed_offset is -1, next offset is 0.
+        let next = resolve_committed_or_fallback_offset(Some(-1), 0, 50, FetchOffset::Latest, None)
+            .unwrap();
+        assert_eq!(next, 0);
+    }
+
+    #[test]
+    fn committed_offset_equal_to_latest_is_in_range() {
+        // Caught up to end of partition (committed 150 == latest 150).
+        let next =
+            resolve_committed_or_fallback_offset(Some(149), 100, 150, FetchOffset::Earliest, None)
+                .unwrap();
+        assert_eq!(next, 150);
+
+        // Empty partition after retention where earliest == latest == committed.
+        let next =
+            resolve_committed_or_fallback_offset(Some(99), 100, 100, FetchOffset::Earliest, None)
+                .unwrap();
+        assert_eq!(next, 100);
+    }
+
+    #[test]
+    fn out_of_range_committed_offset_uses_fallback() {
+        // Behind retention (committed 50 < earliest 100).
+        assert_eq!(
+            resolve_committed_or_fallback_offset(Some(49), 100, 150, FetchOffset::Earliest, None)
+                .unwrap(),
+            100
+        );
+        assert_eq!(
+            resolve_committed_or_fallback_offset(Some(49), 100, 150, FetchOffset::Latest, None)
+                .unwrap(),
+            150
+        );
+        // Ahead of latest (committed 200 > latest 150).
+        assert_eq!(
+            resolve_committed_or_fallback_offset(Some(199), 100, 150, FetchOffset::Latest, None)
+                .unwrap(),
+            150
+        );
+    }
+
+    #[test]
+    fn by_time_fallback_handles_found_and_not_found() {
+        // Uncommitted partition with ByTime fallback returning a concrete offset.
+        assert_eq!(
+            resolve_committed_or_fallback_offset(None, 10, 50, FetchOffset::ByTime(1234), Some(25))
+                .unwrap(),
+            25
+        );
+        // Kafka returns -1 when no record has timestamp >= requested time -> fall back to latest.
+        assert_eq!(
+            resolve_committed_or_fallback_offset(None, 10, 50, FetchOffset::ByTime(9999), Some(-1))
+                .unwrap(),
+            50
+        );
+    }
+
+    #[test]
+    fn missing_broker_offsets_return_leader_not_available() {
+        assert!(matches!(
+            resolve_committed_or_fallback_offset(None, -1, 50, FetchOffset::Latest, None),
+            Err(Error::Kafka(KafkaCode::LeaderNotAvailable))
+        ));
+        assert!(matches!(
+            resolve_committed_or_fallback_offset(None, 10, -1, FetchOffset::Latest, None),
+            Err(Error::Kafka(KafkaCode::LeaderNotAvailable))
+        ));
+    }
+
+    #[test]
+    fn determine_partitions_errors_on_unknown_topic() {
+        let client = KafkaClient::new(Vec::new());
+        let assignments = assignment::from_map(HashMap::from([("missing".to_owned(), vec![])]));
+        let err = determine_partitions(&assignments.as_slice()[0], &client.topics())
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            Error::Kafka(KafkaCode::UnknownTopicOrPartition)
+        ));
+    }
+
+    #[test]
+    fn determine_partitions_rejects_leaderless_partition_on_whole_topic() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::ToByte;
+        use crate::test_support::{encode_api_versions_v2, read_frame, write_frame};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v2(corr),
+                    3 => {
+                        // Two partitions: p0 has leader 1, p1 is leaderless (-1).
+                        let mut buf = Vec::new();
+                        corr.encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        "127.0.0.1".encode(&mut buf).unwrap();
+                        port.encode(&mut buf).unwrap();
+                        "".encode(&mut buf).unwrap();
+                        "cluster".encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        "t1".encode(&mut buf).unwrap();
+                        (0i8).encode(&mut buf).unwrap();
+                        (2i32).encode(&mut buf).unwrap();
+                        for (pid, leader) in [(0i32, 1i32), (1i32, -1i32)] {
+                            (0i16).encode(&mut buf).unwrap();
+                            pid.encode(&mut buf).unwrap();
+                            leader.encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                            (0i32).encode(&mut buf).unwrap();
+                        }
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let mut client = KafkaClient::new(vec![addr.to_string()]);
+        client.load_metadata_all().unwrap();
+        drop(client.topics());
+        let assignments = assignment::from_map(HashMap::from([("t1".to_owned(), vec![])]));
+        let err = determine_partitions(&assignments.as_slice()[0], &client.topics())
+            .err()
+            .unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        assert!(matches!(err, Error::Kafka(KafkaCode::LeaderNotAvailable)));
     }
 }

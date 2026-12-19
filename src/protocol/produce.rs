@@ -3,10 +3,12 @@ use std::io::{Read, Write};
 use crate::codecs::{FromByte, ToByte};
 use crate::compression::Compression;
 
-use crate::error::{KafkaCode, Result};
+use crate::error::{Error, KafkaCode, Result};
 
 use super::API_KEY_PRODUCE;
 use super::records::encode_record_batch;
+#[cfg(feature = "producer_timestamp")]
+use super::records::encode_record_batch_with_timestamp_attr;
 use super::{HeaderRequest, HeaderResponse};
 use crate::producer::{ProduceConfirm, ProducePartitionConfirm};
 
@@ -178,7 +180,8 @@ impl ToByte for TopicPartitionProduceRequest<'_> {
     // render: TopicName [Partition MessageSetSize MessageSet]
     fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
         self.topic.encode(buffer)?;
-        (self.partitions.len() as i32).encode(buffer)?;
+        let len = i32::try_from(self.partitions.len()).map_err(|_| Error::CodecError)?;
+        len.encode(buffer)?;
         for e in &self.partitions {
             #[cfg(not(feature = "producer_timestamp"))]
             e.encode_partition(buffer, self.compression)?;
@@ -218,9 +221,20 @@ impl PartitionProduceRequest<'_> {
         &self,
         out: &mut W,
         compression: Compression,
-        _timestamp: ProducerTimestamp,
+        timestamp: ProducerTimestamp,
     ) -> Result<()> {
-        self.encode_partition(out, compression)
+        self.partition.encode(out)?;
+
+        let mut msgs = Vec::with_capacity(self.messages.len());
+        for msg in &self.messages {
+            msgs.push((msg.key, msg.value));
+        }
+        let batch = encode_record_batch_with_timestamp_attr(
+            &msgs,
+            compression,
+            i16::from(timestamp as u8),
+        )?;
+        batch.encode(out)
     }
 }
 

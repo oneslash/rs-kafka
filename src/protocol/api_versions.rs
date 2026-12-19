@@ -129,12 +129,28 @@ impl FromByte for ApiVersionsResponse {
 
     #[allow(unused_must_use)]
     fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.error_code.decode(buffer),
-            self.api_keys.decode(buffer),
+        self.header.decode(buffer)?;
+        self.error_code.decode(buffer)?;
+        self.api_keys.decode(buffer)?;
+        // Per KIP-35 / KIP-511, when a broker does not support the requested
+        // ApiVersions version, it replies with UNSUPPORTED_VERSION (35) using
+        // the v0 response shape (which omits `throttle_time_ms`).
+        if self.error_code == KafkaCode::UnsupportedVersion as i16 {
+            match self.throttle_time_ms.decode(buffer) {
+                Ok(()) => Ok(()),
+                Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    self.throttle_time_ms = 0;
+                    Ok(())
+                }
+                Err(Error::UnexpectedEOF) => {
+                    self.throttle_time_ms = 0;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
             self.throttle_time_ms.decode(buffer)
-        )
+        }
     }
 }
 
@@ -217,5 +233,23 @@ mod tests {
                 .select_highest_common_version(999, &[0, 1])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_api_versions_response_v0_fallback_on_unsupported_version() {
+        let mut buf = Vec::new();
+        (7i32).encode(&mut buf).unwrap(); // correlation_id
+        (crate::error::KafkaCode::UnsupportedVersion as i16)
+            .encode(&mut buf)
+            .unwrap();
+        (0i32).encode(&mut buf).unwrap(); // empty api_keys, no throttle_time_ms
+
+        let resp = ApiVersionsResponse::decode_new(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(resp.throttle_time_ms, 0);
+        let err = resp.into_broker_api_versions().unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::Error::Kafka(crate::error::KafkaCode::UnsupportedVersion)
+        ));
     }
 }

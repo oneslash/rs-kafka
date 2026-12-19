@@ -2,7 +2,7 @@ use std::collections::hash_map::{Entry, HashMap, Keys};
 use std::convert::AsRef;
 use std::slice;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, KafkaCode, Result};
 use crate::protocol;
 
 #[derive(Debug)]
@@ -227,8 +227,12 @@ impl ClientState {
     pub fn contains_topic_partition(&self, topic: &str, partition_id: i32) -> bool {
         self.topic_partitions
             .get(topic)
-            .map(|tp| tp.partition(partition_id))
+            .and_then(|tp| tp.partition(partition_id))
             .is_some()
+    }
+
+    pub fn broker_hosts(&self) -> Vec<String> {
+        self.brokers.iter().map(|b| b.host.clone()).collect()
     }
 
     pub fn topic_names(&self) -> TopicNames<'_> {
@@ -261,9 +265,10 @@ impl ClientState {
 
     /// Clears all metadata.
     pub fn clear_metadata(&mut self) {
-        // ~ important to clear both since one references the other
-        // through `BrokerIndex`
+        // ~ important to clear all three since `topic_partitions` and
+        // `group_coordinators` reference `brokers` through `BrokerRef`
         self.topic_partitions.clear();
+        self.group_coordinators.clear();
         self.brokers.clear();
     }
 
@@ -281,6 +286,26 @@ impl ClientState {
 
         // ~ now update partitions
         for t in md.topics {
+            if let Some(err_code) = KafkaCode::from_protocol(t.error) {
+                match err_code {
+                    KafkaCode::UnknownTopicOrPartition
+                    | KafkaCode::TopicAuthorizationFailed
+                    | KafkaCode::InvalidTopic => {
+                        debug!(
+                            "update_metadata: removing/skipping topic '{}' due to {:?}",
+                            t.topic, err_code
+                        );
+                        topic_partitions.remove(&t.topic);
+                    }
+                    _ => {
+                        debug!(
+                            "update_metadata: skipping topic '{}' with transient error {:?}",
+                            t.topic, err_code
+                        );
+                    }
+                }
+                continue;
+            }
             // ~ get a mutable reference to the partitions vector
             // (maintained in self.topic_partitions) for the topic
             let tps = match topic_partitions.entry(t.topic) {
@@ -289,7 +314,7 @@ impl ClientState {
                     match (ps.len(), t.partitions.len()) {
                         (n, m) if n > m => ps.truncate(m),
                         (n, m) if n < m => {
-                            ps.reserve(m);
+                            ps.reserve(m - n);
                             for _ in 0..(m - n) {
                                 ps.push(TopicPartition::new());
                             }
@@ -338,7 +363,7 @@ impl ClientState {
         // ~ now add new brokers or updated existing ones while
         // keeping the above 'broker' index up-to-date
         for broker in &md.brokers {
-            let broker_host = format!("{}:{}", broker.host, broker.port);
+            let broker_host = format_host_port(&broker.host, broker.port);
             match brokers.entry(broker.node_id) {
                 Entry::Occupied(e) => {
                     // ~ verify our information of the already tracked
@@ -392,10 +417,10 @@ impl ClientState {
             group, gc
         );
 
-        let group_host = format!("{}:{}", gc.host, gc.port);
+        let group_host = format_host_port(&gc.host, gc.port);
         // ~ try to find an already existing broker
         let mut broker_ref = BrokerRef::new(UNKNOWN_BROKER_INDEX);
-        for (i, broker) in (0u32..).zip(self.brokers.iter()) {
+        for (i, broker) in (0u32..).zip(self.brokers.iter_mut()) {
             if gc.broker_id == broker.node_id {
                 if group_host != broker.host {
                     warn!(
@@ -403,6 +428,7 @@ impl ClientState {
                            broker_id({})!",
                         group_host, broker.host, broker.node_id
                     );
+                    broker.host.clone_from(&group_host);
                 }
                 broker_ref.index = i;
                 break;
@@ -416,11 +442,16 @@ impl ClientState {
                 host: group_host,
             });
         }
-        if let Some(br) = self.group_coordinators.get_mut(group) {
-            br.index = broker_ref.index;
-        }
         self.group_coordinators.insert(group.to_owned(), broker_ref);
         &self.brokers[broker_ref.index()].host
+    }
+}
+
+fn format_host_port(host: &str, port: i32) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -720,5 +751,114 @@ mod tests {
             state.update_metadata(md),
             Err(crate::Error::CodecError)
         ));
+    }
+
+    #[test]
+    fn test_contains_topic_partition_checks_partition_existence() {
+        let mut state = ClientState::new();
+        state.update_metadata(metadata_response_initial()).unwrap();
+
+        assert!(state.contains_topic_partition("tee-one", 0));
+        assert!(state.contains_topic_partition("tee-one", 4));
+        assert!(!state.contains_topic_partition("tee-one", 5));
+        assert!(!state.contains_topic_partition("tee-one", -1));
+        assert!(!state.contains_topic_partition("non-existent", 0));
+    }
+
+    #[test]
+    fn test_clear_metadata_clears_group_coordinators() {
+        let mut state = ClientState::new();
+        state.update_metadata(metadata_response_initial()).unwrap();
+        let gc = protocol::GroupCoordinatorResponse {
+            broker_id: 50,
+            host: "gin2.dev".to_owned(),
+            port: 9876,
+            ..Default::default()
+        };
+        assert_eq!(state.set_group_coordinator("g1", &gc), "gin2.dev:9876");
+        assert_eq!(state.group_coordinator("g1"), Some("gin2.dev:9876"));
+
+        state.clear_metadata();
+        assert_eq!(state.group_coordinator("g1"), None);
+
+        // Reloading brokers in a different order must not map "g1" to another broker.
+        let mut reordered = metadata_response_initial();
+        reordered.brokers.reverse();
+        state.update_metadata(reordered).unwrap();
+        assert_eq!(state.group_coordinator("g1"), None);
+    }
+
+    #[test]
+    fn test_update_metadata_handles_errored_topics() {
+        let mut state = ClientState::new();
+        state.update_metadata(metadata_response_initial()).unwrap();
+
+        let err_md = protocol::MetadataResponse {
+            header: protocol::HeaderResponse { correlation: 3 },
+            brokers: metadata_response_initial().brokers,
+            topics: vec![
+                md::TopicMetadata {
+                    error: crate::error::KafkaCode::UnknownTopicOrPartition as i16,
+                    topic: "missing-topic".to_owned(),
+                    partitions: vec![],
+                    ..Default::default()
+                },
+                md::TopicMetadata {
+                    error: crate::error::KafkaCode::LeaderNotAvailable as i16,
+                    topic: "tee-one".to_owned(),
+                    partitions: vec![],
+                    ..Default::default()
+                },
+                md::TopicMetadata {
+                    error: crate::error::KafkaCode::TopicAuthorizationFailed as i16,
+                    topic: "tee-two".to_owned(),
+                    partitions: vec![],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        state.update_metadata(err_md).unwrap();
+
+        // Non-existent topics are not inserted with 0 partitions.
+        assert!(!state.contains_topic("missing-topic"));
+        // Transient topic errors preserve existing cached partitions.
+        assert_eq!(state.partitions_for("tee-one").unwrap().len(), 5);
+        // Deleted/unauthorized topics drop stale cached leaders instead of keeping them.
+        assert!(!state.contains_topic("tee-two"));
+    }
+
+    #[test]
+    fn test_ipv6_broker_and_coordinator_hosts_are_bracketed() {
+        let mut state = ClientState::new();
+        let md = protocol::MetadataResponse {
+            header: protocol::HeaderResponse { correlation: 1 },
+            brokers: vec![md::BrokerMetadata {
+                node_id: 1,
+                host: "::1".to_owned(),
+                port: 9092,
+                rack: String::new(),
+            }],
+            topics: vec![md::TopicMetadata {
+                error: 0,
+                topic: "v6".to_owned(),
+                partitions: vec![new_partition(0, 1)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.update_metadata(md).unwrap();
+        assert_eq!(state.find_broker("v6", 0), Some("[::1]:9092"));
+
+        let gc = protocol::GroupCoordinatorResponse {
+            broker_id: 2,
+            host: "2001:db8::1".to_owned(),
+            port: 9093,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.set_group_coordinator("v6-group", &gc),
+            "[2001:db8::1]:9093"
+        );
     }
 }
