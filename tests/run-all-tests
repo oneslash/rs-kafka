@@ -89,6 +89,7 @@ export RUST_TEST_THREADS=1
 DEFAULT_VERS='4.4.0:4.3.2:4.2.2:4.1.2'
 DEFAULT_COMPRESSIONS='NONE'
 DEFAULT_SECURES=':tls:mtls:sasl_plaintext'
+DEFAULT_TLS_BACKENDS='rustls:openssl'
 
 vers=$@
 
@@ -113,6 +114,10 @@ elif [[ -z "${SECURES}" ]]; then
   SECURES=':'
 fi
 
+if [[ -z "${TLS_BACKENDS+x}" ]]; then
+  TLS_BACKENDS=$DEFAULT_TLS_BACKENDS
+fi
+
 IFS=':'
 for ver in $vers; do
   for compression in $COMPRESSIONS; do
@@ -135,10 +140,20 @@ for ver in $vers; do
         exit 1
       }
 
-      cargo test --all-features || {
-        teardown
-        exit 1
-      }
+      if [[ "${secure}" == "tls" || "${secure}" == "mtls" ]]; then
+        for tls_backend in $TLS_BACKENDS; do
+          echo "Running TLS tests with KAFKA_CLIENT_TLS_BACKEND=$tls_backend"
+          KAFKA_CLIENT_TLS_BACKEND="$tls_backend" cargo test --all-features || {
+            teardown
+            exit 1
+          }
+        done
+      else
+        cargo test --all-features || {
+          teardown
+          exit 1
+        }
+      fi
 
       teardown
     done

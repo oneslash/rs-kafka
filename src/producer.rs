@@ -71,10 +71,10 @@ use twox_hash::XxHash32;
 #[cfg(feature = "producer_timestamp")]
 use crate::protocol::produce::ProducerTimestamp;
 
-#[cfg(feature = "security")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 use crate::client::SecurityConfig;
 
-#[cfg(not(feature = "security"))]
+#[cfg(not(any(feature = "rustls", feature = "openssl")))]
 type SecurityConfig = ();
 use crate::client_internals::KafkaClientInternals;
 use crate::protocol;
@@ -543,7 +543,7 @@ impl Builder {
 impl<P> Builder<P> {
     /// Specifies the security config to use.
     /// See `KafkaClient::new_secure` for more info.
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     #[must_use]
     pub fn with_security(mut self, security: SecurityConfig) -> Self {
         self.security_config = Some(security);
@@ -623,12 +623,12 @@ impl<P> Builder<P> {
         }
     }
 
-    #[cfg(not(feature = "security"))]
+    #[cfg(not(any(feature = "rustls", feature = "openssl")))]
     fn new_kafka_client(hosts: Vec<String>, _: Option<SecurityConfig>) -> KafkaClient {
         KafkaClient::new(hosts)
     }
 
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     fn new_kafka_client(hosts: Vec<String>, security: Option<SecurityConfig>) -> KafkaClient {
         if let Some(security) = security {
             KafkaClient::new_secure(hosts, security)
@@ -991,13 +991,13 @@ mod default_partitioner_tests {
 
         let builder = super::Producer::from_hosts(vec!["localhost:9092".to_owned()])
             .with_client_id("my-producer".to_owned());
-        #[cfg(feature = "security")]
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
         let builder = builder.with_security(crate::client::SecurityConfig::new(
             crate::client::TlsConnector::default(),
         ));
         let builder = builder.with_partitioner(FixedPartitioner);
         assert_eq!(builder.client_id.as_deref(), Some("my-producer"));
-        #[cfg(feature = "security")]
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
         assert!(builder.security_config.is_some());
 
         // Also ensure builder methods can be chained after `with_partitioner`.

@@ -324,7 +324,7 @@ pub(crate) fn record_set_has_compressed_batches(record_set: &[u8]) -> Result<boo
     Ok(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "gzip", feature = "snappy")))]
 pub(crate) fn decompress_record_set(
     record_set: &[u8],
     validate_crc: bool,

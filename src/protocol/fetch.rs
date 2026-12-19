@@ -934,10 +934,7 @@ mod tests {
             false,
             DEFAULT_MAX_DECOMPRESSED_BYTES,
         );
-        assert!(match r {
-            Err(Error::UnsupportedCompression) => true,
-            _ => false,
-        });
+        assert!(matches!(r, Err(Error::UnsupportedCompression)));
     }
 
     #[cfg(feature = "snappy")]

@@ -12,12 +12,8 @@ use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 use super::sasl::SaslConfig;
-#[cfg(feature = "security")]
-use super::tls;
-#[cfg(feature = "security")]
-use super::tls::SecurityConfig;
-#[cfg(feature = "security")]
-use crate::error::TlsError;
+#[cfg(any(feature = "rustls", feature = "openssl"))]
+use super::tls::{self, SecurityConfig};
 
 use crate::codecs::{FromByte, ToByte};
 use crate::error::{Error, KafkaCode, Result};
@@ -59,12 +55,12 @@ pub struct Config {
     rw_timeout: Option<Duration>,
     idle_timeout: Duration,
     sasl: Option<SaslConfig>,
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     security: Option<SecurityConfig>,
 }
 
 impl Config {
-    #[cfg(not(feature = "security"))]
+    #[cfg(not(any(feature = "rustls", feature = "openssl")))]
     fn new_conn(&self, id: u32, host: &str) -> Result<KafkaConnection> {
         let mut conn = KafkaConnection::new(id, host, self.rw_timeout)?;
         // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43),
@@ -77,7 +73,7 @@ impl Config {
         Ok(conn)
     }
 
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     fn new_conn(&self, id: u32, host: &str) -> Result<KafkaConnection> {
         let mut conn = KafkaConnection::new(id, host, self.rw_timeout, self.security.as_ref())?;
         // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43),
@@ -116,7 +112,7 @@ pub struct Connections {
 }
 
 impl Connections {
-    #[cfg(not(feature = "security"))]
+    #[cfg(not(any(feature = "rustls", feature = "openssl")))]
     pub fn new(
         client_id: String,
         rw_timeout: Option<Duration>,
@@ -134,7 +130,7 @@ impl Connections {
         }
     }
 
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub fn new(
         client_id: String,
         rw_timeout: Option<Duration>,
@@ -143,7 +139,7 @@ impl Connections {
         Self::new_with_security(client_id, rw_timeout, idle_timeout, None)
     }
 
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub fn new_with_security(
         client_id: String,
         rw_timeout: Option<Duration>,
@@ -275,20 +271,20 @@ trait IsSecured {
     fn is_secured(&self) -> bool;
 }
 
-#[cfg(not(feature = "security"))]
+#[cfg(not(any(feature = "rustls", feature = "openssl")))]
 type KafkaStream = TcpStream;
 
-#[cfg(not(feature = "security"))]
+#[cfg(not(any(feature = "rustls", feature = "openssl")))]
 impl IsSecured for KafkaStream {
     fn is_secured(&self) -> bool {
         false
     }
 }
 
-#[cfg(feature = "security")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 use self::tlsed::KafkaStream;
 
-#[cfg(feature = "security")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 mod tlsed {
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpStream};
@@ -299,7 +295,7 @@ mod tlsed {
 
     pub enum KafkaStream {
         Plain(TcpStream),
-        Tls(Box<TlsStream>),
+        Tls(TlsStream),
     }
 
     impl IsSecured for KafkaStream {
@@ -380,23 +376,6 @@ impl fmt::Debug for KafkaConnection {
 }
 
 impl KafkaConnection {
-    #[cfg(feature = "security")]
-    fn map_tls_io_error(err: std::io::Error) -> crate::Error {
-        if err.kind() == std::io::ErrorKind::InvalidData {
-            let kind = err.kind();
-            if let Some(inner) = err.into_inner() {
-                match inner.downcast::<rustls::Error>() {
-                    Ok(rustls_err) => {
-                        return crate::Error::Tls(TlsError::HandshakeFailed(rustls_err));
-                    }
-                    Err(inner) => return crate::Error::Io(std::io::Error::new(kind, inner)),
-                }
-            }
-            return crate::Error::Io(std::io::Error::new(kind, "TLS error"));
-        }
-        crate::Error::Io(err)
-    }
-
     pub fn send(&mut self, msg: &[u8]) -> Result<()> {
         // `Write::write` is permitted to consume fewer bytes than provided, and
         // rustls's synchronous `Stream` does exactly that for large frames — it
@@ -409,20 +388,18 @@ impl KafkaConnection {
             .stream
             .write_all(msg)
             .and_then(|()| self.stream.flush());
-        #[cfg(feature = "security")]
-        let r = io_res.map_err(KafkaConnection::map_tls_io_error);
-        #[cfg(not(feature = "security"))]
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
+        let r = io_res.map_err(tls::map_io_error);
+        #[cfg(not(any(feature = "rustls", feature = "openssl")))]
         let r = io_res.map_err(From::from);
         trace!("Sent {} bytes to: {:?} => {:?}", msg.len(), self, r);
         r
     }
 
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        #[cfg(feature = "security")]
-        let r = (self.stream)
-            .read_exact(buf)
-            .map_err(KafkaConnection::map_tls_io_error);
-        #[cfg(not(feature = "security"))]
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
+        let r = (self.stream).read_exact(buf).map_err(tls::map_io_error);
+        #[cfg(not(any(feature = "rustls", feature = "openssl")))]
         let r = (self.stream).read_exact(buf).map_err(From::from);
         trace!("Read {} bytes from: {:?} => {:?}", buf.len(), self, r);
         r
@@ -438,9 +415,9 @@ impl KafkaConnection {
         let read_res = (&mut self.stream)
             .take(size as u64)
             .read_to_end(&mut buffer);
-        #[cfg(feature = "security")]
-        let n = read_res.map_err(KafkaConnection::map_tls_io_error)?;
-        #[cfg(not(feature = "security"))]
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
+        let n = read_res.map_err(tls::map_io_error)?;
+        #[cfg(not(any(feature = "rustls", feature = "openssl")))]
         let n = read_res?;
         if n < size {
             return Err(Error::Io(std::io::Error::new(
@@ -538,12 +515,12 @@ impl KafkaConnection {
         })
     }
 
-    #[cfg(not(feature = "security"))]
+    #[cfg(not(any(feature = "rustls", feature = "openssl")))]
     fn new(id: u32, host: &str, rw_timeout: Option<Duration>) -> Result<KafkaConnection> {
         KafkaConnection::from_stream(TcpStream::connect(host)?, id, host, rw_timeout)
     }
 
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     fn new(
         id: u32,
         host: &str,
@@ -552,9 +529,7 @@ impl KafkaConnection {
     ) -> Result<KafkaConnection> {
         let stream = TcpStream::connect(host)?;
         let stream = match security {
-            Some(security) => {
-                KafkaStream::Tls(Box::new(tls::connect(host, stream, rw_timeout, security)?))
-            }
+            Some(security) => KafkaStream::Tls(tls::connect(host, stream, rw_timeout, security)?),
             None => KafkaStream::Plain(stream),
         };
         KafkaConnection::from_stream(stream, id, host, rw_timeout)
@@ -591,7 +566,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
-    #[cfg(feature = "security")]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
     use super::KafkaStream;
     use super::{__get_response, Connections, KafkaConnection, Pooled};
     use crate::error::Error;
@@ -613,7 +588,7 @@ mod tests {
             None,
             std::time::Duration::from_secs(60),
         );
-        #[cfg(feature = "security")]
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
         let stream = KafkaStream::Plain(stream);
         let connection = KafkaConnection::from_stream(stream, 0, HOST, None).unwrap();
         connections.conns.insert(
@@ -725,12 +700,12 @@ mod tests {
             None,
             std::time::Duration::from_secs(60),
         );
-        #[cfg(feature = "security")]
+        #[cfg(any(feature = "rustls", feature = "openssl"))]
         let (dead_stream, good_stream) = (
             KafkaStream::Plain(dead_client),
             KafkaStream::Plain(good_client),
         );
-        #[cfg(not(feature = "security"))]
+        #[cfg(not(any(feature = "rustls", feature = "openssl")))]
         let (dead_stream, good_stream) = (dead_client, good_client);
 
         let now = std::time::Instant::now();

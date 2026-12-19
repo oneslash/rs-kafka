@@ -19,9 +19,10 @@ fnv = "1.0.7"
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash32"] }
 
 flate2 = { version = "1.0", optional = true }
+openssl = { version = "0.10", optional = true }
 rustls = { version = "0.23", optional = true }
 rustls-native-certs = { version = "0.8.2", optional = true }
-rustls-pemfile = { version = "2.2", optional = true }
+rustls-pki-types = { version = "1.9", features = ["std"], optional = true }
 snap = { version = "1.1", optional = true }
 thiserror = "2.0.17"
 tracing = "0.1"
@@ -38,8 +39,18 @@ anyhow = "1.0"
 default = ["snappy", "gzip", "security"]
 snappy = ["snap"]
 gzip = ["flate2"]
-security = ["rustls", "rustls-native-certs", "rustls-pemfile", "webpki-roots"]
+security = ["rustls"]
+rustls = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:rustls-pki-types",
+    "dep:webpki-roots",
+]
+openssl = ["dep:openssl", "dep:rustls-pki-types"]
 chrono = []
 producer_timestamp = []
 nightly = []
-integration_tests = ["snappy", "gzip", "security"]
+integration_tests = ["snappy", "gzip"]
+
+[package.metadata.docs.rs]
+features = ["openssl"]
