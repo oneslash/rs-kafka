@@ -288,7 +288,15 @@ fn build_root_store(
     // 2) Native roots (default).
     // 3) webpki-roots fallback if native roots are unavailable.
     if !extra_root_certs.is_empty() {
-        roots.add_parsable_certificates(extra_root_certs.iter().cloned());
+        let (_added, invalid) = roots.add_parsable_certificates(extra_root_certs.iter().cloned());
+        if invalid > 0 {
+            return Err(crate::Error::Tls(TlsError::CaCertParseFailed(
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{invalid} CA certificate(s) could not be parsed"),
+                ),
+            )));
+        }
     }
 
     if include_native_roots {
@@ -524,5 +532,19 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+    }
+
+    #[test]
+    fn tls_connector_builder_rejects_corrupt_user_ca_cert() {
+        let corrupt_pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let err = TlsConnector::builder()
+            .add_ca_certs_pem(corrupt_pem)
+            .unwrap()
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::Error::Tls(TlsError::CaCertParseFailed(_))
+        ));
     }
 }

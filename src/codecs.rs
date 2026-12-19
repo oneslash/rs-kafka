@@ -177,19 +177,41 @@ impl FromByte for i64 {
     }
 }
 
+const MAX_PREALLOC_ELEMS: usize = 1024;
+const READ_CHUNK_SIZE: usize = 8 * 1024;
+
+fn read_exact_bounded<T: Read>(buffer: &mut T, length: usize, out: &mut Vec<u8>) -> Result<()> {
+    out.reserve(length.min(READ_CHUNK_SIZE));
+    let mut chunk = [0u8; READ_CHUNK_SIZE];
+    let mut remaining = length;
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        match buffer.read(&mut chunk[..to_read])? {
+            0 => return Err(Error::UnexpectedEOF),
+            n => {
+                out.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl FromByte for String {
     type R = String;
     fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
         let mut length: i16 = 0;
         decode!(buffer, read_i16, &mut length)?;
+        if length < -1 {
+            return Err(Error::CodecError);
+        }
         if length <= 0 {
             return Ok(());
         }
-        self.reserve(length as usize);
-        let _ = buffer.take(length as u64).read_to_string(self);
-        if self.len() != length as usize {
-            return Err(Error::UnexpectedEOF);
-        }
+        let mut bytes = Vec::new();
+        read_exact_bounded(buffer, length as usize, &mut bytes)?;
+        let decoded = String::from_utf8(bytes).map_err(|_| Error::StringDecodeError)?;
+        self.push_str(&decoded);
         Ok(())
     }
 }
@@ -200,10 +222,13 @@ impl<V: FromByte + Default> FromByte for Vec<V> {
     fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
         let mut length: i32 = 0;
         decode!(buffer, read_i32, &mut length)?;
+        if length < -1 {
+            return Err(Error::CodecError);
+        }
         if length <= 0 {
             return Ok(());
         }
-        self.reserve(length as usize);
+        self.reserve((length as usize).min(MAX_PREALLOC_ELEMS));
         for _ in 0..length {
             let mut e: V = Default::default();
             e.decode(buffer)?;
@@ -219,20 +244,13 @@ impl FromByte for Vec<u8> {
     fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
         let mut length: i32 = 0;
         decode!(buffer, read_i32, &mut length)?;
+        if length < -1 {
+            return Err(Error::CodecError);
+        }
         if length <= 0 {
             return Ok(());
         }
-        self.reserve(length as usize);
-        match buffer.take(length as u64).read_to_end(self) {
-            Ok(size) => {
-                if size < length as usize {
-                    Err(Error::UnexpectedEOF)
-                } else {
-                    Ok(())
-                }
-            }
-            Err(e) => Err(From::from(e)),
-        }
+        read_exact_bounded(buffer, length as usize, self)
     }
 }
 
@@ -406,4 +424,35 @@ fn codec_as_strings() {
         let orig: Vec<String> = vec!["abc".to_owned(), "defg".to_owned()];
         enc_dec_cmp!(orig);
     }
+}
+
+#[test]
+fn codec_string_invalid_utf8_returns_string_decode_error() {
+    use std::io::Cursor;
+
+    let buf = [0u8, 2, 0xff, 0xfe];
+    let err = String::decode_new(&mut Cursor::new(&buf[..])).unwrap_err();
+    assert!(matches!(err, Error::StringDecodeError));
+}
+
+#[test]
+fn codec_string_decode_into_non_empty_string() {
+    use std::io::Cursor;
+
+    let buf = [0u8, 4, b't', b'e', b's', b't'];
+    let mut s = "pre-".to_owned();
+    s.decode(&mut Cursor::new(&buf[..])).unwrap();
+    assert_eq!(s, "pre-test");
+}
+
+#[test]
+fn codec_huge_truncated_lengths_fail_without_oom() {
+    use std::io::Cursor;
+
+    let bogus = i32::MAX.to_be_bytes();
+    assert!(matches!(
+        Vec::<u8>::decode_new(&mut Cursor::new(&bogus[..])),
+        Err(Error::UnexpectedEOF)
+    ));
+    assert!(Vec::<i32>::decode_new(&mut Cursor::new(&bogus[..])).is_err());
 }

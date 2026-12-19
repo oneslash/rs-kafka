@@ -162,8 +162,137 @@ impl Consumer {
 
     /// Polls for the next available message data.
     pub fn poll(&mut self) -> Result<MessageSets> {
-        let (n, resps) = self.fetch_messages();
-        self.process_fetch_responses(n, resps?)
+        let mut refreshed_metadata = false;
+        let mut reset_offsets = false;
+
+        loop {
+            let retry_tp = self.state.retry_partitions.pop_front();
+            let (n, resps) = self.fetch_messages_for(retry_tp.as_ref());
+            let resps = match resps {
+                Ok(resps) => resps,
+                Err(e) => {
+                    if let Some(tp) = retry_tp {
+                        self.state.retry_partitions.push_front(tp);
+                    }
+                    return Err(e);
+                }
+            };
+
+            let mut stale_metadata = false;
+            let mut out_of_range = Vec::new();
+            let mut other_err = false;
+            for resp in &resps {
+                for t in resp.topics() {
+                    let Some(topic_ref) = self.state.assignments.topic_ref(t.topic()) else {
+                        continue;
+                    };
+                    for p in t.partitions() {
+                        if let Err(err) = p.data() {
+                            match unwrap_kafka_code(&err) {
+                                Some(
+                                    KafkaCode::NotLeaderForPartition
+                                    | KafkaCode::LeaderNotAvailable
+                                    | KafkaCode::UnknownTopicOrPartition,
+                                ) => stale_metadata = true,
+                                Some(KafkaCode::OffsetOutOfRange) => {
+                                    out_of_range.push(TopicPartition {
+                                        topic_ref,
+                                        partition: p.partition(),
+                                    });
+                                }
+                                _ => other_err = true,
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !other_err && stale_metadata && !refreshed_metadata {
+                refreshed_metadata = true;
+                if let Some(tp) = retry_tp {
+                    self.state.retry_partitions.push_front(tp);
+                }
+                let topics: Vec<String> = self
+                    .state
+                    .assignments
+                    .as_slice()
+                    .iter()
+                    .map(|a| a.topic().to_owned())
+                    .collect();
+                debug!("poll: refreshing metadata after stale leader error");
+                self.client.load_metadata(&topics)?;
+                continue;
+            }
+
+            if !other_err && !stale_metadata && !out_of_range.is_empty() && !reset_offsets {
+                reset_offsets = true;
+                if let Some(tp) = retry_tp {
+                    self.state.retry_partitions.push_front(tp);
+                }
+                debug!(
+                    "poll: resetting {} out-of-range partition(s) using {:?}",
+                    out_of_range.len(),
+                    self.config.fallback_offset
+                );
+                self.reset_partition_offsets(&out_of_range)?;
+                continue;
+            }
+
+            return self.process_fetch_responses(n, resps);
+        }
+    }
+
+    fn reset_partition_offsets(&mut self, tps: &[TopicPartition]) -> Result<()> {
+        let mut topics: Vec<String> = Vec::new();
+        for tp in tps {
+            let name = self.state.topic_name(tp.topic_ref);
+            if !topics.iter().any(|t| t == name) {
+                topics.push(name.to_owned());
+            }
+        }
+        let topic_refs: Vec<&str> = topics.iter().map(String::as_str).collect();
+        let offsets = state::load_partition_offsets(
+            &mut self.client,
+            &topic_refs,
+            self.config.fallback_offset,
+        )?;
+        let mut latest_cache = None;
+        let default_max_bytes = self.client.fetch_max_bytes_per_partition();
+
+        for tp in tps {
+            let topic = self.state.topic_name(tp.topic_ref);
+            let Some(&raw_offset) = offsets.get(topic).and_then(|ps| ps.get(&tp.partition)) else {
+                return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+            };
+            let new_offset = if raw_offset == -1
+                && matches!(self.config.fallback_offset, FetchOffset::ByTime(_))
+            {
+                if latest_cache.is_none() {
+                    latest_cache = Some(state::load_partition_offsets(
+                        &mut self.client,
+                        &topic_refs,
+                        FetchOffset::Latest,
+                    )?);
+                }
+                latest_cache
+                    .as_ref()
+                    .and_then(|m| m.get(topic))
+                    .and_then(|ps| ps.get(&tp.partition))
+                    .copied()
+                    .filter(|&o| o >= 0)
+                    .ok_or(Error::Kafka(KafkaCode::LeaderNotAvailable))?
+            } else if raw_offset < 0 {
+                return Err(Error::CodecError);
+            } else {
+                raw_offset
+            };
+
+            if let Some(fetch_state) = self.state.fetch_offsets.get_mut(tp) {
+                fetch_state.offset = new_offset;
+                fetch_state.max_bytes = default_max_bytes;
+            }
+        }
+        Ok(())
     }
 
     /// Determines whether this consumer is set up to consume only a
@@ -227,7 +356,9 @@ impl Consumer {
                 let maybe_entry = self.state.fetch_offsets.entry(tp);
                 match maybe_entry {
                     Entry::Occupied(mut e) => {
-                        e.get_mut().offset = offset;
+                        let fs = e.get_mut();
+                        fs.offset = offset;
+                        fs.max_bytes = self.client.fetch_max_bytes_per_partition();
                         Ok(())
                     }
                     Entry::Vacant(_) => Err(Error::TopicPartitionError {
@@ -241,13 +372,16 @@ impl Consumer {
         }
     }
 
-    // ~ returns (number partitions queried, fecth responses)
-    fn fetch_messages(&mut self) -> (u32, Result<Vec<fetch::Response>>) {
+    // ~ returns (number partitions queried, fetch responses)
+    fn fetch_messages_for(
+        &mut self,
+        retry_tp: Option<&TopicPartition>,
+    ) -> (u32, Result<Vec<fetch::Response>>) {
         // ~ if there's a retry partition ... fetch messages just for
         // that one. Otherwise try to fetch messages for all assigned
         // partitions.
-        if let Some(tp) = self.state.retry_partitions.pop_front() {
-            let Some(s) = self.state.fetch_offsets.get(&tp) else {
+        if let Some(tp) = retry_tp {
+            let Some(s) = self.state.fetch_offsets.get(tp) else {
                 return (1, Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)));
             };
 
@@ -295,7 +429,7 @@ impl Consumer {
             tp: state::TopicPartition,
             offset: i64,
             max_bytes: i32,
-            has_messages: bool,
+            made_progress: bool,
             retry: bool,
         }
 
@@ -310,7 +444,7 @@ impl Consumer {
                     .state
                     .assignments
                     .topic_ref(t.topic())
-                    .expect("unknown topic in response");
+                    .ok_or(Error::CodecError)?;
 
                 for p in t.partitions() {
                     let tp = state::TopicPartition {
@@ -327,18 +461,19 @@ impl Consumer {
 
                     let data = p.data()?;
 
-                    let fetch_state = self
-                        .state
-                        .fetch_offsets
-                        .get(&tp)
-                        .expect("non-requested partition");
+                    let fetch_state = self.state.fetch_offsets.get(&tp).ok_or(Error::CodecError)?;
                     let mut next_offset = fetch_state.offset;
                     let mut next_max_bytes = fetch_state.max_bytes;
                     let mut retry = false;
+                    let has_messages = !data.messages().is_empty();
+                    let made_progress = data.next_offset() > fetch_state.offset;
 
-                    if let Some(last_msg) = data.messages().last() {
-                        next_offset = last_msg.offset + 1;
+                    if made_progress {
+                        next_offset = data.next_offset();
                         next_max_bytes = default_max_bytes;
+                    }
+
+                    if has_messages {
                         empty = false;
                     } else {
                         debug!(
@@ -356,16 +491,20 @@ impl Consumer {
                         // than the one we tried to fetch ... we'll
                         // try to increase the max-fetch-size in the
                         // next fetch request
-                        if fetch_state.offset < data.highwatermark_offset() {
+                        if !made_progress && fetch_state.offset < data.highwatermark_offset() {
                             if fetch_state.max_bytes < self.config.retry_max_bytes_limit {
-                                // ~ try to double the max_bytes
+                                // ~ try to double the max_bytes without signed overflow
                                 let prev_max_bytes = fetch_state.max_bytes;
-                                let incr_max_bytes = prev_max_bytes + prev_max_bytes;
-                                if incr_max_bytes > self.config.retry_max_bytes_limit {
-                                    next_max_bytes = self.config.retry_max_bytes_limit;
+                                let base = if prev_max_bytes > 0 {
+                                    prev_max_bytes
+                                } else if default_max_bytes > 0 {
+                                    default_max_bytes
                                 } else {
-                                    next_max_bytes = incr_max_bytes;
-                                }
+                                    1
+                                };
+                                next_max_bytes = base
+                                    .saturating_mul(2)
+                                    .min(self.config.retry_max_bytes_limit);
                             } else if num_partitions_queried == 1 {
                                 // ~ this was a single partition
                                 // request and we didn't get anything
@@ -390,7 +529,7 @@ impl Consumer {
                         tp,
                         offset: next_offset,
                         max_bytes: next_max_bytes,
-                        has_messages: !data.messages().is_empty(),
+                        made_progress,
                         retry,
                     });
                 }
@@ -414,7 +553,7 @@ impl Consumer {
             fetch_state.max_bytes = update.max_bytes;
 
             if prev_max_bytes != update.max_bytes {
-                if update.has_messages {
+                if update.made_progress {
                     debug!(
                         "reset max_bytes for {}:{} from {} to {}",
                         topic, update.tp.partition, prev_max_bytes, update.max_bytes
@@ -480,6 +619,9 @@ impl Consumer {
             topic_ref,
             partition,
         };
+        if !self.state.fetch_offsets.contains_key(&tp) {
+            return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+        }
         match self.state.consumed_offsets.entry(tp) {
             Entry::Vacant(v) => {
                 v.insert(state::ConsumedOffset {
@@ -538,7 +680,7 @@ impl Consumer {
                     // add one to the consumed message's offset.
                     //
                     // https://kafka.apache.org/090/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html
-                    CommitOffset::new(topic, tp.partition, o.offset + 1)
+                    CommitOffset::new(topic, tp.partition, o.offset.saturating_add(1))
                 }),
         )?;
         for co in state.consumed_offsets.values_mut() {
@@ -678,9 +820,21 @@ impl<'a> Iterator for MessageSetsIter<'a> {
     }
 }
 
+fn unwrap_kafka_code(mut err: &Error) -> Option<KafkaCode> {
+    loop {
+        match err {
+            Error::Kafka(code) => return Some(*code),
+            Error::ArcSelf(inner) => err = inner.as_ref(),
+            _ => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, VecDeque};
+
+    use crc::Crc;
 
     use super::*;
     use crate::client::DEFAULT_MAX_DECOMPRESSED_BYTES;
@@ -691,6 +845,13 @@ mod tests {
 
     const TOPIC: &str = "partial-fetch-error";
     const INITIAL_FETCH_OFFSET: i64 = 0;
+
+    fn mark_as_control_batch(batch: &mut [u8]) {
+        let attributes = i16::from_be_bytes(batch[21..23].try_into().unwrap()) | 0x20;
+        batch[21..23].copy_from_slice(&attributes.to_be_bytes());
+        let checksum = Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&batch[21..]);
+        batch[17..21].copy_from_slice(&checksum.to_be_bytes());
+    }
 
     fn encode_fetch_partition(
         response: &mut Vec<u8>,
@@ -744,12 +905,44 @@ mod tests {
         .unwrap()
     }
 
-    fn consumer_for_partial_fetch_test() -> (Consumer, assignment::AssignmentRef) {
-        let assignments = assignment::from_map(HashMap::from([(TOPIC.to_owned(), vec![0, 1])]));
+    fn control_batch_response() -> fetch::Response {
+        let mut request = protocol::FetchRequest::new_v11(1, "test", 100, 1, 1024, "");
+        request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
+
+        let control_key = [0, 0, 0, 1]; // version 0, COMMIT marker
+        let mut record_set = encode_record_batch(
+            &[(Some(control_key.as_slice()), Some(&[]))],
+            Compression::NONE,
+        )
+        .unwrap();
+        mark_as_control_batch(&mut record_set);
+
+        let mut response = Vec::new();
+        (1i32).encode(&mut response).unwrap(); // correlation_id
+        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
+        (0i16).encode(&mut response).unwrap(); // top-level error_code
+        (0i32).encode(&mut response).unwrap(); // session_id
+        (1i32).encode(&mut response).unwrap(); // topics
+        TOPIC.encode(&mut response).unwrap();
+        (1i32).encode(&mut response).unwrap(); // partitions
+        encode_fetch_partition(&mut response, 0, 0, 1, &record_set);
+
+        protocol::fetch::ResponseParser {
+            validate_crc: true,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            requests: Some(&request),
+        }
+        .parse(response)
+        .unwrap()
+    }
+
+    fn consumer_for_fetch_test(partitions: &[i32]) -> (Consumer, assignment::AssignmentRef) {
+        let assignments =
+            assignment::from_map(HashMap::from([(TOPIC.to_owned(), partitions.to_vec())]));
         let topic_ref = assignments.topic_ref(TOPIC).unwrap();
         let mut fetch_offsets =
-            HashMap::with_capacity_and_hasher(2, state::PartitionHasher::default());
-        for partition in [0, 1] {
+            HashMap::with_capacity_and_hasher(partitions.len(), state::PartitionHasher::default());
+        for &partition in partitions {
             fetch_offsets.insert(
                 state::TopicPartition {
                     topic_ref,
@@ -786,7 +979,7 @@ mod tests {
 
     #[test]
     fn partial_fetch_error_does_not_advance_successful_partition_offset() {
-        let (mut consumer, topic_ref) = consumer_for_partial_fetch_test();
+        let (mut consumer, topic_ref) = consumer_for_fetch_test(&[0, 1]);
         let response = mixed_success_and_error_response();
 
         let result = consumer.process_fetch_responses(2, vec![response]);
@@ -800,5 +993,397 @@ mod tests {
             consumer.state.fetch_offsets[&successful_partition].offset, INITIAL_FETCH_OFFSET,
             "a failed poll must not advance an offset for records it never returned"
         );
+    }
+
+    #[test]
+    fn control_only_fetch_is_filtered_and_advances_offset() {
+        let (mut consumer, topic_ref) = consumer_for_fetch_test(&[0]);
+        let response = control_batch_response();
+
+        let message_sets = consumer
+            .process_fetch_responses(1, vec![response])
+            .expect("a filtered control batch still represents fetch progress");
+
+        assert!(message_sets.is_empty());
+        let partition = state::TopicPartition {
+            topic_ref,
+            partition: 0,
+        };
+        assert_eq!(consumer.state.fetch_offsets[&partition].offset, 1);
+        assert!(consumer.state.retry_partitions.is_empty());
+    }
+
+    #[test]
+    fn consume_message_rejects_unassigned_partition() {
+        let (mut consumer, _) = consumer_for_fetch_test(&[0]);
+        let err = consumer.consume_message(TOPIC, 99, 5).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Kafka(KafkaCode::UnknownTopicOrPartition)
+        ));
+        assert!(consumer.consume_message(TOPIC, 0, 5).is_ok());
+    }
+
+    #[test]
+    fn max_bytes_doubling_saturates_instead_of_overflowing() {
+        let (mut consumer, topic_ref) = consumer_for_fetch_test(&[0]);
+        let tp = state::TopicPartition {
+            topic_ref,
+            partition: 0,
+        };
+        consumer.config.retry_max_bytes_limit = i32::MAX;
+        consumer.state.fetch_offsets.get_mut(&tp).unwrap().max_bytes = (i32::MAX / 2) + 100;
+
+        let mut request = protocol::FetchRequest::new_v11(1, "test", 100, 1, 1024, "");
+        request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
+
+        let mut response = Vec::new();
+        (1i32).encode(&mut response).unwrap(); // correlation_id
+        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
+        (0i16).encode(&mut response).unwrap(); // top-level error_code
+        (0i32).encode(&mut response).unwrap(); // session_id
+        (1i32).encode(&mut response).unwrap(); // topics
+        TOPIC.encode(&mut response).unwrap();
+        (1i32).encode(&mut response).unwrap(); // partitions
+        // Empty records while highwatermark > offset triggers max_bytes doubling.
+        encode_fetch_partition(&mut response, 0, 0, 5, &[]);
+
+        let parsed = protocol::fetch::ResponseParser {
+            validate_crc: true,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            requests: Some(&request),
+        }
+        .parse(response)
+        .unwrap();
+
+        consumer.process_fetch_responses(1, vec![parsed]).unwrap();
+        assert_eq!(consumer.state.fetch_offsets[&tp].max_bytes, i32::MAX);
+    }
+
+    #[test]
+    fn process_fetch_responses_returns_codec_error_for_unexpected_topic_or_partition() {
+        let (mut consumer, _) = consumer_for_fetch_test(&[0]);
+        let mut request = protocol::FetchRequest::new_v11(1, "test", 100, 1, 1024, "");
+        request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
+
+        let mut response = Vec::new();
+        (1i32).encode(&mut response).unwrap();
+        (0i32).encode(&mut response).unwrap();
+        (0i16).encode(&mut response).unwrap();
+        (0i32).encode(&mut response).unwrap();
+        (1i32).encode(&mut response).unwrap();
+        TOPIC.encode(&mut response).unwrap();
+        (1i32).encode(&mut response).unwrap();
+        encode_fetch_partition(&mut response, 7, 0, 0, &[]);
+
+        let parsed = protocol::fetch::ResponseParser {
+            validate_crc: true,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            requests: Some(&request),
+        }
+        .parse(response)
+        .unwrap();
+
+        assert!(matches!(
+            consumer.process_fetch_responses(1, vec![parsed]),
+            Err(Error::CodecError)
+        ));
+    }
+
+    #[test]
+    fn poll_auto_resets_offset_on_offset_out_of_range() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        fn read_frame(stream: &mut TcpStream) -> Option<(i16, i32)> {
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).is_err() {
+                return None;
+            }
+            let len = i32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).ok()?;
+            Some((
+                i16::from_be_bytes([body[0], body[1]]),
+                i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+            ))
+        }
+
+        fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
+            stream
+                .write_all(&(payload.len() as i32).to_be_bytes())
+                .unwrap();
+            stream.write_all(payload).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut fetch_calls = 0usize;
+            while let Some((api_key, corr)) = read_frame(&mut stream) {
+                let mut buf = Vec::new();
+                corr.encode(&mut buf).unwrap();
+                match api_key {
+                    18 => {
+                        // ApiVersions v2
+                        (0i16).encode(&mut buf).unwrap();
+                        let keys: &[(i16, i16, i16)] = &[
+                            (0, 0, 8),
+                            (1, 0, 11),
+                            (2, 0, 5),
+                            (3, 0, 8),
+                            (8, 0, 7),
+                            (9, 0, 5),
+                            (10, 0, 2),
+                            (18, 0, 2),
+                        ];
+                        (keys.len() as i32).encode(&mut buf).unwrap();
+                        for &(k, min, max) in keys {
+                            k.encode(&mut buf).unwrap();
+                            min.encode(&mut buf).unwrap();
+                            max.encode(&mut buf).unwrap();
+                        }
+                        (0i32).encode(&mut buf).unwrap();
+                    }
+                    3 => {
+                        // Metadata v8
+                        (0i32).encode(&mut buf).unwrap(); // throttle
+                        (1i32).encode(&mut buf).unwrap(); // brokers
+                        (1i32).encode(&mut buf).unwrap();
+                        "127.0.0.1".encode(&mut buf).unwrap();
+                        port.encode(&mut buf).unwrap();
+                        "".encode(&mut buf).unwrap();
+                        "cluster".encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap(); // controller
+                        (1i32).encode(&mut buf).unwrap(); // topics
+                        (0i16).encode(&mut buf).unwrap();
+                        TOPIC.encode(&mut buf).unwrap();
+                        (0i8).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap(); // partitions
+                        (0i16).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                    }
+                    2 => {
+                        // ListOffsets v5 -> earliest offset = 50
+                        (0i32).encode(&mut buf).unwrap(); // throttle
+                        (1i32).encode(&mut buf).unwrap(); // topics
+                        TOPIC.encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap(); // partitions
+                        (0i32).encode(&mut buf).unwrap(); // partition 0
+                        (0i16).encode(&mut buf).unwrap(); // error_code
+                        (0i64).encode(&mut buf).unwrap(); // timestamp
+                        (50i64).encode(&mut buf).unwrap(); // offset
+                        (0i32).encode(&mut buf).unwrap(); // leader_epoch
+                    }
+                    1 => {
+                        // Fetch v11: first call returns OffsetOutOfRange, second delivers record at 50
+                        fetch_calls += 1;
+                        (0i32).encode(&mut buf).unwrap(); // throttle
+                        (0i16).encode(&mut buf).unwrap(); // top-level error
+                        (0i32).encode(&mut buf).unwrap(); // session_id
+                        (1i32).encode(&mut buf).unwrap(); // topics
+                        TOPIC.encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap(); // partitions
+                        if fetch_calls == 1 {
+                            encode_fetch_partition(
+                                &mut buf,
+                                0,
+                                KafkaCode::OffsetOutOfRange as i16,
+                                51,
+                                &[],
+                            );
+                        } else {
+                            let mut batch = encode_record_batch(
+                                &[(None, Some(b"recovered".as_slice()))],
+                                Compression::NONE,
+                            )
+                            .unwrap();
+                            batch[0..8].copy_from_slice(&50i64.to_be_bytes());
+                            encode_fetch_partition(&mut buf, 0, 0, 51, &batch);
+                        }
+                    }
+                    other => panic!("unexpected api_key {other}"),
+                }
+                write_frame(&mut stream, &buf);
+            }
+            fetch_calls
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+
+        // Simulate stale offset behind log retention.
+        consumer.seek(TOPIC, 0, 0).unwrap();
+
+        let mss = consumer.poll().unwrap();
+        drop(consumer);
+        let fetch_calls = server.join().unwrap();
+
+        assert_eq!(fetch_calls, 2);
+        let fetched: Vec<_> = mss
+            .iter()
+            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .collect();
+        assert_eq!(fetched, vec![(50, b"recovered".to_vec())]);
+    }
+
+    #[test]
+    fn poll_refreshes_metadata_after_not_leader_for_partition() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        fn read_frame(stream: &mut TcpStream) -> Option<(i16, i32)> {
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).is_err() {
+                return None;
+            }
+            let len = i32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).ok()?;
+            Some((
+                i16::from_be_bytes([body[0], body[1]]),
+                i32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+            ))
+        }
+
+        fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
+            stream
+                .write_all(&(payload.len() as i32).to_be_bytes())
+                .unwrap();
+            stream.write_all(payload).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut fetch_calls = 0usize;
+            while let Some((api_key, corr)) = read_frame(&mut stream) {
+                let mut buf = Vec::new();
+                corr.encode(&mut buf).unwrap();
+                match api_key {
+                    18 => {
+                        (0i16).encode(&mut buf).unwrap();
+                        let keys: &[(i16, i16, i16)] = &[
+                            (0, 0, 8),
+                            (1, 0, 11),
+                            (2, 0, 5),
+                            (3, 0, 8),
+                            (8, 0, 7),
+                            (9, 0, 5),
+                            (10, 0, 2),
+                            (18, 0, 2),
+                        ];
+                        (keys.len() as i32).encode(&mut buf).unwrap();
+                        for &(k, min, max) in keys {
+                            k.encode(&mut buf).unwrap();
+                            min.encode(&mut buf).unwrap();
+                            max.encode(&mut buf).unwrap();
+                        }
+                        (0i32).encode(&mut buf).unwrap();
+                    }
+                    3 => {
+                        metadata_calls += 1;
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        "127.0.0.1".encode(&mut buf).unwrap();
+                        port.encode(&mut buf).unwrap();
+                        "".encode(&mut buf).unwrap();
+                        "cluster".encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        TOPIC.encode(&mut buf).unwrap();
+                        (0i8).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                    }
+                    2 => {
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        TOPIC.encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        (0i64).encode(&mut buf).unwrap();
+                        (0i64).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                    }
+                    1 => {
+                        fetch_calls += 1;
+                        (0i32).encode(&mut buf).unwrap();
+                        (0i16).encode(&mut buf).unwrap();
+                        (0i32).encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        TOPIC.encode(&mut buf).unwrap();
+                        (1i32).encode(&mut buf).unwrap();
+                        if fetch_calls == 1 {
+                            encode_fetch_partition(
+                                &mut buf,
+                                0,
+                                KafkaCode::NotLeaderForPartition as i16,
+                                1,
+                                &[],
+                            );
+                        } else {
+                            let batch = encode_record_batch(
+                                &[(None, Some(b"after-leader-change".as_slice()))],
+                                Compression::NONE,
+                            )
+                            .unwrap();
+                            encode_fetch_partition(&mut buf, 0, 0, 1, &batch);
+                        }
+                    }
+                    other => panic!("unexpected api_key {other}"),
+                }
+                write_frame(&mut stream, &buf);
+            }
+            (metadata_calls, fetch_calls)
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+
+        let mss = consumer.poll().unwrap();
+        drop(consumer);
+        let (metadata_calls, fetch_calls) = server.join().unwrap();
+
+        assert_eq!(metadata_calls, 2);
+        assert_eq!(fetch_calls, 2);
+        let fetched: Vec<_> = mss
+            .iter()
+            .flat_map(|ms| ms.messages().iter().map(|m| m.value.to_vec()))
+            .collect();
+        assert_eq!(fetched, vec![b"after-leader-change".to_vec()]);
     }
 }

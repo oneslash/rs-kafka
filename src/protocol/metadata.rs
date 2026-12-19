@@ -26,7 +26,7 @@ impl<'a, T: AsRef<str>> MetadataRequest<'a, T> {
                 client_id,
             ),
             topics,
-            allow_auto_topic_creation: 0,
+            allow_auto_topic_creation: i8::from(!topics.is_empty()),
             include_cluster_authorized_operations: 0,
             include_topic_authorized_operations: 0,
         }
@@ -197,6 +197,20 @@ mod tests {
         let header_len = 2 + 2 + 4 + 2 + "client-a".len();
         // topics array length should be null (-1)
         assert_eq!(&buf[header_len..header_len + 4], &[0xff, 0xff, 0xff, 0xff]);
+        // allow_auto_topic_creation is false for "all topics" queries
+        assert_eq!(buf[header_len + 4], 0);
+    }
+
+    #[test]
+    fn test_metadata_request_explicit_topics_enables_auto_topic_creation() {
+        let topics = vec!["topic-a".to_string()];
+        let req = MetadataRequest::new(77, "client-a", &topics);
+
+        let mut buf = Vec::new();
+        req.encode(&mut buf).unwrap();
+
+        // Last 3 bytes are allow_auto_topic_creation, include_cluster_auth, include_topic_auth.
+        assert_eq!(buf[buf.len() - 3], 1);
     }
 
     #[test]

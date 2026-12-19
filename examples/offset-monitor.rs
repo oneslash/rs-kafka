@@ -3,9 +3,7 @@ use std::env;
 use std::io::{BufWriter, Write, stderr, stdout};
 use std::process;
 use std::thread;
-//use std::time as stdtime;
-use std::time::Duration;
-use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use anyhow::{Error, Result, anyhow};
 use kafkang::client::{FetchOffset, GroupOffsetStorage, KafkaClient};
@@ -68,15 +66,15 @@ fn run(cfg: Config) -> Result<()> {
     printer.print_head(num_partitions)?;
 
     // ~ initialize the state
+    let started_at = Instant::now();
     let mut first_time = true;
     loop {
-        let t = SystemTime::now();
         state.update_partitions(&mut client, &cfg.topic, &cfg.group)?;
         if first_time {
             state.curr_to_prev();
             first_time = false;
         }
-        printer.print_offsets(&t, &state.offsets)?;
+        printer.print_offsets(&started_at, &state.offsets)?;
         thread::sleep(cfg.period);
     }
 }
@@ -223,14 +221,14 @@ impl<W: Write> Printer<W> {
         }
     }
 
-    fn print_offsets(&mut self, time: &SystemTime, partitions: &[Partition]) -> Result<()> {
+    fn print_offsets(&mut self, started_at: &Instant, partitions: &[Partition]) -> Result<()> {
         self.out_buf.clear();
         {
             // ~ format
             use std::fmt::Write;
 
             self.fmt_buf.clear();
-            let _ = write!(self.fmt_buf, "{}", time.elapsed().unwrap().as_secs());
+            let _ = write!(self.fmt_buf, "{}", started_at.elapsed().as_secs());
             let _ = write!(self.out_buf, "{1:<0$}", self.time_width, self.fmt_buf);
             if self.print_summary {
                 let mut prev_latest = 0;
@@ -341,7 +339,7 @@ impl Config {
             let brief = format!("{} [options]", args[0]);
             return Err(anyhow!(opts.usage(&brief)));
         }
-        let mut offset_storage = GroupOffsetStorage::Zookeeper;
+        let mut offset_storage = GroupOffsetStorage::Kafka;
         if let Some(s) = m.opt_str("storage") {
             if s.eq_ignore_ascii_case("zookeeper") {
                 offset_storage = GroupOffsetStorage::Zookeeper;

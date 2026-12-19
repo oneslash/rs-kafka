@@ -13,6 +13,7 @@ use crate::compression::snappy;
 use crate::error::{Error, KafkaCode, Result};
 
 const RECORD_BATCH_MAGIC: i8 = 2;
+const RECORD_BATCH_CONTROL_FLAG: i16 = 1 << 5;
 
 /// Fixed prefix that precedes every record batch in a record set: an `i64` base
 /// offset followed by an `i32` batch length (Kafka's `LOG_OVERHEAD`).
@@ -33,20 +34,14 @@ pub struct RecordMessage<'a> {
     pub value: &'a [u8],
 }
 
-#[inline]
-fn crc32c(data: &[u8]) -> u32 {
-    Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(data)
+pub(crate) struct DecodedRecordSet<'a> {
+    pub messages: Vec<RecordMessage<'a>>,
+    pub next_offset: i64,
 }
 
 #[inline]
-fn ensure_max_output_len(current_len: usize, additional_len: usize, limit: usize) -> Result<()> {
-    let new_len = current_len
-        .checked_add(additional_len)
-        .ok_or(Error::DecompressionLimitExceeded { limit })?;
-    if new_len > limit {
-        return Err(Error::DecompressionLimitExceeded { limit });
-    }
-    Ok(())
+fn crc32c(data: &[u8]) -> u32 {
+    Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(data)
 }
 
 #[inline]
@@ -142,7 +137,7 @@ fn encode_record(
     offset_delta: i32,
     timestamp_delta: i64,
     out: &mut Vec<u8>,
-) {
+) -> Result<()> {
     let mut body = Vec::new();
 
     // attributes
@@ -153,14 +148,16 @@ fn encode_record(
     match key {
         None => write_varint_i32(-1, &mut body),
         Some(k) => {
-            write_varint_i32(k.len() as i32, &mut body);
+            let len = i32::try_from(k.len()).map_err(|_| Error::CodecError)?;
+            write_varint_i32(len, &mut body);
             body.extend_from_slice(k);
         }
     }
     match value {
         None => write_varint_i32(-1, &mut body),
         Some(v) => {
-            write_varint_i32(v.len() as i32, &mut body);
+            let len = i32::try_from(v.len()).map_err(|_| Error::CodecError)?;
+            write_varint_i32(len, &mut body);
             body.extend_from_slice(v);
         }
     }
@@ -168,8 +165,10 @@ fn encode_record(
     // headers (we emit none)
     write_varint_i32(0, &mut body);
 
-    write_varint_i32(body.len() as i32, out);
+    let body_len = i32::try_from(body.len()).map_err(|_| Error::CodecError)?;
+    write_varint_i32(body_len, out);
     out.extend_from_slice(&body);
+    Ok(())
 }
 
 type RecordKeyValue<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
@@ -183,13 +182,23 @@ pub fn encode_record_batch(
     messages: &[RecordKeyValue<'_>],
     compression: Compression,
 ) -> Result<Vec<u8>> {
+    encode_record_batch_with_timestamp_attr(messages, compression, 0)
+}
+
+#[cfg_attr(not(any(test, feature = "producer_timestamp")), allow(dead_code))]
+pub(crate) fn encode_record_batch_with_timestamp_attr(
+    messages: &[RecordKeyValue<'_>],
+    compression: Compression,
+    timestamp_attr: i16,
+) -> Result<Vec<u8>> {
     let ts = now_millis()?;
     let mut records = Vec::new();
     for (idx, (k, v)) in messages.iter().enumerate() {
-        encode_record(*k, *v, idx as i32, 0, &mut records);
+        let offset_delta = i32::try_from(idx).map_err(|_| Error::CodecError)?;
+        encode_record(*k, *v, offset_delta, 0, &mut records)?;
     }
 
-    let (attributes, records) = match compression {
+    let (compression_attr, records) = match compression {
         Compression::NONE => (0i16, records),
         #[cfg(feature = "gzip")]
         Compression::GZIP => (Compression::GZIP as i16, gzip::compress(&records)?),
@@ -199,6 +208,7 @@ pub fn encode_record_batch(
             snappy::compress_xerial(&records)?,
         ),
     };
+    let attributes = compression_attr | (timestamp_attr & 0x08);
 
     let mut batch = Vec::new();
 
@@ -314,14 +324,32 @@ pub(crate) fn record_set_has_compressed_batches(record_set: &[u8]) -> Result<boo
     Ok(false)
 }
 
+#[cfg(test)]
 pub(crate) fn decompress_record_set(
     record_set: &[u8],
     validate_crc: bool,
     max_decompressed_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let mut remaining_budget = max_decompressed_bytes;
+    decompress_record_set_with_budget(
+        record_set,
+        validate_crc,
+        max_decompressed_bytes,
+        &mut remaining_budget,
+    )
+}
+
+pub(crate) fn decompress_record_set_with_budget(
+    record_set: &[u8],
+    validate_crc: bool,
+    max_decompressed_bytes: usize,
+    remaining_budget: &mut usize,
+) -> Result<Vec<u8>> {
+    #[cfg(not(any(feature = "gzip", feature = "snappy")))]
+    let _ = (max_decompressed_bytes, remaining_budget);
+
     let mut r = Cursor::new(record_set);
     let mut out = Vec::with_capacity(record_set.len());
-    let mut decompressed_len = 0usize;
 
     while (r.position() as usize) < record_set.len() {
         // Stop at an incomplete trailing batch (see RECORD_BATCH_OVERHEAD).
@@ -419,15 +447,27 @@ pub(crate) fn decompress_record_set(
 
         #[cfg(any(feature = "gzip", feature = "snappy"))]
         {
+            let batch_budget = *remaining_budget;
+            let map_limit = |err| match err {
+                Error::DecompressionLimitExceeded { .. } => Error::DecompressionLimitExceeded {
+                    limit: max_decompressed_bytes,
+                },
+                other => other,
+            };
             let records: Vec<u8> = match compression {
                 #[cfg(feature = "gzip")]
-                1 => gzip::uncompress_limited(Cursor::new(records_bytes), max_decompressed_bytes)?,
+                1 => gzip::uncompress_limited(Cursor::new(records_bytes), batch_budget)
+                    .map_err(map_limit)?,
                 #[cfg(feature = "snappy")]
-                2 => snappy::uncompress_xerial_limited(records_bytes, max_decompressed_bytes)?,
+                2 => snappy::uncompress_xerial_limited(records_bytes, batch_budget)
+                    .map_err(map_limit)?,
                 _ => return Err(Error::UnsupportedCompression),
             };
-            ensure_max_output_len(decompressed_len, records.len(), max_decompressed_bytes)?;
-            decompressed_len += records.len();
+            *remaining_budget = remaining_budget.checked_sub(records.len()).ok_or(
+                Error::DecompressionLimitExceeded {
+                    limit: max_decompressed_bytes,
+                },
+            )?;
 
             let new_batch_len = records_start.checked_add(records.len()).ok_or(
                 Error::DecompressionLimitExceeded {
@@ -460,13 +500,26 @@ pub(crate) fn decompress_record_set(
 
 /// Decodes an uncompressed record set (Kafka `RECORDS`) into individual
 /// messages. Only RecordBatch magic=2 is supported.
-pub fn decode_uncompressed_record_set(
+#[cfg(test)]
+fn decode_uncompressed_record_set(
     record_set: &[u8],
     req_offset: i64,
     validate_crc: bool,
 ) -> Result<Vec<RecordMessage<'_>>> {
+    Ok(
+        decode_uncompressed_record_set_with_next_offset(record_set, req_offset, validate_crc)?
+            .messages,
+    )
+}
+
+pub(crate) fn decode_uncompressed_record_set_with_next_offset(
+    record_set: &[u8],
+    req_offset: i64,
+    validate_crc: bool,
+) -> Result<DecodedRecordSet<'_>> {
     let mut r = Cursor::new(record_set);
     let mut out = Vec::new();
+    let mut next_offset = req_offset;
 
     while (r.position() as usize) < record_set.len() {
         // Stop at an incomplete trailing batch (see RECORD_BATCH_OVERHEAD).
@@ -524,9 +577,12 @@ pub fn decode_uncompressed_record_set(
             return Err(Error::UnsupportedCompression);
         }
 
-        let _last_offset_delta = br
+        let last_offset_delta = br
             .read_i32::<BigEndian>()
             .map_err(|_| Error::UnexpectedEOF)?;
+        if last_offset_delta < 0 {
+            return Err(Error::CodecError);
+        }
         let _base_timestamp = br
             .read_i64::<BigEndian>()
             .map_err(|_| Error::UnexpectedEOF)?;
@@ -554,6 +610,16 @@ pub fn decode_uncompressed_record_set(
             if crc_calc as i32 != crc_wire {
                 return Err(Error::Kafka(KafkaCode::CorruptMessage));
             }
+        }
+
+        let batch_next_offset = base_offset
+            .checked_add(i64::from(last_offset_delta))
+            .and_then(|offset| offset.checked_add(1))
+            .ok_or(Error::CodecError)?;
+        next_offset = next_offset.max(batch_next_offset);
+
+        if attributes & RECORD_BATCH_CONTROL_FLAG != 0 {
+            continue;
         }
 
         let records_start = br.position() as usize;
@@ -611,7 +677,10 @@ pub fn decode_uncompressed_record_set(
             };
 
             let headers_count = read_varint_i32(&mut rec_r)?;
-            if headers_count != 0 {
+            if headers_count < 0 {
+                return Err(Error::CodecError);
+            }
+            if headers_count > 0 {
                 // We don't support headers yet; skip by decoding them.
                 for _ in 0..headers_count {
                     let header_key_len = read_varint_i32(&mut rec_r)?;
@@ -641,7 +710,11 @@ pub fn decode_uncompressed_record_set(
                 }
             }
 
-            let abs_offset = base_offset + i64::from(offset_delta);
+            let abs_offset = base_offset
+                .checked_add(i64::from(offset_delta))
+                .ok_or(Error::CodecError)?;
+            let record_next_offset = abs_offset.checked_add(1).ok_or(Error::CodecError)?;
+            next_offset = next_offset.max(record_next_offset);
             if abs_offset >= req_offset {
                 out.push(RecordMessage {
                     offset: abs_offset,
@@ -652,12 +725,18 @@ pub fn decode_uncompressed_record_set(
         }
     }
 
-    Ok(out)
+    Ok(DecodedRecordSet {
+        messages: out,
+        next_offset,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_uncompressed_record_set, encode_record_batch};
+    use super::{
+        crc32c, decode_uncompressed_record_set, decode_uncompressed_record_set_with_next_offset,
+        encode_record_batch,
+    };
     #[cfg(any(feature = "gzip", feature = "snappy"))]
     use super::{decompress_record_set, record_set_has_compressed_batches};
     #[cfg(any(feature = "gzip", feature = "snappy"))]
@@ -672,6 +751,31 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].offset, 0);
         assert_eq!(msgs[0].value, b"hello");
+    }
+
+    #[test]
+    fn test_decode_uncompressed_skips_control_batch() {
+        let control_key = [0, 0, 0, 1]; // version 0, COMMIT marker
+        let mut batch = encode_record_batch(
+            &[(Some(control_key.as_slice()), Some(&[]))],
+            Compression::NONE,
+        )
+        .unwrap();
+
+        // RecordBatch layout: CRC starts at byte 17 and attributes at byte 21.
+        // Set attributes bit 5 (isControlBatch), then update the CRC because it
+        // covers the attributes and everything following them.
+        let attributes = i16::from_be_bytes(batch[21..23].try_into().unwrap()) | 0x20;
+        batch[21..23].copy_from_slice(&attributes.to_be_bytes());
+        let crc = crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+
+        let decoded = decode_uncompressed_record_set_with_next_offset(&batch, 0, true).unwrap();
+        assert!(
+            decoded.messages.is_empty(),
+            "control records must not be exposed as application messages"
+        );
+        assert_eq!(decoded.next_offset, 1);
     }
 
     #[test]
@@ -850,5 +954,53 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].value, b"world");
         assert_eq!(msgs[1].value, b"hello");
+    }
+
+    #[test]
+    fn test_encode_record_batch_sets_log_append_time_attribute_bit() {
+        let batch = super::encode_record_batch_with_timestamp_attr(
+            &[(None, Some(b"hello".as_slice()))],
+            Compression::NONE,
+            8,
+        )
+        .unwrap();
+        let attrs = i16::from_be_bytes([batch[21], batch[22]]);
+        assert_eq!(attrs & 0x08, 0x08);
+        let msgs = decode_uncompressed_record_set(&batch, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, b"hello");
+    }
+
+    #[test]
+    fn test_decode_rejects_negative_last_offset_delta() {
+        let mut batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::NONE).unwrap();
+        batch[23..27].copy_from_slice(&(-1i32).to_be_bytes());
+        let crc = crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(crate::Error::CodecError)
+        ));
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn test_decompress_record_set_enforces_remaining_budget_across_batches() {
+        let payload = vec![b'x'; 200];
+        let b1 =
+            encode_record_batch(&[(None, Some(payload.as_slice()))], Compression::GZIP).unwrap();
+        let b2 =
+            encode_record_batch(&[(None, Some(payload.as_slice()))], Compression::GZIP).unwrap();
+        let mut combined = b1;
+        combined.extend_from_slice(&b2);
+
+        // Enough for batch 1 (~210 bytes) but not both (~420 bytes).
+        let err = decompress_record_set(&combined, true, 250).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::DecompressionLimitExceeded { limit: 250 }
+        ));
     }
 }
