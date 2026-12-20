@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 
 // pub re-export
 pub use crate::compression::Compression;
-pub use crate::utils::PartitionOffset;
 use crate::utils::TimestampedPartitionOffset;
-pub use crate::utils::TopicId;
+pub use crate::utils::{Header, PartitionOffset, TimestampType, TopicId};
 
 #[cfg(feature = "producer_timestamp")]
 pub use crate::protocol::produce::ProducerTimestamp;
@@ -47,6 +46,7 @@ pub mod fetch {
     //! A representation of fetched messages from Kafka.
 
     pub use crate::protocol::fetch::{Data, Message, Partition, Response, Topic};
+    pub use crate::utils::{Header, TimestampType};
 }
 
 const DEFAULT_CONNECTION_RW_TIMEOUT_SECS: u64 = 120;
@@ -1112,7 +1112,7 @@ impl KafkaClient {
     ///                    t.topic(), p.partition(), data.highwatermark_offset());
     ///           for msg in data.messages() {
     ///             println!("topic: {} / partition: {} / message.offset: {} / message.len: {}",
-    ///                      t.topic(), p.partition(), msg.offset, msg.value.len());
+    ///                      t.topic(), p.partition(), msg.offset, msg.value.map_or(0, |v| v.len()));
     ///           }
     ///         }
     ///       }

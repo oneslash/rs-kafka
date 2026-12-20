@@ -80,7 +80,9 @@ use crate::client_internals::KafkaClientInternals;
 use crate::protocol;
 
 // public re-exports
-pub use crate::client::{Compression, ProduceConfirm, ProducePartitionConfirm, RequiredAcks};
+pub use crate::client::{
+    Compression, Header, ProduceConfirm, ProducePartitionConfirm, RequiredAcks,
+};
 
 /// The default value for `Builder::with_ack_timeout`.
 pub const DEFAULT_ACK_TIMEOUT_MILLIS: u64 = 30 * 1000;

@@ -19,7 +19,11 @@ fn flatten_fetched_messages(resps: &Vec<Response>) -> Vec<(&str, i32, &[u8])> {
         for topic in resp.topics() {
             for partition in topic.partitions() {
                 for msg in partition.data().as_ref().unwrap().messages() {
-                    messages.push((topic.topic(), partition.partition(), msg.value));
+                    messages.push((
+                        topic.topic(),
+                        partition.partition(),
+                        msg.value.unwrap_or_default(),
+                    ));
                 }
             }
         }

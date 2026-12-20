@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,8 +16,10 @@ use crate::compression::snappy;
 #[cfg(feature = "zstd")]
 use crate::compression::zstd;
 use crate::error::{Error, KafkaCode, Result};
+use crate::utils::{Header, TimestampType};
 
 const RECORD_BATCH_MAGIC: i8 = 2;
+const RECORD_BATCH_TIMESTAMP_TYPE_FLAG: i16 = 1 << 3;
 const RECORD_BATCH_CONTROL_FLAG: i16 = 1 << 5;
 
 /// Fixed prefix that precedes every record batch in a record set: an `i64` base
@@ -635,16 +638,22 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
             return Err(Error::UnsupportedCompression);
         }
 
+        let timestamp_type = if (attributes & RECORD_BATCH_TIMESTAMP_TYPE_FLAG) != 0 {
+            TimestampType::LogAppendTime
+        } else {
+            TimestampType::CreateTime
+        };
+
         let last_offset_delta = br
             .read_i32::<BigEndian>()
             .map_err(|_| Error::UnexpectedEOF)?;
         if last_offset_delta < 0 {
             return Err(Error::CodecError);
         }
-        let _base_timestamp = br
+        let base_timestamp = br
             .read_i64::<BigEndian>()
             .map_err(|_| Error::UnexpectedEOF)?;
-        let _max_timestamp = br
+        let max_timestamp = br
             .read_i64::<BigEndian>()
             .map_err(|_| Error::UnexpectedEOF)?;
         let _producer_id = br
@@ -701,12 +710,12 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
 
             let mut rec_r = Cursor::new(rec);
             let _record_attributes = rec_r.read_u8().map_err(|_| Error::UnexpectedEOF)?;
-            let _timestamp_delta = read_varlong_i64(&mut rec_r)?;
+            let timestamp_delta = read_varlong_i64(&mut rec_r)?;
             let offset_delta = read_varint_i32(&mut rec_r)?;
 
             let key_len = read_varint_i32(&mut rec_r)?;
             let key = if key_len < 0 {
-                &[][..]
+                None
             } else {
                 let key_len = key_len as usize;
                 let key_start = rec_r.position() as usize;
@@ -715,12 +724,12 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                     return Err(Error::UnexpectedEOF);
                 }
                 rec_r.set_position(key_end as u64);
-                &rec[key_start..key_end]
+                Some(&rec[key_start..key_end])
             };
 
             let value_len = read_varint_i32(&mut rec_r)?;
             let value = if value_len < 0 {
-                &[][..]
+                None
             } else {
                 let value_len = value_len as usize;
                 let value_start = rec_r.position() as usize;
@@ -731,15 +740,23 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                     return Err(Error::UnexpectedEOF);
                 }
                 rec_r.set_position(value_end as u64);
-                &rec[value_start..value_end]
+                Some(&rec[value_start..value_end])
             };
 
             let headers_count = read_varint_i32(&mut rec_r)?;
             if headers_count < 0 {
                 return Err(Error::CodecError);
             }
-            if headers_count > 0 {
-                // We don't support headers yet; skip by decoding them.
+            let headers_count = headers_count as usize;
+            let remaining = rec.len().saturating_sub(rec_r.position() as usize);
+            // Each header encodes at least two varints (key_len + value_len).
+            if headers_count > remaining / 2 {
+                return Err(Error::UnexpectedEOF);
+            }
+            let headers = if headers_count == 0 {
+                Vec::new()
+            } else {
+                let mut hdrs = Vec::with_capacity(headers_count.min(1024));
                 for _ in 0..headers_count {
                     let header_key_len = read_varint_i32(&mut rec_r)?;
                     if header_key_len < 0 {
@@ -753,9 +770,12 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                         return Err(Error::UnexpectedEOF);
                     }
                     rec_r.set_position(key_end as u64);
+                    let header_key = String::from_utf8_lossy(&rec[key_start..key_end]);
 
                     let header_val_len = read_varint_i32(&mut rec_r)?;
-                    if header_val_len >= 0 {
+                    let header_val = if header_val_len < 0 {
+                        None
+                    } else {
                         let val_start = rec_r.position() as usize;
                         let val_end = val_start
                             .checked_add(header_val_len as usize)
@@ -764,8 +784,19 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                             return Err(Error::UnexpectedEOF);
                         }
                         rec_r.set_position(val_end as u64);
-                    }
+                        Some(Cow::Borrowed(&rec[val_start..val_end]))
+                    };
+
+                    hdrs.push(Header {
+                        key: header_key,
+                        value: header_val,
+                    });
                 }
+                hdrs
+            };
+
+            if (rec_r.position() as usize) != rec.len() {
+                return Err(Error::CodecError);
             }
 
             let abs_offset = base_offset
@@ -774,10 +805,17 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
             let record_next_offset = abs_offset.checked_add(1).ok_or(Error::CodecError)?;
             next_offset = next_offset.max(record_next_offset);
             if abs_offset >= req_offset {
+                let timestamp = match timestamp_type {
+                    TimestampType::LogAppendTime => max_timestamp,
+                    TimestampType::CreateTime => base_timestamp.wrapping_add(timestamp_delta),
+                };
                 out.push(Message {
                     offset: abs_offset,
                     key,
                     value,
+                    timestamp,
+                    timestamp_type,
+                    headers,
                 });
             }
         }
@@ -791,10 +829,12 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::{
         RecordInput, crc32c, decode_uncompressed_record_set,
         decode_uncompressed_record_set_with_next_offset,
-        encode_kv_record_batch as encode_record_batch,
+        encode_kv_record_batch as encode_record_batch, write_varint_i32, write_varlong_i64,
     };
     #[cfg(any(
         feature = "gzip",
@@ -803,14 +843,9 @@ mod tests {
         feature = "zstd"
     ))]
     use super::{decompress_record_set, record_set_has_compressed_batches};
-    #[cfg(any(
-        feature = "gzip",
-        feature = "snappy",
-        feature = "lz4",
-        feature = "zstd"
-    ))]
     use crate::Error;
     use crate::compression::Compression;
+    use crate::utils::{Header, TimestampType};
 
     #[test]
     fn test_record_batch_roundtrip_single() {
@@ -819,7 +854,7 @@ mod tests {
         let msgs = decode_uncompressed_record_set(&batch, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].offset, 0);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[test]
@@ -860,8 +895,8 @@ mod tests {
         // Sanity: the untruncated set decodes both records.
         let msgs = decode_uncompressed_record_set(&full, 0, true).unwrap();
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].value, b"first");
-        assert_eq!(msgs[1].value, b"second");
+        assert_eq!(msgs[0].value, Some(b"first".as_slice()));
+        assert_eq!(msgs[1].value, Some(b"second".as_slice()));
 
         // Cutting bytes off the tail leaves the second batch's 12-byte header
         // intact but makes its declared length overrun the buffer -- exactly
@@ -870,7 +905,7 @@ mod tests {
         let cut_in_body = &full[..full.len() - 3];
         let msgs = decode_uncompressed_record_set(cut_in_body, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"first");
+        assert_eq!(msgs[0].value, Some(b"first".as_slice()));
 
         // Fewer than a full batch header (12 bytes) of trailing data must also
         // be ignored rather than reported as a decode error.
@@ -878,7 +913,7 @@ mod tests {
         short_tail.extend_from_slice(&[0xAA; 5]);
         let msgs = decode_uncompressed_record_set(&short_tail, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"first");
+        assert_eq!(msgs[0].value, Some(b"first".as_slice()));
     }
 
     #[cfg(any(
@@ -917,7 +952,7 @@ mod tests {
         let decompressed = decompress_record_set(cut, true, usize::MAX).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"first");
+        assert_eq!(msgs[0].value, Some(b"first".as_slice()));
     }
 
     #[cfg(feature = "snappy")]
@@ -935,7 +970,7 @@ mod tests {
         let decompressed = decompress_record_set(cut, true, usize::MAX).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"first");
+        assert_eq!(msgs[0].value, Some(b"first".as_slice()));
     }
 
     #[cfg(feature = "gzip")]
@@ -948,7 +983,7 @@ mod tests {
         assert!(!record_set_has_compressed_batches(&decompressed).unwrap());
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "snappy")]
@@ -961,7 +996,7 @@ mod tests {
         assert!(!record_set_has_compressed_batches(&decompressed).unwrap());
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "gzip")]
@@ -993,8 +1028,8 @@ mod tests {
         let decompressed = decompress_record_set(&record_set, true, limit).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].value, b"world");
-        assert_eq!(msgs[1].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"world".as_slice()));
+        assert_eq!(msgs[1].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "snappy")]
@@ -1026,8 +1061,8 @@ mod tests {
         let decompressed = decompress_record_set(&record_set, true, limit).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].value, b"world");
-        assert_eq!(msgs[1].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"world".as_slice()));
+        assert_eq!(msgs[1].value, Some(b"hello".as_slice()));
     }
 
     #[test]
@@ -1045,7 +1080,7 @@ mod tests {
         assert_eq!(attrs & 0x08, 0x08);
         let msgs = decode_uncompressed_record_set(&batch, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[test]
@@ -1096,7 +1131,7 @@ mod tests {
         // With CRC validation disabled, the payload still decodes cleanly.
         let msgs = decode_uncompressed_record_set(&batch, 0, false).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "gzip")]
@@ -1114,7 +1149,7 @@ mod tests {
         let decompressed = decompress_record_set(&batch, false, usize::MAX).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "lz4")]
@@ -1131,7 +1166,7 @@ mod tests {
         let decompressed = decompress_record_set(cut, true, usize::MAX).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"first");
+        assert_eq!(msgs[0].value, Some(b"first".as_slice()));
     }
 
     #[cfg(feature = "lz4")]
@@ -1144,7 +1179,7 @@ mod tests {
         assert!(!record_set_has_compressed_batches(&decompressed).unwrap());
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "lz4")]
@@ -1176,8 +1211,8 @@ mod tests {
         let decompressed = decompress_record_set(&record_set, true, limit).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].value, b"world");
-        assert_eq!(msgs[1].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"world".as_slice()));
+        assert_eq!(msgs[1].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "lz4")]
@@ -1195,7 +1230,7 @@ mod tests {
         let decompressed = decompress_record_set(&batch, false, usize::MAX).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(all(feature = "gzip", feature = "lz4"))]
@@ -1230,7 +1265,7 @@ mod tests {
         let decompressed = decompress_record_set(cut, true, usize::MAX).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"first");
+        assert_eq!(msgs[0].value, Some(b"first".as_slice()));
     }
 
     #[cfg(feature = "zstd")]
@@ -1243,7 +1278,7 @@ mod tests {
         assert!(!record_set_has_compressed_batches(&decompressed).unwrap());
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "zstd")]
@@ -1275,8 +1310,8 @@ mod tests {
         let decompressed = decompress_record_set(&record_set, true, limit).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].value, b"world");
-        assert_eq!(msgs[1].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"world".as_slice()));
+        assert_eq!(msgs[1].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(feature = "zstd")]
@@ -1294,7 +1329,7 @@ mod tests {
         let decompressed = decompress_record_set(&batch, false, usize::MAX).unwrap();
         let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].value, b"hello");
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
     }
 
     #[cfg(all(feature = "lz4", feature = "zstd"))]
@@ -1331,5 +1366,283 @@ mod tests {
             super::decompress_record_set_with_budget(&batch, true, usize::MAX, &mut remaining),
             Err(crate::Error::UnsupportedCompression)
         ));
+    }
+
+    /// Wraps raw encoded record bodies into a valid magic=2 RecordBatch with
+    /// caller-chosen attributes, timestamps, and record count.
+    fn wrap_raw_record_batch(
+        attributes: i16,
+        base_timestamp: i64,
+        max_timestamp: i64,
+        records_count: i32,
+        records_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&0i64.to_be_bytes()); // base_offset
+        let batch_len_pos = batch.len();
+        batch.extend_from_slice(&0i32.to_be_bytes()); // batch_length placeholder
+        batch.extend_from_slice(&(-1i32).to_be_bytes()); // partition_leader_epoch
+        batch.push(2); // magic = 2
+        let crc_pos = batch.len();
+        batch.extend_from_slice(&0i32.to_be_bytes()); // crc placeholder
+        batch.extend_from_slice(&attributes.to_be_bytes());
+        batch.extend_from_slice(&records_count.saturating_sub(1).max(0).to_be_bytes());
+        batch.extend_from_slice(&base_timestamp.to_be_bytes());
+        batch.extend_from_slice(&max_timestamp.to_be_bytes());
+        batch.extend_from_slice(&(-1i64).to_be_bytes()); // producer_id
+        batch.extend_from_slice(&(-1i16).to_be_bytes()); // producer_epoch
+        batch.extend_from_slice(&(-1i32).to_be_bytes()); // base_sequence
+        batch.extend_from_slice(&records_count.to_be_bytes());
+        batch.extend_from_slice(records_payload);
+
+        let batch_length = i32::try_from(batch.len() - 12).unwrap();
+        batch[batch_len_pos..batch_len_pos + 4].copy_from_slice(&batch_length.to_be_bytes());
+        let crc = crc32c(&batch[crc_pos + 4..]);
+        batch[crc_pos..crc_pos + 4].copy_from_slice(&(crc as i32).to_be_bytes());
+        batch
+    }
+
+    fn encode_raw_record(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_varint_i32(i32::try_from(body.len()).unwrap(), &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn test_decode_distinguishes_null_and_empty_key_and_value() {
+        let batch = encode_record_batch(
+            &[
+                (None, None),
+                (None, Some(&[][..])),
+                (Some(&[][..]), None),
+                (Some(&[][..]), Some(&[][..])),
+            ],
+            Compression::NONE,
+        )
+        .unwrap();
+
+        let msgs = decode_uncompressed_record_set(&batch, 0, true).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!((msgs[0].key, msgs[0].value), (None, None));
+        assert_eq!((msgs[1].key, msgs[1].value), (None, Some(&[][..])));
+        assert_eq!((msgs[2].key, msgs[2].value), (Some(&[][..]), None));
+        assert_eq!((msgs[3].key, msgs[3].value), (Some(&[][..]), Some(&[][..])));
+    }
+
+    #[test]
+    fn test_decode_treats_any_negative_key_value_or_header_value_len_as_none() {
+        let mut body = Vec::new();
+        body.push(0); // attributes
+        write_varlong_i64(0, &mut body); // timestamp_delta
+        write_varint_i32(0, &mut body); // offset_delta
+        write_varint_i32(-5, &mut body); // negative key len -> None (matches Java)
+        write_varint_i32(-5, &mut body); // negative value len -> None
+        write_varint_i32(1, &mut body); // 1 header
+        write_varint_i32(1, &mut body); // key len = 1
+        body.push(b'k');
+        write_varint_i32(-5, &mut body); // negative header value len -> None
+
+        let rec = encode_raw_record(&body);
+        let batch = wrap_raw_record_batch(0, 1_700_000_000_000, 1_700_000_000_000, 1, &rec);
+        let msgs = decode_uncompressed_record_set(&batch, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].key, None);
+        assert_eq!(msgs[0].value, None);
+        assert_eq!(msgs[0].headers, vec![Header::null("k")]);
+    }
+
+    #[test]
+    fn test_decode_headers_order_duplicates_null_vs_empty_and_lossy_utf8() {
+        let mut body = Vec::new();
+        body.push(0);
+        write_varlong_i64(0, &mut body);
+        write_varint_i32(0, &mut body);
+        write_varint_i32(-1, &mut body); // null key
+        write_varint_i32(2, &mut body);
+        body.extend_from_slice(b"ok");
+        write_varint_i32(5, &mut body); // 5 headers
+
+        // 1. dup key = "dup", val = "one"
+        write_varint_i32(3, &mut body);
+        body.extend_from_slice(b"dup");
+        write_varint_i32(3, &mut body);
+        body.extend_from_slice(b"one");
+
+        // 2. null value: key = "empty-vs-null", val = None
+        write_varint_i32(13, &mut body);
+        body.extend_from_slice(b"empty-vs-null");
+        write_varint_i32(-1, &mut body);
+
+        // 3. empty value: key = "empty-vs-null", val = Some(&[])
+        write_varint_i32(13, &mut body);
+        body.extend_from_slice(b"empty-vs-null");
+        write_varint_i32(0, &mut body);
+
+        // 4. duplicate key preserved in order: key = "dup", val = "two"
+        write_varint_i32(3, &mut body);
+        body.extend_from_slice(b"dup");
+        write_varint_i32(3, &mut body);
+        body.extend_from_slice(b"two");
+
+        // 5. invalid UTF-8 key decoded lossily without poisoning the partition
+        write_varint_i32(3, &mut body);
+        body.extend_from_slice(&[b'a', 0xff, b'b']);
+        write_varint_i32(1, &mut body);
+        body.push(b'x');
+
+        let rec = encode_raw_record(&body);
+        let batch = wrap_raw_record_batch(0, 1_000, 1_000, 1, &rec);
+        let msgs = decode_uncompressed_record_set(&batch, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        let hdrs = &msgs[0].headers;
+        assert_eq!(hdrs.len(), 5);
+        assert!(matches!(hdrs[0].key, Cow::Borrowed("dup")));
+        assert_eq!(hdrs[0], Header::new("dup", b"one".as_slice()));
+        assert_eq!(hdrs[1], Header::null("empty-vs-null"));
+        assert_eq!(hdrs[2], Header::new("empty-vs-null", &[][..]));
+        assert_ne!(hdrs[1], hdrs[2]);
+        assert_eq!(hdrs[3], Header::new("dup", b"two".as_slice()));
+        assert!(matches!(hdrs[4].key, Cow::Owned(_)));
+        assert_eq!(hdrs[4].key.as_ref(), "a\u{FFFD}b");
+        assert_eq!(hdrs[4].value.as_deref(), Some(b"x".as_slice()));
+    }
+
+    #[test]
+    fn test_decode_rejects_malformed_headers_and_trailing_bytes() {
+        // Negative headers_count -> CodecError.
+        let mut body = Vec::new();
+        body.push(0);
+        write_varlong_i64(0, &mut body);
+        write_varint_i32(0, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(-1, &mut body); // headers_count = -1
+        let batch = wrap_raw_record_batch(0, 0, 0, 1, &encode_raw_record(&body));
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(Error::CodecError)
+        ));
+
+        // Negative header_key_len -> CodecError.
+        let mut body = Vec::new();
+        body.push(0);
+        write_varlong_i64(0, &mut body);
+        write_varint_i32(0, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(1, &mut body);
+        write_varint_i32(-1, &mut body); // header_key_len = -1
+        write_varint_i32(-1, &mut body);
+        let batch = wrap_raw_record_batch(0, 0, 0, 1, &encode_raw_record(&body));
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(Error::CodecError)
+        ));
+
+        // Huge headers_count (i32::MAX) in a short record -> UnexpectedEOF, no OOM.
+        let mut body = Vec::new();
+        body.push(0);
+        write_varlong_i64(0, &mut body);
+        write_varint_i32(0, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(i32::MAX, &mut body);
+        let batch = wrap_raw_record_batch(0, 0, 0, 1, &encode_raw_record(&body));
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(Error::UnexpectedEOF)
+        ));
+
+        // Trailing bytes after a record -> CodecError.
+        let mut body = Vec::new();
+        body.push(0);
+        write_varlong_i64(0, &mut body);
+        write_varint_i32(0, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(0, &mut body); // 0 headers
+        body.push(0x42); // trailing garbage byte
+        let batch = wrap_raw_record_batch(0, 0, 0, 1, &encode_raw_record(&body));
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(Error::CodecError)
+        ));
+    }
+
+    #[test]
+    fn test_decode_create_time_deltas_and_log_append_time() {
+        let mut records_payload = Vec::new();
+        for (offset_delta, ts_delta) in [(0, 0i64), (1, -250i64), (2, 500i64)] {
+            let mut body = Vec::new();
+            body.push(0);
+            write_varlong_i64(ts_delta, &mut body);
+            write_varint_i32(offset_delta, &mut body);
+            write_varint_i32(-1, &mut body);
+            write_varint_i32(1, &mut body);
+            body.push(b'a' + offset_delta as u8);
+            write_varint_i32(0, &mut body);
+            records_payload.extend_from_slice(&encode_raw_record(&body));
+        }
+
+        // CreateTime: base_timestamp + timestamp_delta (including negative delta).
+        let create_batch = wrap_raw_record_batch(0, 10_000, 10_500, 3, &records_payload);
+        let msgs = decode_uncompressed_record_set(&create_batch, 0, true).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs.iter()
+                .map(|m| (m.timestamp_type, m.timestamp))
+                .collect::<Vec<_>>(),
+            vec![
+                (TimestampType::CreateTime, 10_000),
+                (TimestampType::CreateTime, 9_750),
+                (TimestampType::CreateTime, 10_500),
+            ]
+        );
+
+        // LogAppendTime (attributes bit 0x08): every record gets max_timestamp.
+        let append_batch = wrap_raw_record_batch(0x08, 10_000, 99_999, 3, &records_payload);
+        let msgs = decode_uncompressed_record_set(&append_batch, 0, true).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert!(
+            msgs.iter()
+                .all(|m| m.timestamp_type == TimestampType::LogAppendTime && m.timestamp == 99_999)
+        );
+    }
+
+    #[cfg(any(
+        feature = "gzip",
+        feature = "snappy",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
+    #[test]
+    fn test_log_append_time_attribute_survives_decompression() {
+        let codecs = [
+            #[cfg(feature = "gzip")]
+            Compression::GZIP,
+            #[cfg(feature = "snappy")]
+            Compression::SNAPPY,
+            #[cfg(feature = "lz4")]
+            Compression::LZ4,
+            #[cfg(feature = "zstd")]
+            Compression::ZSTD,
+        ];
+        for codec in codecs {
+            let batch = super::encode_record_batch_with_timestamp_attr(
+                &[RecordInput {
+                    key: None,
+                    value: Some(b"hello".as_slice()),
+                }],
+                codec,
+                0x08,
+            )
+            .unwrap();
+            let decompressed = decompress_record_set(&batch, true, usize::MAX).unwrap();
+            let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].timestamp_type, TimestampType::LogAppendTime);
+            assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
+        }
     }
 }

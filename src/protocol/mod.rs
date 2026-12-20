@@ -346,7 +346,14 @@ mod tests {
                 .messages();
             assert_eq!(msgs_v12.len(), 1);
             assert_eq!(msgs_v12[0].offset, 0);
-            assert_eq!(msgs_v12[0].value, b"a");
+            assert_eq!(msgs_v12[0].key, None);
+            assert_eq!(msgs_v12[0].value, Some(b"a".as_slice()));
+            assert_eq!(
+                msgs_v12[0].timestamp_type,
+                crate::utils::TimestampType::CreateTime
+            );
+            assert!(msgs_v12[0].timestamp > 0);
+            assert!(msgs_v12[0].headers.is_empty());
             assert_every_prefix_errors(&fetch_v12_req, 12, FETCH_V12_K440);
 
             // Fetch v18 (TopicId-based)
@@ -368,7 +375,14 @@ mod tests {
                 .messages();
             assert_eq!(msgs_v18.len(), 1);
             assert_eq!(msgs_v18[0].offset, 0);
-            assert_eq!(msgs_v18[0].value, b"a");
+            assert_eq!(msgs_v18[0].key, None);
+            assert_eq!(msgs_v18[0].value, Some(b"a".as_slice()));
+            assert_eq!(
+                msgs_v18[0].timestamp_type,
+                crate::utils::TimestampType::CreateTime
+            );
+            assert!(msgs_v18[0].timestamp > 0);
+            assert!(msgs_v18[0].headers.is_empty());
             assert_every_prefix_errors(&fetch_v18_req, 18, FETCH_V18_K440);
 
             // OffsetFetch v10 (TopicId-based)
