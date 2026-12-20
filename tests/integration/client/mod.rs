@@ -41,6 +41,19 @@ fn test_kafka_client_load_metadata() {
     // sanity checks
     assert_eq!(hosts.as_ref() as &[String], client.hosts());
     assert_eq!(&client_id, client.client_id());
+    assert!(client.cluster_id().is_some());
+    assert!(topics.id(TEST_TOPIC_NAME).is_some());
+    assert!(topics.id(TEST_TOPIC_NAME_2).is_some());
+    assert_ne!(topics.id(TEST_TOPIC_NAME), topics.id(TEST_TOPIC_NAME_2));
+    assert!(
+        topics
+            .partitions(TEST_TOPIC_NAME)
+            .unwrap()
+            .partition(0)
+            .unwrap()
+            .leader_epoch()
+            >= 0
+    );
 
     // names
     let topic_names: HashSet<&str> = topics
