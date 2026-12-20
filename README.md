@@ -7,8 +7,8 @@
 Key capabilities:
 
 - **Modern Kafka wire protocol:** KIP-482 flexible encodings, KIP-516 Topic IDs, dynamic per-broker `ApiVersions` (v3–v4) negotiation, topic delete-and-recreate recovery, and the full Apache Kafka 4.4 error table.
-- **Full compression codec support (`default` features):** `NONE`, `GZIP`, `SNAPPY` (Xerial), plus `LZ4` and `ZSTD` *(unreleased on `master`, coming in the next release)*, with configurable per-partition `max_decompressed_bytes` limits (default 64 MiB) to guard against decompression bombs.
-- **Complete RecordBatch v2 data-plane interoperability** *(unreleased on `master`, coming in the next release)*:
+- **Full compression codec support (all enabled by default):** `NONE`, `GZIP`, `SNAPPY` (Xerial), `LZ4`, and `ZSTD`, with configurable per-partition `max_decompressed_bytes` limits (default 64 MiB) to guard against decompression bombs.
+- **Complete RecordBatch v2 data-plane interoperability:**
   - Record headers (KIP-82) on produce and consume, preserving wire order, duplicate keys, and `null` vs empty values.
   - Per-record timestamps on produce and consume (`CreateTime` and broker-assigned `LogAppendTime`), plus `ListOffsets` timestamp queries (`FetchOffset::ByTime`).
   - Explicit `Option<&[u8]>` keys and values on consumed messages, cleanly distinguishing Kafka `null` tombstones from empty (`&[]`) payloads.
@@ -27,32 +27,27 @@ Key capabilities:
 Add `kafkang` to your `Cargo.toml` (published on [crates.io](https://crates.io/crates/kafkang)):
 
 ```toml
-# Latest released version on crates.io
 [dependencies]
-kafkang = "0.5.0"
-
-# Or track unreleased features (LZ4, ZSTD, headers, timestamps, Option tombstones)
-# [dependencies]
-# kafkang = { git = "https://github.com/oneslash/rs-kafka" }
+kafkang = "0.6.0"
 ```
 
 ### Cargo Features
 
-| Feature | Default | Availability | Description |
-| --- | :---: | --- | --- |
-| `gzip` | Yes | `0.5.0+` | GZIP compression and decompression (`flate2`) |
-| `snappy` | Yes | `0.5.0+` | Snappy (Xerial) compression and decompression (`snap`) |
-| `lz4` | Yes | Unreleased (`master`) | LZ4 frame compression and decompression (`lz4_flex`) |
-| `zstd` | Yes | Unreleased (`master`) | Zstandard compression and decompression (`zstd`) |
-| `security` | Yes | `0.5.0+` | Alias for `rustls` TLS support |
-| `rustls` | via `security` | `0.5.0+` | Pure-Rust TLS backend (`rustls`, native OS roots + `webpki-roots` fallback) |
-| `openssl` | No | `0.5.0+` | OpenSSL TLS backend (`openssl`), additive with `rustls` |
+| Feature | Default | Description |
+| --- | :---: | --- |
+| `gzip` | Yes | GZIP compression and decompression (`flate2`) |
+| `snappy` | Yes | Snappy (Xerial) compression and decompression (`snap`) |
+| `lz4` | Yes | LZ4 frame compression and decompression (`lz4_flex`) |
+| `zstd` | Yes | Zstandard compression and decompression (`zstd`) |
+| `security` | Yes | Alias for `rustls` TLS support |
+| `rustls` | via `security` | Pure-Rust TLS backend (`rustls`, native OS roots + `webpki-roots` fallback) |
+| `openssl` | No | OpenSSL TLS backend (`openssl`), additive with `rustls` |
 
 ## Rust Edition
 
 This crate targets the **Rust 2024** edition and is tested in CI on the current **stable** Rust toolchain.
 
-## Compression, Headers, Timestamps & Tombstones *(Unreleased)*
+## Compression, Headers, Timestamps & Tombstones
 
 Compression (`Compression::NONE`, `GZIP`, `SNAPPY`, `LZ4`, `ZSTD`) can be configured on `Producer` or `KafkaClient`. `Consumer` and `KafkaClient::fetch_messages` automatically decompress any enabled codec based on each batch's attributes while enforcing `max_decompressed_bytes` (default 64 MiB; note that `libzstd` uses its standard `2^27`-byte / 128 MiB decoder window cap to support up to compression level 22).
 
@@ -86,14 +81,13 @@ On the consume side, `fetch::Message` exposes `offset`, `key: Option<&[u8]>`, `v
 TLS support is enabled by default via the `security` feature, which uses `rustls` (no OpenSSL dependency in default builds). You can switch between `rustls` and `openssl` using Cargo features while keeping the same client code:
 
 ```toml
-# Default: rustls (via `security`)
+# Default: rustls (via `security`) + all compression codecs
 [dependencies]
-kafkang = "0.5.0"
+kafkang = "0.6.0"
 
-# OpenSSL only (without compiling rustls) on 0.5.0
-# (on unreleased `master` / next release, also include "lz4", "zstd" if needed)
+# OpenSSL only (without compiling rustls)
 [dependencies]
-kafkang = { version = "0.5.0", default-features = false, features = ["snappy", "gzip", "openssl"] }
+kafkang = { version = "0.6.0", default-features = false, features = ["snappy", "gzip", "lz4", "zstd", "openssl"] }
 ```
 
 If you need a vendored OpenSSL build, add `openssl = { version = "0.10", features = ["vendored"] }` to your manifest so Cargo enables `openssl/vendored` via feature unification.
