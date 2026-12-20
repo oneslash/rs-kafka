@@ -22,6 +22,7 @@ mod integration {
 
     mod client;
     mod consumer_producer;
+    mod data_plane;
     mod sasl;
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     mod tls;
@@ -35,6 +36,8 @@ mod integration {
 
     pub const TEST_TOPIC_NAME: &str = "kafka-rust-test";
     pub const TEST_TOPIC_NAME_2: &str = "kafka-rust-test2";
+    pub const TEST_TOPIC_NAME_LOGAPPEND: &str = "kafka-rust-test-logappend";
+    pub const TEST_TOPIC_NAME_BYTIME: &str = "kafka-rust-test-bytime";
     pub const TEST_GROUP_NAME: &str = "kafka-rust-tester";
     pub const TEST_TOPIC_PARTITIONS: [i32; 2] = [0, 1];
     pub const KAFKA_CONSUMER_OFFSETS_TOPIC_NAME: &str = "__consumer_offsets";
@@ -58,6 +61,12 @@ mod integration {
 
             m.insert("gzip", Compression::GZIP);
             m.insert("GZIP", Compression::GZIP);
+
+            m.insert("lz4", Compression::LZ4);
+            m.insert("LZ4", Compression::LZ4);
+
+            m.insert("zstd", Compression::ZSTD);
+            m.insert("ZSTD", Compression::ZSTD);
 
             m
         };

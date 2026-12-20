@@ -36,6 +36,8 @@ start_docker() {
   # create test topics (idempotent)
   docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test --partitions 2 --replication-factor 1
   docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test2 --partitions 2 --replication-factor 1
+  docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test-logappend --partitions 1 --replication-factor 1 --config message.timestamp.type=LogAppendTime
+  docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test-bytime --partitions 1 --replication-factor 1
 }
 
 setup() {

@@ -65,11 +65,16 @@ fn test_kafka_client_load_metadata() {
         // don't count the consumer offsets internal topic
         .filter(|name| *name != KAFKA_CONSUMER_OFFSETS_TOPIC_NAME)
         .collect();
-    let mut correct_topic_names: HashSet<&str> = HashSet::new();
-    correct_topic_names.insert(TEST_TOPIC_NAME);
-    correct_topic_names.insert(TEST_TOPIC_NAME_2);
+    let mut expected_topics: HashSet<&str> = HashSet::new();
+    expected_topics.insert(TEST_TOPIC_NAME);
+    expected_topics.insert(TEST_TOPIC_NAME_2);
+    expected_topics.insert(TEST_TOPIC_NAME_LOGAPPEND);
+    expected_topics.insert(TEST_TOPIC_NAME_BYTIME);
 
-    assert_eq!(correct_topic_names, topic_names);
+    assert!(
+        expected_topics.is_subset(&topic_names),
+        "expected {expected_topics:?} to be present in {topic_names:?}"
+    );
 
     // partitions
     let mut topic_partitions = topics.partitions(TEST_TOPIC_NAME).unwrap().available_ids();

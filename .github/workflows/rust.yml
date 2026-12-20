@@ -287,8 +287,14 @@ jobs:
           PID1=$!
           "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic kafka-rust-test2 --partitions 2 --replication-factor 1 &
           PID2=$!
+          "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic kafka-rust-test-logappend --partitions 1 --replication-factor 1 --config message.timestamp.type=LogAppendTime &
+          PID3=$!
+          "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic kafka-rust-test-bytime --partitions 1 --replication-factor 1 &
+          PID4=$!
           wait "$PID1"
           wait "$PID2"
+          wait "$PID3"
+          wait "$PID4"
 
       - name: Run integration tests
         env:
@@ -310,6 +316,8 @@ jobs:
           if [[ "$FULL_MATRIX" == "true" ]]; then
             run_suite GZIP ""
             run_suite SNAPPY ""
+            run_suite LZ4 ""
+            run_suite ZSTD ""
             run_suite NONE tls rustls
             run_suite NONE tls openssl
             run_suite NONE sasl_plaintext
