@@ -10,6 +10,7 @@ use super::state::{ClientState, TopicPartition, TopicPartitionIter, TopicPartiti
 // public re-export
 pub use super::state::Broker;
 pub use super::state::TopicNames;
+pub use crate::utils::TopicId;
 
 /// A view on the loaded metadata about topics and their partitions.
 pub struct Topics<'a> {
