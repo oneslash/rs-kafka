@@ -152,6 +152,12 @@ impl TlsConnector {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct ClientAuth {
+    pub(super) cert_chain: Vec<CertificateDer<'static>>,
+    pub(super) key: PrivateKeyDer<'static>,
+}
+
 /// Builder for [`TlsConnector`].
 #[derive(Debug)]
 pub struct TlsConnectorBuilder {
@@ -160,8 +166,7 @@ pub struct TlsConnectorBuilder {
     #[cfg_attr(not(feature = "rustls"), allow(dead_code))]
     include_webpki_roots_if_no_native_roots: bool,
     extra_root_certs: Vec<CertificateDer<'static>>,
-    client_cert_chain: Option<Vec<CertificateDer<'static>>>,
-    client_key: Option<PrivateKeyDer<'static>>,
+    client_auth: Option<ClientAuth>,
     alpn_protocols: Vec<Vec<u8>>,
 }
 
@@ -179,8 +184,7 @@ impl TlsConnectorBuilder {
             include_native_roots: true,
             include_webpki_roots_if_no_native_roots: true,
             extra_root_certs: Vec::new(),
-            client_cert_chain: None,
-            client_key: None,
+            client_auth: None,
             alpn_protocols: Vec::new(),
         }
     }
@@ -259,8 +263,10 @@ impl TlsConnectorBuilder {
             .map_err(|e| crate::Error::Tls(TlsError::ClientKeyParseFailed(e)))?
             .ok_or(crate::Error::Tls(TlsError::NoPrivateKeyFound))?;
 
-        self.client_cert_chain = Some(certs);
-        self.client_key = Some(key);
+        self.client_auth = Some(ClientAuth {
+            cert_chain: certs,
+            key,
+        });
         Ok(self)
     }
 
@@ -284,8 +290,10 @@ impl TlsConnectorBuilder {
             .map_err(|e| crate::Error::Tls(TlsError::ClientKeyReadFailed(key_path.to_owned(), e)))?
             .ok_or(crate::Error::Tls(TlsError::NoPrivateKeyFound))?;
 
-        self.client_cert_chain = Some(certs);
-        self.client_key = Some(key);
+        self.client_auth = Some(ClientAuth {
+            cert_chain: certs,
+            key,
+        });
         Ok(self)
     }
 
@@ -301,22 +309,36 @@ impl TlsConnectorBuilder {
     pub fn build(self) -> Result<TlsConnector> {
         debug!("Building TLS connector with backend {:?}", self.backend);
 
+        for proto in &self.alpn_protocols {
+            if proto.is_empty() {
+                return Err(crate::Error::Tls(TlsError::ClientConfigFailed(Box::new(
+                    io::Error::new(io::ErrorKind::InvalidInput, "ALPN protocol cannot be empty"),
+                ))));
+            }
+            if proto.len() > usize::from(u8::MAX) {
+                return Err(crate::Error::Tls(TlsError::ClientConfigFailed(Box::new(
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ALPN protocol exceeds 255 bytes",
+                    ),
+                ))));
+            }
+        }
+
         let inner = match self.backend {
             #[cfg(feature = "rustls")]
             TlsBackend::Rustls => TlsConnectorInner::Rustls(self::rustls::build_connector(
                 self.include_native_roots,
                 self.include_webpki_roots_if_no_native_roots,
                 &self.extra_root_certs,
-                self.client_cert_chain,
-                self.client_key,
+                self.client_auth,
                 self.alpn_protocols,
             )?),
             #[cfg(feature = "openssl")]
             TlsBackend::OpenSsl => TlsConnectorInner::OpenSsl(self::openssl::build_connector(
                 self.include_native_roots,
                 &self.extra_root_certs,
-                self.client_cert_chain,
-                self.client_key,
+                self.client_auth,
                 &self.alpn_protocols,
             )?),
         };
@@ -1084,6 +1106,71 @@ mod tests {
                 );
                 server.join().unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn tls_connector_builder_disabling_native_roots_without_extra_cas_fails() {
+        for backend in enabled_backends() {
+            // Even when `webpki_roots_fallback` is left at its default (`true`),
+            // explicitly disabling native roots without providing custom CAs must
+            // fail with `NoRootCertificates`.
+            let err = TlsConnector::builder()
+                .with_backend(backend)
+                .with_native_roots(false)
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Tls(TlsError::NoRootCertificates)),
+                "backend {backend:?}: expected NoRootCertificates, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_connector_builder_validates_alpn_consistently_across_backends() {
+        for backend in enabled_backends() {
+            let empty_err = TlsConnector::builder()
+                .with_backend(backend)
+                .with_native_roots(false)
+                .add_ca_certs_pem(CA_CERT_PEM)
+                .unwrap()
+                .with_alpn_protocols(vec![Vec::new()])
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(
+                    empty_err,
+                    crate::Error::Tls(TlsError::ClientConfigFailed(_))
+                ),
+                "backend {backend:?}: expected ClientConfigFailed for empty ALPN, got {empty_err:?}"
+            );
+
+            let too_long_err = TlsConnector::builder()
+                .with_backend(backend)
+                .with_native_roots(false)
+                .add_ca_certs_pem(CA_CERT_PEM)
+                .unwrap()
+                .with_alpn_protocols(vec![vec![b'a'; 256]])
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(
+                    too_long_err,
+                    crate::Error::Tls(TlsError::ClientConfigFailed(_))
+                ),
+                "backend {backend:?}: expected ClientConfigFailed for >255-byte ALPN, got {too_long_err:?}"
+            );
+
+            // Valid ALPN succeeds on all enabled backends.
+            TlsConnector::builder()
+                .with_backend(backend)
+                .with_native_roots(false)
+                .add_ca_certs_pem(CA_CERT_PEM)
+                .unwrap()
+                .with_alpn_protocols(vec![b"kafka".to_vec()])
+                .build()
+                .unwrap();
         }
     }
 }

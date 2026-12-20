@@ -16,8 +16,6 @@ pub struct ProduceRequest<'a, 'b> {
     pub timeout: i32,
     pub topic_partitions: Vec<TopicPartitionProduceRequest<'a, 'b>>,
     pub compression: Compression,
-    #[allow(deprecated)]
-    pub timestamp: Option<ProducerTimestamp>,
 }
 
 #[derive(Debug)]
@@ -26,8 +24,6 @@ pub struct TopicPartitionProduceRequest<'a, 'b> {
     pub topic_id: Option<TopicId>,
     pub partitions: Vec<PartitionProduceRequest<'b>>,
     pub compression: Compression,
-    #[allow(unused, deprecated)]
-    pub timestamp: Option<ProducerTimestamp>,
 }
 
 #[derive(Debug)]
@@ -36,7 +32,7 @@ pub struct PartitionProduceRequest<'b> {
     pub messages: Vec<RecordInput<'b>>,
 }
 
-#[allow(unused)]
+#[cfg(feature = "producer_timestamp")]
 #[deprecated(
     note = "Kafka brokers own LogAppendTime via topic config `message.timestamp.type` and reject v2 Produce batches with the LogAppendTime attribute bit set. Outgoing batches are always encoded as CreateTime; use Record::with_timestamp / ProduceMessage::with_timestamp for per-record timestamps."
 )]
@@ -48,12 +44,10 @@ pub enum ProducerTimestamp {
 }
 
 impl<'a, 'b> ProduceRequest<'a, 'b> {
-    #[allow(deprecated)]
     pub fn new(
         required_acks: i16,
         timeout: i32,
         compression: Compression,
-        #[cfg(feature = "producer_timestamp")] timestamp: Option<ProducerTimestamp>,
     ) -> ProduceRequest<'a, 'b> {
         ProduceRequest {
             transactional_id: None,
@@ -61,10 +55,6 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
             timeout,
             topic_partitions: vec![],
             compression,
-            #[cfg(feature = "producer_timestamp")]
-            timestamp,
-            #[cfg(not(feature = "producer_timestamp"))]
-            timestamp: None,
         }
     }
 
@@ -81,12 +71,7 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
                 return;
             }
         }
-        let mut tp = TopicPartitionProduceRequest::new(
-            msg.topic,
-            topic_id,
-            self.compression,
-            self.timestamp,
-        );
+        let mut tp = TopicPartitionProduceRequest::new(msg.topic, topic_id, self.compression);
         tp.add(msg.partition, input);
         self.topic_partitions.push(tp);
     }
@@ -100,19 +85,16 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
 }
 
 impl<'a, 'b> TopicPartitionProduceRequest<'a, 'b> {
-    #[allow(deprecated)]
     pub fn new(
         topic: &'a str,
         topic_id: Option<TopicId>,
         compression: Compression,
-        timestamp: Option<ProducerTimestamp>,
     ) -> TopicPartitionProduceRequest<'a, 'b> {
         TopicPartitionProduceRequest {
             topic,
             topic_id,
             partitions: vec![],
             compression,
-            timestamp,
         }
     }
 
@@ -250,6 +232,13 @@ impl Request for ProduceRequest<'_, '_> {
             throttle_time_ms,
         })
     }
+
+    fn is_unsupported_version(resp: &Self::Response) -> bool {
+        let code = KafkaCode::UnsupportedVersion.code();
+        resp.topic_partitions
+            .iter()
+            .any(|tp| tp.partitions.iter().any(|p| p.error == code))
+    }
 }
 
 // --------------------------------------------------------------------
@@ -315,7 +304,7 @@ impl PartitionProduceResponse {
     pub fn get_response(&self) -> ProducePartitionConfirm {
         ProducePartitionConfirm {
             partition: self.partition,
-            offset: match KafkaCode::from_protocol(self.error) {
+            offset: match KafkaCode::from_code(self.error) {
                 None => Ok(self.offset),
                 Some(code) => Err(code),
             },
@@ -336,13 +325,7 @@ mod tests {
 
     #[test]
     fn test_produce_request_v9_to_v12_flexible_encoding() {
-        let mut req = ProduceRequest::new(
-            1,
-            1_000,
-            Compression::NONE,
-            #[cfg(feature = "producer_timestamp")]
-            None,
-        );
+        let mut req = ProduceRequest::new(1, 1_000, Compression::NONE);
         req.add(None, &ProduceMessage::new("topic-a", 0, None, Some(b"v")));
         assert_eq!(req.max_version(), 12);
 
@@ -393,13 +376,7 @@ mod tests {
             w.tags(); // top-level tags
         }
 
-        let req = ProduceRequest::new(
-            1,
-            1_000,
-            Compression::NONE,
-            #[cfg(feature = "producer_timestamp")]
-            None,
-        );
+        let req = ProduceRequest::new(1, 1_000, Compression::NONE);
         let resp = req.decode(12, buf).unwrap();
         assert_eq!(resp.correlation, 7);
         assert_eq!(resp.throttle_time_ms, 5);
@@ -417,13 +394,7 @@ mod tests {
     #[test]
     fn test_produce_v13_topic_id_roundtrip() {
         let tid = TopicId::from_bytes([0x99; 16]);
-        let mut req = ProduceRequest::new(
-            1,
-            1_000,
-            Compression::NONE,
-            #[cfg(feature = "producer_timestamp")]
-            None,
-        );
+        let mut req = ProduceRequest::new(1, 1_000, Compression::NONE);
         req.add(
             Some(tid),
             &ProduceMessage::new("topic-a", 0, None, Some(b"v")),
@@ -474,16 +445,9 @@ mod tests {
         assert!(matches!(req.decode(13, bad_buf), Err(Error::CodecError)));
     }
 
-    #[cfg(feature = "producer_timestamp")]
     #[test]
-    #[allow(deprecated)]
-    fn test_legacy_log_append_time_option_encodes_create_time_batch() {
-        let mut req = ProduceRequest::new(
-            1,
-            1_000,
-            Compression::NONE,
-            Some(super::ProducerTimestamp::LogAppendTime),
-        );
+    fn test_produce_batch_always_encodes_create_time() {
+        let mut req = ProduceRequest::new(1, 1_000, Compression::NONE);
         req.add(
             None,
             &ProduceMessage::new("topic-a", 0, None, Some(b"payload")),
@@ -495,7 +459,7 @@ mod tests {
         assert_eq!(
             attrs & 0x08,
             0,
-            "outgoing v2 RecordBatches must carry CreateTime even when legacy LogAppendTime is set"
+            "outgoing v2 RecordBatches must always carry CreateTime"
         );
     }
 }

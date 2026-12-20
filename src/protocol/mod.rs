@@ -61,6 +61,12 @@ pub(crate) trait Request {
     fn encode_body(&self, version: i16, w: &mut Writer<'_>) -> Result<()>;
 
     fn decode(&self, version: i16, frame: Vec<u8>) -> Result<Self::Response>;
+
+    /// Returns `true` if a decoded response carries `UNSUPPORTED_VERSION`,
+    /// signalling the connection pool to evict and renegotiate on the next call.
+    fn is_unsupported_version(_resp: &Self::Response) -> bool {
+        false
+    }
 }
 
 /// Encodes a complete length-prefixed Kafka request frame for the negotiated `version`.
@@ -106,16 +112,10 @@ pub(crate) fn validate_response_correlation(response: &[u8], expected: i32) -> R
 
 // --------------------------------------------------------------------
 
-impl KafkaCode {
-    pub(crate) fn from_protocol(n: i16) -> Option<KafkaCode> {
-        KafkaCode::from_code(n)
-    }
-}
-
 // a (sub-) module private method for error
 impl Error {
     fn from_protocol(n: i16) -> Option<Error> {
-        KafkaCode::from_protocol(n).map(Error::Kafka)
+        KafkaCode::from_code(n).map(Error::Kafka)
     }
 }
 
@@ -140,49 +140,20 @@ pub fn to_millis_i32(d: Duration) -> Result<i32> {
 mod tests {
     use std::time::Duration;
 
-    use crate::error::{Error, KafkaCode};
+    use crate::error::Error;
 
-    use super::{to_millis_i32, validate_response_correlation, validate_response_frame_size};
+    use super::{
+        MetadataRequest, encode_request, to_millis_i32, validate_response_correlation,
+        validate_response_frame_size,
+    };
 
     #[test]
-    fn test_kafka_code_from_protocol() {
-        macro_rules! assert_kafka_code {
-            ($kcode:path, $n:expr) => {
-                assert_eq!(KafkaCode::from_protocol($n), Some($kcode));
-            };
-        }
-
-        assert!(KafkaCode::from_protocol(0).is_none());
-        assert_kafka_code!(
-            KafkaCode::OffsetOutOfRange,
-            KafkaCode::OffsetOutOfRange.code()
-        );
-        assert_kafka_code!(
-            KafkaCode::IllegalGeneration,
-            KafkaCode::IllegalGeneration.code()
-        );
-        assert_kafka_code!(
-            KafkaCode::UnsupportedVersion,
-            KafkaCode::UnsupportedVersion.code()
-        );
-        assert_kafka_code!(
-            KafkaCode::SaslAuthenticationFailed,
-            KafkaCode::SaslAuthenticationFailed.code()
-        );
-        assert_kafka_code!(KafkaCode::Unknown, KafkaCode::Unknown.code());
-        assert_eq!(
-            KafkaCode::from_protocol(i16::MAX),
-            Some(KafkaCode::Other(i16::MAX))
-        );
-        assert_eq!(
-            KafkaCode::from_protocol(i16::MIN),
-            Some(KafkaCode::Other(i16::MIN))
-        );
-        assert_eq!(KafkaCode::from_protocol(-100), Some(KafkaCode::Other(-100)));
-        assert_eq!(
-            KafkaCode::from_protocol(100),
-            Some(KafkaCode::UnknownTopicId)
-        );
+    fn test_encode_request_length_prefix_matches_payload() {
+        let topics = ["topic-a"];
+        let req = MetadataRequest::new_with_auto_topic_creation(&topics, false);
+        let frame = encode_request(&req, 13, 42, "client-a").unwrap();
+        let advertised = i32::from_be_bytes(frame[..4].try_into().unwrap());
+        assert_eq!(advertised as usize, frame.len() - 4);
     }
 
     #[test]
@@ -200,12 +171,14 @@ mod tests {
                 Err(e) => panic!("Expected Ok({expected_millis}) but got Err({e:?})"),
             }
         }
+        assert_valid(Duration::ZERO, 0);
         assert_valid(Duration::from_millis(1_234), 1_234);
         assert_valid(Duration::new(540, 123_456_789), 540_123);
-        assert_invalid(Duration::from_millis(u64::MAX));
-        assert_invalid(Duration::from_millis(u64::from(u32::MAX)));
-        assert_invalid(Duration::from_millis(i32::MAX as u64 + 1));
         assert_valid(Duration::from_millis(i32::MAX as u64 - 1), i32::MAX - 1);
+        assert_valid(Duration::from_millis(i32::MAX as u64), i32::MAX);
+        assert_invalid(Duration::from_millis(i32::MAX as u64 + 1));
+        assert_invalid(Duration::from_millis(u64::from(u32::MAX)));
+        assert_invalid(Duration::from_millis(u64::MAX));
     }
 
     #[test]
@@ -312,7 +285,7 @@ mod tests {
         #[test]
         fn decode_real_kafka_440_metadata_v13_fetch_v12_v18_and_offset_fetch_v10() {
             let topics = ["kafka-rust-test"];
-            let md_req = MetadataRequest::new(&topics);
+            let md_req = MetadataRequest::new_with_auto_topic_creation(&topics, true);
             let md = md_req.decode(13, METADATA_V13_K440.to_vec()).unwrap();
             assert_eq!(md.error, 0);
             assert_eq!(md.cluster_id.as_deref(), Some("4L6g3nShT-eMCtK--X86sw"));

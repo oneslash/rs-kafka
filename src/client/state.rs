@@ -307,7 +307,7 @@ impl ClientState {
     pub fn update_metadata(&mut self, md: protocol::MetadataResponse) -> Result<()> {
         debug!("updating metadata from: {:?}", md);
 
-        if let Some(code) = KafkaCode::from_protocol(md.error) {
+        if let Some(code) = KafkaCode::from_code(md.error) {
             return Err(Error::Kafka(code));
         }
 
@@ -333,7 +333,7 @@ impl ClientState {
 
         // ~ now update partitions
         for t in md.topics {
-            if let Some(err_code) = KafkaCode::from_protocol(t.error) {
+            if let Some(err_code) = KafkaCode::from_code(t.error) {
                 match err_code {
                     KafkaCode::UnknownTopicOrPartition
                     | KafkaCode::TopicAuthorizationFailed

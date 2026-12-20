@@ -6,7 +6,6 @@ use crate::utils::TopicId;
 
 pub(crate) struct RawRequest {
     pub api_key: i16,
-    #[allow(dead_code)]
     pub api_version: i16,
     pub correlation_id: i32,
     pub body: Vec<u8>,

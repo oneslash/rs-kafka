@@ -15,6 +15,7 @@ use ::openssl::x509::{X509, X509VerifyResult};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tracing::warn;
 
+use super::ClientAuth;
 use crate::error::{Result, TlsError};
 
 pub(super) type OpenSslStream = SslStream<TcpStream>;
@@ -27,8 +28,7 @@ pub(super) struct OpenSslConnector {
 pub(super) fn build_connector(
     include_native_roots: bool,
     extra_root_certs: &[CertificateDer<'static>],
-    client_cert_chain: Option<Vec<CertificateDer<'static>>>,
-    client_key: Option<PrivateKeyDer<'static>>,
+    client_auth: Option<ClientAuth>,
     alpn_protocols: &[Vec<u8>],
 ) -> Result<OpenSslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls_client())
@@ -42,7 +42,7 @@ pub(super) fn build_connector(
     let store = build_root_store(include_native_roots, extra_root_certs)?;
     builder.set_cert_store(store);
 
-    configure_client_auth(&mut builder, client_cert_chain, client_key)?;
+    configure_client_auth(&mut builder, client_auth)?;
     configure_alpn(&mut builder, alpn_protocols)?;
 
     Ok(OpenSslConnector {
@@ -108,45 +108,45 @@ fn build_root_store(
 
 fn configure_client_auth(
     builder: &mut ::openssl::ssl::SslConnectorBuilder,
-    client_cert_chain: Option<Vec<CertificateDer<'static>>>,
-    client_key: Option<PrivateKeyDer<'static>>,
+    client_auth: Option<ClientAuth>,
 ) -> Result<()> {
-    match (client_cert_chain, client_key) {
-        (Some(chain), Some(key)) => {
-            let mut certs = Vec::with_capacity(chain.len());
-            for cert_der in chain {
-                let x509 = X509::from_der(cert_der.as_ref()).map_err(|e| {
-                    crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e)))
-                })?;
-                certs.push(x509);
-            }
+    let Some(ClientAuth {
+        cert_chain: chain,
+        key,
+    }) = client_auth
+    else {
+        return Ok(());
+    };
 
-            let mut certs_iter = certs.into_iter();
-            let leaf = certs_iter
-                .next()
-                .ok_or(crate::Error::Tls(TlsError::NoCertificatesFound))?;
-            builder
-                .set_certificate(&leaf)
-                .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
-            for intermediate in certs_iter {
-                builder.add_extra_chain_cert(intermediate).map_err(|e| {
-                    crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e)))
-                })?;
-            }
-
-            let pkey = load_private_key(&key)
-                .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
-            builder
-                .set_private_key(&pkey)
-                .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
-            builder
-                .check_private_key()
-                .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
-            Ok(())
-        }
-        (None, None) => Ok(()),
-        _ => Err(crate::Error::Tls(TlsError::IncompleteClientAuthConfig)),
+    let mut certs = Vec::with_capacity(chain.len());
+    for cert_der in chain {
+        let x509 = X509::from_der(cert_der.as_ref())
+            .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
+        certs.push(x509);
     }
+
+    let mut certs_iter = certs.into_iter();
+    let leaf = certs_iter
+        .next()
+        .ok_or(crate::Error::Tls(TlsError::NoCertificatesFound))?;
+    builder
+        .set_certificate(&leaf)
+        .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
+    for intermediate in certs_iter {
+        builder
+            .add_extra_chain_cert(intermediate)
+            .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
+    }
+
+    let pkey = load_private_key(&key)
+        .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
+    builder
+        .set_private_key(&pkey)
+        .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
+    builder
+        .check_private_key()
+        .map_err(|e| crate::Error::Tls(TlsError::ClientAuthConfigFailed(Box::new(e))))?;
+    Ok(())
 }
 
 fn load_private_key(

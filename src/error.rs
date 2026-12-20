@@ -36,9 +36,8 @@ pub enum Error {
         error_code: KafkaCode,
     },
 
-    /// Failure to correctly parse the server response due to the
-    /// server speaking a newer protocol version (than the one this
-    /// library supports)
+    /// Failure to correctly parse the server response due to an
+    /// unsupported record batch magic or protocol version.
     #[error("Unsupported protocol version")]
     UnsupportedProtocol,
 
@@ -824,15 +823,41 @@ mod tests {
 
     #[test]
     fn kafka_code_metadata_invalidation_implies_retriable() {
+        let mut invalidated_count = 0usize;
+        let mut retriable_count = 0usize;
         for raw in -1..=136i16 {
-            if let Some(code) = KafkaCode::from_code(raw)
-                && code.invalidates_metadata()
-            {
-                assert!(
-                    code.is_retriable(),
-                    "{code:?} invalidates metadata and should also be retriable"
-                );
+            if let Some(code) = KafkaCode::from_code(raw) {
+                if code.is_retriable() {
+                    retriable_count += 1;
+                }
+                if code.invalidates_metadata() {
+                    invalidated_count += 1;
+                    assert!(
+                        code.is_retriable(),
+                        "{code:?} invalidates metadata and should also be retriable"
+                    );
+                }
             }
         }
+        assert!(invalidated_count > 0);
+        assert!(retriable_count > invalidated_count);
+
+        for code in [
+            KafkaCode::UnknownTopicOrPartition,
+            KafkaCode::LeaderNotAvailable,
+            KafkaCode::NotLeaderForPartition,
+            KafkaCode::UnknownTopicId,
+            KafkaCode::InconsistentTopicId,
+        ] {
+            assert!(
+                code.invalidates_metadata(),
+                "{code:?} must invalidate metadata"
+            );
+            assert!(code.is_retriable(), "{code:?} must be retriable");
+        }
+        assert!(KafkaCode::RequestTimedOut.is_retriable());
+        assert!(!KafkaCode::RequestTimedOut.invalidates_metadata());
+        assert!(!KafkaCode::InvalidTimestamp.is_retriable());
+        assert!(!KafkaCode::InvalidTimestamp.invalidates_metadata());
     }
 }

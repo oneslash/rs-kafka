@@ -156,23 +156,55 @@ impl fmt::Debug for TopicId {
 
 #[cfg(test)]
 mod tests {
-    use super::TopicId;
+    use std::borrow::Cow;
+
+    use super::{Header, TopicId};
 
     #[test]
     fn topic_id_zero_and_base64url_display() {
         assert!(TopicId::ZERO.is_zero());
+        assert_eq!(TopicId::ZERO.as_bytes(), &[0u8; 16]);
         assert_eq!(TopicId::ZERO.to_string(), "AAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(
+            format!("{:?}", TopicId::ZERO),
+            "TopicId(AAAAAAAAAAAAAAAAAAAAAA)"
+        );
 
         let id = TopicId::from_bytes([
             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
             0x0e, 0x0f,
         ]);
         assert!(!id.is_zero());
+        assert_eq!(id.as_bytes()[15], 0x0f);
         // Standard RFC 4648 base64url(00..=0f) without trailing "==":
         assert_eq!(id.to_string(), "AAECAwQFBgcICQoLDA0ODw");
 
-        // All 0xff exercises `-` (62) and `_` (63) in the URL-safe alphabet.
+        // All 0xff exercises `_` (index 63) in the URL-safe alphabet.
         let all_ff = TopicId::from_bytes([0xff; 16]);
         assert_eq!(all_ff.to_string(), "_____________________w");
+
+        // 0xfb 0xef 0xbe repeats 6-bit index 62 (`-`), plus final byte 0xf8 -> `-A`.
+        let minus_id = TopicId::from_bytes([
+            0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0xfb, 0xef,
+            0xbe, 0xf8,
+        ]);
+        assert_eq!(minus_id.to_string(), "---------------------A");
+    }
+
+    #[test]
+    fn header_constructors_and_into_owned() {
+        let present = Header::new("k", b"v".as_slice());
+        assert_eq!(present.key, "k");
+        assert_eq!(present.value.as_deref(), Some(b"v".as_slice()));
+        let owned = present.into_owned();
+        assert!(matches!(owned.key, Cow::Owned(_)));
+        assert!(matches!(owned.value, Some(Cow::Owned(_))));
+
+        let null_hdr = Header::null("empty-val");
+        assert_eq!(null_hdr.key, "empty-val");
+        assert_eq!(null_hdr.value, None);
+        let owned_null = null_hdr.into_owned();
+        assert_eq!(owned_null.key, "empty-val");
+        assert_eq!(owned_null.value, None);
     }
 }

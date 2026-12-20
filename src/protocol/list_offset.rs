@@ -134,6 +134,13 @@ impl Request for ListOffsetsRequest<'_> {
             topics,
         })
     }
+
+    fn is_unsupported_version(resp: &Self::Response) -> bool {
+        let code = KafkaCode::UnsupportedVersion.code();
+        resp.topics
+            .iter()
+            .any(|t| t.partitions.iter().any(|p| p.error_code == code))
+    }
 }
 
 // -------------------------------------
@@ -164,7 +171,7 @@ pub struct TimestampedPartitionOffsetListOffsetsResponse {
 
 impl TimestampedPartitionOffsetListOffsetsResponse {
     pub fn to_offset(&self) -> std::result::Result<TimestampedPartitionOffset, KafkaCode> {
-        match KafkaCode::from_protocol(self.error_code) {
+        match KafkaCode::from_code(self.error_code) {
             Some(code) => Err(code),
             None => Ok(TimestampedPartitionOffset {
                 partition: self.partition,

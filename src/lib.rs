@@ -20,7 +20,6 @@
 )]
 
 pub mod client;
-mod client_internals;
 mod codecs;
 mod compression;
 pub mod consumer;

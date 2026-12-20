@@ -241,11 +241,17 @@ impl Connections {
             }
         };
         match req.decode(version, frame) {
+            Ok(resp) => {
+                if R::is_unsupported_version(&resp) {
+                    self.invalidate(host);
+                }
+                Ok(resp)
+            }
             Err(Error::Kafka(KafkaCode::UnsupportedVersion)) => {
                 self.invalidate(host);
                 Err(Error::Kafka(KafkaCode::UnsupportedVersion))
             }
-            other => other,
+            Err(err) => Err(err),
         }
     }
 
@@ -441,10 +447,15 @@ impl KafkaConnection {
         // deferring them until the next read or `flush`. Calling `flush()` after
         // `write_all` guarantees the frame is flushed and surfaces write errors
         // even for fire-and-forget requests (`RequiredAcks::None`).
-        let io_res = self
-            .stream
-            .write_all(msg)
-            .and_then(|()| self.stream.flush());
+        let io_res = self.stream.write_all(msg).and_then(|()| {
+            loop {
+                match self.stream.flush() {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        });
         #[cfg(any(feature = "rustls", feature = "openssl"))]
         let r = io_res.map_err(tls::map_io_error);
         #[cfg(not(any(feature = "rustls", feature = "openssl")))]
@@ -965,6 +976,187 @@ mod tests {
                 broker_min: 0,
                 broker_max: 2,
             }
+        ));
+    }
+
+    #[test]
+    fn send_receive_evicts_connection_on_decoded_unsupported_version_response() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::protocol::MetadataRequest;
+        use crate::test_support::encode_api_versions_v4;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+
+        let broker = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+
+                let api_req = read_frame(&mut stream).unwrap();
+                assert_eq!(api_req.api_key, 18);
+                write_frame(&mut stream, &encode_api_versions_v4(api_req.correlation_id));
+
+                let md_req = read_frame(&mut stream).unwrap();
+                assert_eq!(md_req.api_key, 3);
+                let mut resp = Vec::new();
+                {
+                    let mut w = Writer::new(&mut resp, true);
+                    w.i32(md_req.correlation_id);
+                    w.tags();
+                    w.i32(0); // throttle_time_ms
+                    w.array_len(0).unwrap(); // brokers
+                    w.nullable_string(None).unwrap(); // cluster_id
+                    w.i32(-1); // controller_id
+                    w.array_len(0).unwrap(); // topics
+                    let err_code = if attempt == 0 {
+                        crate::error::KafkaCode::UnsupportedVersion.code()
+                    } else {
+                        0
+                    };
+                    w.i16(err_code);
+                    w.tags();
+                }
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
+        let topics: [&str; 0] = [];
+        let req = MetadataRequest::new_with_auto_topic_creation(&topics, false);
+
+        let first = connections
+            .send_receive(&addr.to_string(), Instant::now(), &req)
+            .unwrap();
+        assert_eq!(
+            first.error,
+            crate::error::KafkaCode::UnsupportedVersion.code()
+        );
+
+        // Connection must have been evicted so the second call opens a fresh socket
+        // and renegotiates ApiVersions.
+        let second = connections
+            .send_receive(&addr.to_string(), Instant::now(), &req)
+            .unwrap();
+        assert_eq!(second.error, 0);
+
+        drop(connections);
+        broker.join().unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn sasl_plain_authentication_success_and_error_paths() {
+        use crate::client::SaslConfig;
+
+        let sasl_ranges = [(17, 0, 1), (18, 0, 4), (36, 0, 2), (99, 1, 3)];
+
+        // 1) Successful SASL/PLAIN handshake + authenticate followed by normal RPC.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let broker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+
+            let api_req = read_frame(&mut stream).unwrap();
+            assert_eq!(api_req.api_key, 18);
+            write_frame(
+                &mut stream,
+                &encode_api_versions_v4_ranges(api_req.correlation_id, &sasl_ranges),
+            );
+
+            let hs_req = read_frame(&mut stream).unwrap();
+            assert_eq!(hs_req.api_key, 17);
+            let mut hs_resp = Vec::new();
+            {
+                let mut w = Writer::new(&mut hs_resp, false);
+                w.i32(hs_req.correlation_id);
+                w.i16(0); // error_code
+                w.array(&["PLAIN"], |w, &m| w.string(m)).unwrap();
+            }
+            write_frame(&mut stream, &hs_resp);
+
+            let auth_req = read_frame(&mut stream).unwrap();
+            assert_eq!(auth_req.api_key, 36);
+            assert!(auth_req.body.windows(10).any(|w| w == b"\0user\0pass"));
+            let mut auth_resp = Vec::new();
+            {
+                let mut w = Writer::new(&mut auth_resp, true);
+                w.i32(auth_req.correlation_id);
+                w.tags();
+                w.i16(0); // error_code
+                w.nullable_string(None).unwrap();
+                w.bytes(&[]).unwrap();
+                w.i64(0);
+                w.tags();
+            }
+            write_frame(&mut stream, &auth_resp);
+
+            let dummy = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &dummy.correlation_id.to_be_bytes());
+        });
+
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
+        connections.set_sasl_config(Some(SaslConfig::plain("user", "pass")));
+        let (ver, _) = connections
+            .send_receive(&addr.to_string(), Instant::now(), &DummyRequest)
+            .unwrap();
+        assert_eq!(ver, 3);
+        drop(connections);
+        broker.join().unwrap();
+
+        // 2) SaslAuthenticate returning SaslAuthenticationFailed surfaces the Kafka error.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let broker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+
+            let api_req = read_frame(&mut stream).unwrap();
+            write_frame(
+                &mut stream,
+                &encode_api_versions_v4_ranges(api_req.correlation_id, &sasl_ranges),
+            );
+
+            let hs_req = read_frame(&mut stream).unwrap();
+            let mut hs_resp = Vec::new();
+            {
+                let mut w = Writer::new(&mut hs_resp, false);
+                w.i32(hs_req.correlation_id);
+                w.i16(0);
+                w.array(&["PLAIN"], |w, &m| w.string(m)).unwrap();
+            }
+            write_frame(&mut stream, &hs_resp);
+
+            let auth_req = read_frame(&mut stream).unwrap();
+            let mut auth_resp = Vec::new();
+            {
+                let mut w = Writer::new(&mut auth_resp, true);
+                w.i32(auth_req.correlation_id);
+                w.tags();
+                w.i16(crate::error::KafkaCode::SaslAuthenticationFailed.code());
+                w.nullable_string(Some("invalid credentials")).unwrap();
+                w.bytes(&[]).unwrap();
+                w.i64(0);
+                w.tags();
+            }
+            write_frame(&mut stream, &auth_resp);
+        });
+
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
+        connections.set_sasl_config(Some(SaslConfig::plain("user", "wrong")));
+        let err = connections
+            .send_receive(&addr.to_string(), Instant::now(), &DummyRequest)
+            .unwrap_err();
+        broker.join().unwrap();
+        assert!(matches!(
+            err,
+            Error::Kafka(crate::error::KafkaCode::SaslAuthenticationFailed)
         ));
     }
 }

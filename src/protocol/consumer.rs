@@ -68,6 +68,10 @@ impl Request for GroupCoordinatorRequest<'_> {
             host,
         })
     }
+
+    fn is_unsupported_version(resp: &Self::Response) -> bool {
+        resp.error == error::KafkaCode::UnsupportedVersion.code()
+    }
 }
 
 #[allow(dead_code)]
@@ -265,6 +269,15 @@ impl Request for OffsetFetchRequest<'_, '_> {
             topic_partitions,
             error_code,
         })
+    }
+
+    fn is_unsupported_version(resp: &Self::Response) -> bool {
+        let code = error::KafkaCode::UnsupportedVersion.code();
+        resp.error_code == code
+            || resp
+                .topic_partitions
+                .iter()
+                .any(|tp| tp.partitions.iter().any(|p| p.error == code))
     }
 }
 
@@ -483,6 +496,13 @@ impl Request for OffsetCommitRequest<'_, '_> {
             topic_partitions,
         })
     }
+
+    fn is_unsupported_version(resp: &Self::Response) -> bool {
+        let code = error::KafkaCode::UnsupportedVersion.code();
+        resp.topic_partitions
+            .iter()
+            .any(|tp| tp.partitions.iter().any(|p| p.error == code))
+    }
 }
 
 // --------------------------------------------------------------------
@@ -511,7 +531,7 @@ pub struct PartitionOffsetCommitResponse {
 
 impl PartitionOffsetCommitResponse {
     pub fn to_error(&self) -> Option<error::KafkaCode> {
-        error::KafkaCode::from_protocol(self.error)
+        error::KafkaCode::from_code(self.error)
     }
 }
 

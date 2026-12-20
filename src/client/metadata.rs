@@ -43,7 +43,7 @@ impl<'a> Topics<'a> {
     /// Provides an iterator over the underlying topics.
     #[inline]
     #[must_use]
-    pub fn iter(&'a self) -> TopicIter<'a> {
+    pub fn iter(&self) -> TopicIter<'a> {
         TopicIter::new(self.state)
     }
 
@@ -51,7 +51,7 @@ impl<'a> Topics<'a> {
     /// names.
     #[inline]
     #[must_use]
-    pub fn names(&'a self) -> TopicNames<'a> {
+    pub fn names(&self) -> TopicNames<'a> {
         self.state.topic_names()
     }
 
@@ -59,14 +59,14 @@ impl<'a> Topics<'a> {
     /// is known.
     #[inline]
     #[must_use]
-    pub fn contains(&'a self, topic: &str) -> bool {
+    pub fn contains(&self, topic: &str) -> bool {
         self.state.contains_topic(topic)
     }
 
     /// Retrieves the partitions of a specified topic.
     #[inline]
     #[must_use]
-    pub fn partitions(&'a self, topic: &str) -> Option<Partitions<'a>> {
+    pub fn partitions(&self, topic: &str) -> Option<Partitions<'a>> {
         self.state.partitions_for(topic).map(|tp| Partitions {
             state: self.state,
             tp,
@@ -199,7 +199,7 @@ impl<'a> Partitions<'a> {
         self.tp.len()
     }
 
-    /// Tests for `.len() > 0`.
+    /// Tests for `.len() == 0`.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -355,5 +355,79 @@ impl fmt::Debug for Partition<'_> {
             self.id(),
             self.leader()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::client::state::ClientState;
+    use crate::protocol::MetadataResponse;
+    use crate::protocol::metadata::{BrokerMetadata, PartitionMetadata, TopicMetadata};
+    use crate::utils::TopicId;
+
+    use super::{Partitions, Topics};
+
+    fn get_partitions<'a>(state: &'a ClientState, topic: &str) -> Option<Partitions<'a>> {
+        // Verify `&self` receiver allows returning `Partitions<'a>` tied to `state`
+        // rather than to the temporary `Topics<'a>` view.
+        Topics { state }.partitions(topic)
+    }
+
+    #[test]
+    fn topics_and_partitions_views() {
+        let mut state = ClientState::new();
+        let tid = TopicId::from_bytes([0xab; 16]);
+        state
+            .update_metadata(MetadataResponse {
+                brokers: vec![BrokerMetadata {
+                    node_id: 1,
+                    host: "127.0.0.1".to_owned(),
+                    port: 9092,
+                    rack: Some("rack-1".to_owned()),
+                }],
+                topics: vec![TopicMetadata {
+                    error: 0,
+                    topic: "t1".to_owned(),
+                    topic_id: tid,
+                    partitions: vec![
+                        PartitionMetadata {
+                            error: 0,
+                            id: 0,
+                            leader: 1,
+                            leader_epoch: 3,
+                            ..Default::default()
+                        },
+                        PartitionMetadata {
+                            error: 0,
+                            id: 1,
+                            leader: -1,
+                            leader_epoch: -1,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let topics = Topics { state: &state };
+        assert_eq!(topics.len(), 1);
+        assert!(!topics.is_empty());
+        assert!(topics.contains("t1"));
+        assert!(!topics.contains("missing"));
+        assert_eq!(topics.id("t1"), Some(tid));
+
+        let ps = get_partitions(&state, "t1").unwrap();
+        assert_eq!(ps.len(), 2);
+        assert!(!ps.is_empty());
+        assert_eq!(ps.available_ids(), vec![0]);
+        assert!(ps.partition(0).unwrap().is_available());
+        assert!(!ps.partition(1).unwrap().is_available());
+        assert_eq!(ps.partition(0).unwrap().leader_epoch(), 3);
+        assert_eq!(
+            ps.partition(0).unwrap().leader().unwrap().rack(),
+            Some("rack-1")
+        );
     }
 }

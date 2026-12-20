@@ -75,7 +75,6 @@ use crate::client::SecurityConfig;
 
 #[cfg(not(any(feature = "rustls", feature = "openssl")))]
 type SecurityConfig = ();
-use crate::client_internals::KafkaClientInternals;
 use crate::protocol;
 
 // public re-exports
@@ -444,13 +443,22 @@ impl<P: Partitioner> Producer<P> {
                 .zip(resolved.iter())
                 .filter(|(_, m)| stale_partitions.contains(&(m.topic.to_owned(), m.partition)))
                 .map(|(r, m)| {
-                    if r.partition < 0
-                        && self
-                            .client
-                            .topics()
-                            .partitions(m.topic)
-                            .is_none_or(|ps| ps.partition(m.partition).is_none())
-                    {
+                    let needs_repartition = if r.partition < 0 {
+                        match self.client.topics().partitions(m.topic) {
+                            None => true,
+                            Some(ps) => match ps.partition(m.partition) {
+                                None => true,
+                                Some(p) => {
+                                    m.key.is_none()
+                                        && !p.is_available()
+                                        && !ps.available_ids().is_empty()
+                                }
+                            },
+                        }
+                    } else {
+                        false
+                    };
+                    if needs_repartition {
                         repartitioned.insert((m.topic, m.partition));
                         let mut re_resolved = client::ProduceMessage {
                             partition: r.partition,
@@ -477,6 +485,7 @@ impl<P: Partitioner> Producer<P> {
                             !repartitioned.contains(&(confirm.topic.as_str(), pc.partition))
                         });
                     }
+                    confirms.retain(|c| !c.partition_confirms.is_empty());
                 }
                 merge_produce_confirms(&mut confirms, retry_confirms);
             }
@@ -528,6 +537,29 @@ fn is_stale_metadata_code(code: Option<KafkaCode>) -> bool {
 }
 
 fn merge_produce_confirms(base: &mut Vec<ProduceConfirm>, updates: Vec<ProduceConfirm>) {
+    // Coalesce any per-broker split entries for the same topic in `base` first
+    // so replacing a retried partition cannot leave a stale error behind in a
+    // second `ProduceConfirm` entry for that same topic.
+    let mut coalesced: Vec<ProduceConfirm> = Vec::with_capacity(base.len());
+    for confirm in base.drain(..) {
+        if let Some(existing) = coalesced.iter_mut().find(|c| c.topic == confirm.topic) {
+            for pc in confirm.partition_confirms {
+                if let Some(existing_pc) = existing
+                    .partition_confirms
+                    .iter_mut()
+                    .find(|ep| ep.partition == pc.partition)
+                {
+                    *existing_pc = pc;
+                } else {
+                    existing.partition_confirms.push(pc);
+                }
+            }
+        } else {
+            coalesced.push(confirm);
+        }
+    }
+    *base = coalesced;
+
     for update in updates {
         if let Some(existing_topic) = base.iter_mut().find(|c| c.topic == update.topic) {
             for pc in update.partition_confirms {
@@ -905,7 +937,6 @@ impl DefaultPartitioner {
 }
 
 impl<H: BuildHasher> Partitioner for DefaultPartitioner<H> {
-    #[allow(unused_variables)]
     fn partition(&mut self, topics: Topics<'_>, rec: &mut client::ProduceMessage<'_, '_>) {
         if rec.partition >= 0 {
             // ~ partition explicitly defined, trust the user
@@ -1709,5 +1740,234 @@ mod default_partitioner_tests {
         );
         assert_eq!(round2[1].headers, []);
         assert_eq!(round2[2].headers, vec![Header::new("empty", &[][..])]);
+    }
+
+    #[test]
+    fn merge_produce_confirms_replaces_stale_error_across_split_multi_broker_entries() {
+        use crate::client::{ProduceConfirm, ProducePartitionConfirm};
+        use crate::error::KafkaCode;
+
+        // `__produce_messages` produces one `ProduceConfirm` per broker, so a
+        // topic whose partitions are led by two brokers yields two entries with
+        // the same topic name.
+        let mut base = vec![
+            ProduceConfirm {
+                topic: "t1".to_owned(),
+                partition_confirms: vec![ProducePartitionConfirm {
+                    partition: 0,
+                    offset: Ok(10),
+                }],
+            },
+            ProduceConfirm {
+                topic: "t1".to_owned(),
+                partition_confirms: vec![ProducePartitionConfirm {
+                    partition: 1,
+                    offset: Err(KafkaCode::NotLeaderForPartition),
+                }],
+            },
+        ];
+        let updates = vec![ProduceConfirm {
+            topic: "t1".to_owned(),
+            partition_confirms: vec![ProducePartitionConfirm {
+                partition: 1,
+                offset: Ok(20),
+            }],
+        }];
+
+        super::merge_produce_confirms(&mut base, updates);
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].topic, "t1");
+        assert_eq!(base[0].partition_confirms.len(), 2);
+        let p0 = base[0]
+            .partition_confirms
+            .iter()
+            .find(|pc| pc.partition == 0)
+            .unwrap();
+        let p1 = base[0]
+            .partition_confirms
+            .iter()
+            .find(|pc| pc.partition == 1)
+            .unwrap();
+        assert_eq!(p0.offset, Ok(10));
+        assert_eq!(p1.offset, Ok(20));
+    }
+
+    #[test]
+    fn producer_send_all_multi_broker_partial_retry_merges_cleanly() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::Writer;
+        use crate::error::KafkaCode;
+        use crate::test_support::{encode_api_versions_v4, read_frame, write_frame};
+        use crate::utils::TopicId;
+
+        let tid = TopicId::from_bytes([0x66; 16]);
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let port1 = i32::from(addr1.port());
+        let port2 = i32::from(addr2.port());
+
+        let encode_md = move |corr: i32, p1_leader: i32| {
+            let mut buf = Vec::new();
+            let mut w = Writer::new(&mut buf, true);
+            w.i32(corr);
+            w.tags();
+            w.i32(0); // throttle_time_ms
+            w.array_len(2).unwrap();
+            for (node_id, port) in [(1, port1), (2, port2)] {
+                w.i32(node_id);
+                w.string("127.0.0.1").unwrap();
+                w.i32(port);
+                w.nullable_string(None).unwrap();
+                w.tags();
+            }
+            w.nullable_string(Some("cluster")).unwrap();
+            w.i32(1);
+            w.array_len(1).unwrap();
+            w.i16(0);
+            w.nullable_string(Some("t1")).unwrap();
+            w.uuid(tid);
+            w.bool(false);
+            w.array_len(2).unwrap();
+            for (pid, leader) in [(0, 1), (1, p1_leader)] {
+                w.i16(0);
+                w.i32(pid);
+                w.i32(leader);
+                w.i32(1);
+                w.array_len(0).unwrap();
+                w.array_len(0).unwrap();
+                w.array_len(0).unwrap();
+                w.tags();
+            }
+            w.i32(0);
+            w.tags();
+            w.i16(0);
+            w.tags();
+            buf
+        };
+
+        let encode_produce = move |corr: i32, partition: i32, err: i16, offset: i64| {
+            let mut buf = Vec::new();
+            let mut w = Writer::new(&mut buf, true);
+            w.i32(corr);
+            w.tags();
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(partition);
+            w.i16(err);
+            w.i64(offset);
+            w.i64(-1);
+            w.i64(0);
+            w.array_len(0).unwrap();
+            w.nullable_string(None).unwrap();
+            w.tags();
+            w.tags();
+            w.i32(0);
+            w.tags();
+            buf
+        };
+
+        let s1 = thread::spawn(move || {
+            let (mut stream, _) = l1.accept().unwrap();
+            let mut md_calls = 0usize;
+            let mut produce_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(req.correlation_id),
+                    3 => {
+                        md_calls += 1;
+                        // Call 1: p0->b1, p1->b2; Call 2 (refresh): p0->b1, p1->b1.
+                        encode_md(req.correlation_id, if md_calls == 1 { 2 } else { 1 })
+                    }
+                    0 => {
+                        produce_calls += 1;
+                        if produce_calls == 1 {
+                            encode_produce(req.correlation_id, 0, 0, 10)
+                        } else {
+                            encode_produce(req.correlation_id, 1, 0, 20)
+                        }
+                    }
+                    _ => panic!("unexpected api_key on broker 1"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let s2 = thread::spawn(move || {
+            let (mut stream, _) = l2.accept().unwrap();
+            while let Some(req) = read_frame(&mut stream) {
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(req.correlation_id),
+                    0 => encode_produce(
+                        req.correlation_id,
+                        1,
+                        KafkaCode::NotLeaderForPartition.code(),
+                        -1,
+                    ),
+                    _ => panic!("unexpected api_key on broker 2"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr1.to_string()])
+            .create()
+            .unwrap();
+        let confirms = producer
+            .send_all(&[
+                super::Record::from_value("t1", b"p0".as_slice()).with_partition(0),
+                super::Record::from_value("t1", b"p1".as_slice()).with_partition(1),
+            ])
+            .unwrap();
+        drop(producer);
+        s1.join().unwrap();
+        s2.join().unwrap();
+
+        assert_eq!(confirms.len(), 1);
+        assert_eq!(confirms[0].topic, "t1");
+        assert_eq!(confirms[0].partition_confirms.len(), 2);
+        for pc in &confirms[0].partition_confirms {
+            match pc.partition {
+                0 => assert_eq!(pc.offset, Ok(10)),
+                1 => assert_eq!(pc.offset, Ok(20)),
+                other => panic!("unexpected partition {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn default_partitioner_keyless_round_robin_skips_leaderless_and_preserves_explicit() {
+        let topics = topics_map(vec![(
+            "t1",
+            Partitions {
+                available_ids: vec![0, 2],
+                num_all_partitions: 3,
+            },
+        )]);
+        let mut partitioner: DefaultPartitioner<BuildHasherDefault<DefaultHasher>> =
+            DefaultPartitioner::default();
+
+        // Keyless records round-robin only across available partitions [0, 2].
+        let mut chosen = Vec::new();
+        for _ in 0..4 {
+            let mut msg = client::ProduceMessage::new("t1", -1, None, Some(b"v"));
+            partitioner.partition(Topics::new(&topics), &mut msg);
+            chosen.push(msg.partition);
+        }
+        assert_eq!(chosen, vec![0, 2, 0, 2]);
+
+        // Explicit partition >= 0 is preserved untouched.
+        let mut pinned = client::ProduceMessage::new("t1", 1, None, Some(b"v"));
+        partitioner.partition(Topics::new(&topics), &mut pinned);
+        assert_eq!(pinned.partition, 1);
+
+        // Unknown topic leaves partition untouched.
+        let mut unknown = client::ProduceMessage::new("missing", -1, None, Some(b"v"));
+        partitioner.partition(Topics::new(&topics), &mut unknown);
+        assert_eq!(unknown.partition, -1);
     }
 }

@@ -8,16 +8,6 @@ pub fn compress(src: &[u8]) -> Result<Vec<u8>> {
     Ok(zstd::encode_all(src, 0)?)
 }
 
-/// Decompresses a Zstandard stream without an output-size cap.
-///
-/// Note: libzstd's default decoder window cap is `2^27` bytes (128 MiB), which
-/// allows decoding frames compressed at up to level 22. A crafted frame header
-/// can allocate up to that window size before producing output.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn uncompress<T: Read>(src: T) -> Result<Vec<u8>> {
-    uncompress_limited(src, usize::MAX)
-}
-
 /// Decompresses a Zstandard stream while enforcing `max_output_size` on the
 /// decompressed bytes produced.
 ///
@@ -33,7 +23,7 @@ pub(crate) fn uncompress_limited<T: Read>(src: T, max_output_size: usize) -> Res
 mod tests {
     use std::io::Cursor;
 
-    use super::{compress, uncompress, uncompress_limited};
+    use super::{compress, uncompress_limited};
     use crate::error::Error;
 
     #[test]
@@ -45,22 +35,25 @@ mod tests {
         assert!(compressed.len() >= 4);
         assert_eq!(&compressed[0..4], &[0x28, 0xb5, 0x2f, 0xfd]);
 
-        let decompressed = uncompress(Cursor::new(&compressed)).unwrap();
+        let decompressed = uncompress_limited(Cursor::new(&compressed), payload.len()).unwrap();
         assert_eq!(decompressed, payload);
 
         let empty = compress(b"").unwrap();
-        assert_eq!(uncompress(Cursor::new(&empty)).unwrap(), b"");
+        assert_eq!(uncompress_limited(Cursor::new(&empty), 0).unwrap(), b"");
 
         let large: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
         let compressed_large = compress(&large).unwrap();
-        assert_eq!(uncompress(Cursor::new(&compressed_large)).unwrap(), large);
+        assert_eq!(
+            uncompress_limited(Cursor::new(&compressed_large), large.len()).unwrap(),
+            large
+        );
     }
 
     #[test]
     fn test_uncompress_invalid_data() {
         let invalid = b"not a zstd frame";
         assert!(matches!(
-            uncompress(Cursor::new(invalid)),
+            uncompress_limited(Cursor::new(invalid), 1024),
             Err(Error::Io(_))
         ));
     }
@@ -71,7 +64,7 @@ mod tests {
         for cut in 0..compressed.len() {
             assert!(
                 matches!(
-                    uncompress(Cursor::new(&compressed[..cut])),
+                    uncompress_limited(Cursor::new(&compressed[..cut]), 4096),
                     Err(Error::Io(_))
                 ),
                 "truncated frame of length {cut} (full {}) must fail",
