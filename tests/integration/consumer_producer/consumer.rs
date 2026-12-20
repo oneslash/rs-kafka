@@ -52,7 +52,8 @@ fn test_consumer_poll() {
 
     let message_content = message_set.messages()[0].value;
     assert_eq!(
-        correct_message_contents, message_content,
+        Some(correct_message_contents),
+        message_content,
         "incorrect message contents"
     );
 }

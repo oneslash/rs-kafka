@@ -1,16 +1,5 @@
 #[cfg(feature = "integration_tests")]
-extern crate kafkang;
-
-#[cfg(feature = "integration_tests")]
-extern crate rand;
-
-#[cfg(feature = "integration_tests")]
-#[macro_use]
-extern crate lazy_static;
-
-#[cfg(feature = "integration_tests")]
 mod integration {
-    use std::collections::HashMap;
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     use std::path::PathBuf;
 
@@ -22,6 +11,7 @@ mod integration {
 
     mod client;
     mod consumer_producer;
+    mod data_plane;
     mod sasl;
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     mod tls;
@@ -35,6 +25,8 @@ mod integration {
 
     pub const TEST_TOPIC_NAME: &str = "kafka-rust-test";
     pub const TEST_TOPIC_NAME_2: &str = "kafka-rust-test2";
+    pub const TEST_TOPIC_NAME_LOGAPPEND: &str = "kafka-rust-test-logappend";
+    pub const TEST_TOPIC_NAME_BYTIME: &str = "kafka-rust-test-bytime";
     pub const TEST_GROUP_NAME: &str = "kafka-rust-tester";
     pub const TEST_TOPIC_PARTITIONS: [i32; 2] = [0, 1];
     pub const KAFKA_CONSUMER_OFFSETS_TOPIC_NAME: &str = "__consumer_offsets";
@@ -45,22 +37,15 @@ mod integration {
     const KAFKA_CLIENT_TLS_BACKEND: &str = "KAFKA_CLIENT_TLS_BACKEND";
     const KAFKA_CLIENT_COMPRESSION: &str = "KAFKA_CLIENT_COMPRESSION";
 
-    lazy_static! {
-        static ref COMPRESSIONS: HashMap<&'static str, Compression> = {
-            let mut m = HashMap::new();
-
-            m.insert("", Compression::NONE);
-            m.insert("none", Compression::NONE);
-            m.insert("NONE", Compression::NONE);
-
-            m.insert("snappy", Compression::SNAPPY);
-            m.insert("SNAPPY", Compression::SNAPPY);
-
-            m.insert("gzip", Compression::GZIP);
-            m.insert("GZIP", Compression::GZIP);
-
-            m
-        };
+    fn parse_compression(value: &str) -> Compression {
+        match value.to_ascii_lowercase().as_str() {
+            "" | "none" => Compression::NONE,
+            "snappy" => Compression::SNAPPY,
+            "gzip" => Compression::GZIP,
+            "lz4" => Compression::LZ4,
+            "zstd" => Compression::ZSTD,
+            other => panic!("Unsupported KAFKA_CLIENT_COMPRESSION={other:?}"),
+        }
     }
 
     pub(crate) fn secure_mode() -> String {
@@ -145,9 +130,7 @@ mod integration {
         client.set_group_offset_storage(Some(GroupOffsetStorage::Kafka));
 
         let compression = std::env::var(KAFKA_CLIENT_COMPRESSION).unwrap_or_default();
-        let compression = COMPRESSIONS.get(&*compression).unwrap();
-
-        client.set_compression(*compression);
+        client.set_compression(parse_compression(&compression));
         debug!("Constructing client: {:?}", client);
 
         client

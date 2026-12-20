@@ -10,6 +10,7 @@ use std::path::Path;
 
 use rustls_pki_types::pem::{self, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tracing::debug;
 
 use crate::error::{Result, TlsError};
 

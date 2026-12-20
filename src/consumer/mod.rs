@@ -12,7 +12,7 @@
 //! use kafkang::consumer::{Consumer, FetchOffset, GroupOffsetStorage};
 //!
 //! let mut consumer =
-//!    Consumer::from_hosts(vec!("localhost:9092".to_owned()))
+//!    Consumer::from_hosts(vec!["localhost:9092".to_owned()])
 //!       .with_topic_partitions("my-topic".to_owned(), &[0, 1])
 //!       .with_fallback_offset(FetchOffset::Earliest)
 //!       .with_group("my-group".to_owned())
@@ -64,6 +64,8 @@
 use std::collections::hash_map::{Entry, HashMap};
 use std::slice;
 
+use tracing::{debug, warn};
+
 use crate::client::fetch;
 use crate::client::{CommitOffset, FetchPartition, KafkaClient};
 use crate::error::{Error, KafkaCode, Result};
@@ -75,6 +77,7 @@ use self::state::TopicPartition;
 pub use crate::client::FetchOffset;
 pub use crate::client::GroupOffsetStorage;
 pub use crate::client::fetch::Message;
+pub use crate::utils::{Header, TimestampType};
 
 mod assignment;
 mod builder;
@@ -259,20 +262,23 @@ impl Consumer {
                 continue;
             }
 
-            if !other_err && !stale_metadata && !out_of_range.is_empty() && !reset_offsets {
-                if let Some(reset_offset) = self.config.auto_offset_reset {
-                    reset_offsets = true;
-                    if let Some(tp) = retry_tp {
-                        self.state.retry_partitions.push_front(tp);
-                    }
-                    debug!(
-                        "poll: resetting {} out-of-range partition(s) using {:?}",
-                        out_of_range.len(),
-                        reset_offset
-                    );
-                    self.reset_partition_offsets(&out_of_range, reset_offset)?;
-                    continue;
+            if !other_err
+                && !stale_metadata
+                && !out_of_range.is_empty()
+                && !reset_offsets
+                && let Some(reset_offset) = self.config.auto_offset_reset
+            {
+                reset_offsets = true;
+                if let Some(tp) = retry_tp {
+                    self.state.retry_partitions.push_front(tp);
                 }
+                debug!(
+                    "poll: resetting {} out-of-range partition(s) using {:?}",
+                    out_of_range.len(),
+                    reset_offset
+                );
+                self.reset_partition_offsets(&out_of_range, reset_offset)?;
+                continue;
             }
 
             return self.process_fetch_responses(n, resps);
@@ -978,7 +984,7 @@ mod tests {
     use crate::codecs::Writer;
     use crate::compression::Compression;
     use crate::protocol::Request as _;
-    use crate::protocol::records::encode_record_batch;
+    use crate::protocol::records::encode_kv_record_batch as encode_record_batch;
 
     const TOPIC: &str = "partial-fetch-error";
     const INITIAL_FETCH_OFFSET: i64 = 0;
@@ -1293,7 +1299,11 @@ mod tests {
 
         let fetched: Vec<_> = mss
             .iter()
-            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| (m.offset, m.value.unwrap_or_default().to_vec()))
+            })
             .collect();
         drop(consumer);
         let fetch_calls = server.join().unwrap();
@@ -1428,7 +1438,11 @@ mod tests {
         assert_eq!(refresh_auto_create, Some(0));
         let fetched: Vec<_> = mss
             .iter()
-            .flat_map(|ms| ms.messages().iter().map(|m| m.value.to_vec()))
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| m.value.unwrap_or_default().to_vec())
+            })
             .collect();
         assert_eq!(fetched, vec![b"after-leader-change".to_vec()]);
     }
@@ -1565,7 +1579,11 @@ mod tests {
         assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
         let fetched: Vec<_> = mss
             .iter()
-            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| (m.offset, m.value.unwrap_or_default().to_vec()))
+            })
             .collect();
         drop(consumer);
         let (metadata_calls, fetch_calls, saw_new_id) = server.join().unwrap();
@@ -1660,7 +1678,11 @@ mod tests {
         assert_eq!(consumer.last_consumed_message(TOPIC, 0), Some(0));
         let fetched: Vec<_> = mss
             .iter()
-            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| (m.offset, m.value.unwrap_or_default().to_vec()))
+            })
             .collect();
         drop(consumer);
         let metadata_calls = server.join().unwrap();
@@ -1790,7 +1812,11 @@ mod tests {
         assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
         let fetched: Vec<_> = mss
             .iter()
-            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| (m.offset, m.value.unwrap_or_default().to_vec()))
+            })
             .collect();
         drop(consumer);
         let (metadata_calls, fetch_calls, second_fetch_offset) = server.join().unwrap();
@@ -1916,7 +1942,11 @@ mod tests {
         assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
         let fetched: Vec<_> = mss
             .iter()
-            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| (m.offset, m.value.unwrap_or_default().to_vec()))
+            })
             .collect();
         drop(consumer);
         let (list_offsets_calls, fetch_calls, second_fetch_offset) = server.join().unwrap();
@@ -1982,7 +2012,11 @@ mod tests {
         let mss = consumer.poll().unwrap();
         let fetched: Vec<_> = mss
             .iter()
-            .flat_map(|ms| ms.messages().iter().map(|m| m.value.to_vec()))
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| m.value.unwrap_or_default().to_vec())
+            })
             .collect();
         drop(consumer);
         let version = server.join().unwrap();

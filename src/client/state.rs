@@ -1,6 +1,7 @@
 use std::collections::hash_map::{Entry, HashMap, Keys};
-use std::convert::AsRef;
 use std::slice;
+
+use tracing::{debug, warn};
 
 use crate::error::{Error, KafkaCode, Result};
 use crate::protocol;
@@ -315,13 +316,13 @@ impl ClientState {
         let mut cluster_id = self.cluster_id.clone();
 
         if let Some(ref incoming_cluster_id) = md.cluster_id {
-            if let Some(ref existing) = cluster_id {
-                if existing != incoming_cluster_id {
-                    warn!(
-                        "update_metadata: cluster_id changed from '{}' to '{}'",
-                        existing, incoming_cluster_id
-                    );
-                }
+            if let Some(ref existing) = cluster_id
+                && existing != incoming_cluster_id
+            {
+                warn!(
+                    "update_metadata: cluster_id changed from '{}' to '{}'",
+                    existing, incoming_cluster_id
+                );
             }
             cluster_id = Some(incoming_cluster_id.clone());
         }

@@ -55,7 +55,7 @@ fn main() {
                                         t.topic(),
                                         p.partition(),
                                         msg.offset,
-                                        msg.value.len()
+                                        msg.value.map_or(0, |v| v.len())
                                     );
                                 }
                             }

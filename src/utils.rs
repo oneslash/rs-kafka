@@ -2,6 +2,7 @@
 //!
 //! This module is _not_ exposed to the public directly.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// A retrieved offset for a particular partition in the context of an
@@ -19,6 +20,66 @@ pub struct TimestampedPartitionOffset {
     pub offset: i64,
     pub partition: i32,
     pub time: i64,
+}
+
+/// A Kafka record header (KIP-82) carrying a UTF-8 key and an optional byte
+/// value.
+///
+/// Duplicate header keys within a single record are allowed by Kafka and
+/// preserve wire order. A `None` value represents a Kafka `null` header value,
+/// distinct from `Some(&[])` (a present zero-length value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header<'a> {
+    /// The header key.
+    ///
+    /// On consume, invalid UTF-8 bytes from a broker are decoded lossily via
+    /// [`String::from_utf8_lossy`] (matching Apache Kafka's Java client), while
+    /// valid UTF-8 keys borrow directly from the fetch response buffer.
+    pub key: Cow<'a, str>,
+    /// The header value, or `None` if the header value is Kafka `null`.
+    pub value: Option<Cow<'a, [u8]>>,
+}
+
+impl<'a> Header<'a> {
+    /// Creates a header with a present value (which may be empty).
+    #[inline]
+    #[must_use]
+    pub fn new(key: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, [u8]>>) -> Self {
+        Self {
+            key: key.into(),
+            value: Some(value.into()),
+        }
+    }
+
+    /// Creates a header with a Kafka `null` (`None`) value.
+    #[inline]
+    #[must_use]
+    pub fn null(key: impl Into<Cow<'a, str>>) -> Self {
+        Self {
+            key: key.into(),
+            value: None,
+        }
+    }
+
+    /// Converts this header into an owned `'static` header.
+    #[inline]
+    #[must_use]
+    pub fn into_owned(self) -> Header<'static> {
+        Header {
+            key: Cow::Owned(self.key.into_owned()),
+            value: self.value.map(|v| Cow::Owned(v.into_owned())),
+        }
+    }
+}
+
+/// The timestamp semantics of a fetched Kafka record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TimestampType {
+    /// Timestamp was assigned by the producer when the record was created.
+    CreateTime,
+    /// Timestamp was assigned by the broker when the batch was appended to the log.
+    LogAppendTime,
 }
 
 /// A 16-byte Kafka topic identifier (UUID, KIP-516).
@@ -69,7 +130,7 @@ impl fmt::Display for TopicId {
         let mut out = [0u8; 22];
         let mut o = 0;
         let b = &self.0;
-        for chunk in b[..15].chunks_exact(3) {
+        for chunk in b[..15].as_chunks::<3>().0 {
             let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
             out[o] = BASE64URL[((n >> 18) & 0x3f) as usize];
             out[o + 1] = BASE64URL[((n >> 12) & 0x3f) as usize];

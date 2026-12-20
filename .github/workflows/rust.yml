@@ -28,7 +28,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: 1.85.0
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Resolve dependency lockfile
@@ -49,6 +49,8 @@ jobs:
           cargo clippy --all-targets
           cargo clippy --all-targets --no-default-features --features openssl
           cargo clippy --all-targets --no-default-features
+          cargo clippy --all-targets --no-default-features --features lz4
+          cargo clippy --all-targets --no-default-features --features zstd
           cargo clippy --all-targets --no-default-features --features integration_tests
           cargo clippy --all-targets --no-default-features --features integration_tests,openssl
 
@@ -89,7 +91,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: 1.85.0
+          toolchain: stable
 
       - name: Resolve dependency lockfile
         run: cargo generate-lockfile
@@ -285,8 +287,14 @@ jobs:
           PID1=$!
           "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic kafka-rust-test2 --partitions 2 --replication-factor 1 &
           PID2=$!
+          "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic kafka-rust-test-logappend --partitions 1 --replication-factor 1 --config message.timestamp.type=LogAppendTime &
+          PID3=$!
+          "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic kafka-rust-test-bytime --partitions 1 --replication-factor 1 &
+          PID4=$!
           wait "$PID1"
           wait "$PID2"
+          wait "$PID3"
+          wait "$PID4"
 
       - name: Run integration tests
         env:
@@ -308,6 +316,27 @@ jobs:
           if [[ "$FULL_MATRIX" == "true" ]]; then
             run_suite GZIP ""
             run_suite SNAPPY ""
+            run_suite LZ4 ""
+            run_suite ZSTD ""
+
+            echo "::group::Java console-consumer cross-client check (NONE/GZIP/SNAPPY/LZ4/ZSTD + headers + LogAppendTime)"
+            OUT="$("$KAFKA_HOME/bin/kafka-console-consumer.sh" \
+              --bootstrap-server 127.0.0.1:9092 \
+              --topic kafka-rust-test-logappend \
+              --from-beginning \
+              --max-messages 5 \
+              --timeout-ms 15000 \
+              --formatter-property print.timestamp=true \
+              --formatter-property print.headers=true \
+              --formatter-property print.key=true)"
+            echo "$OUT"
+            MATCHES="$(printf '%s\n' "$OUT" | grep -cE $'^LogAppendTime:[0-9]+\tmode:log-append\tk\tv$' || true)"
+            if [[ "$MATCHES" -ne 5 ]]; then
+              echo >&2 "Expected 5 cross-client messages matching LogAppendTime + header + kv, got $MATCHES"
+              exit 1
+            fi
+            echo "::endgroup::"
+
             run_suite NONE tls rustls
             run_suite NONE tls openssl
             run_suite NONE sasl_plaintext

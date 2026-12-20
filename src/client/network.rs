@@ -11,6 +11,8 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
+use tracing::{debug, trace, warn};
+
 use super::sasl::SaslConfig;
 #[cfg(any(feature = "rustls", feature = "openssl"))]
 use super::tls::{self, SecurityConfig};

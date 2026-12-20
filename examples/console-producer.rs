@@ -197,7 +197,7 @@ impl Config {
         opts.optopt(
             "",
             "compression",
-            "Compress messages [NONE, GZIP, SNAPPY]",
+            "Compress messages [NONE, GZIP, SNAPPY, LZ4, ZSTD]",
             "TYPE",
         );
         opts.optopt(
@@ -246,6 +246,10 @@ impl Config {
                 Some(ref s) if s.eq_ignore_ascii_case("gzip") => Compression::GZIP,
                 #[cfg(feature = "snappy")]
                 Some(ref s) if s.eq_ignore_ascii_case("snappy") => Compression::SNAPPY,
+                #[cfg(feature = "lz4")]
+                Some(ref s) if s.eq_ignore_ascii_case("lz4") => Compression::LZ4,
+                #[cfg(feature = "zstd")]
+                Some(ref s) if s.eq_ignore_ascii_case("zstd") => Compression::ZSTD,
                 Some(s) => {
                     return Err(anyhow!(
                         "Error {:?}",

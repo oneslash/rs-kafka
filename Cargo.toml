@@ -5,7 +5,6 @@ authors = ["Sardorbek Pulatov <sardo@hey.com>"]
 categories = ["api-bindings"]
 documentation = "https://docs.rs/kafkang/"
 edition = "2024"
-rust-version = "1.85"
 keywords = ["kafka", "queue"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -19,6 +18,7 @@ fnv = "1.0.7"
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash32"] }
 
 flate2 = { version = "1.0", optional = true }
+lz4_flex = { version = "0.14", optional = true }
 openssl = { version = "0.10.72", optional = true }
 rustls = { version = "0.23", optional = true }
 rustls-native-certs = { version = "0.8.2", optional = true }
@@ -27,18 +27,20 @@ snap = { version = "1.1", optional = true }
 thiserror = "2.0.17"
 tracing = "0.1"
 webpki-roots = { version = "1.0.4", optional = true }
+zstd = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 getopts = "0.2.24"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 rand = "0.8.5"
-lazy_static = "1.5"
 anyhow = "1.0"
 
 [features]
-default = ["snappy", "gzip", "security"]
+default = ["snappy", "gzip", "lz4", "zstd", "security"]
 snappy = ["snap"]
 gzip = ["flate2"]
+lz4 = ["dep:lz4_flex"]
+zstd = ["dep:zstd"]
 security = ["rustls"]
 rustls = [
     "dep:rustls",
@@ -49,8 +51,7 @@ rustls = [
 openssl = ["dep:openssl", "dep:rustls-pki-types"]
 chrono = []
 producer_timestamp = []
-nightly = []
-integration_tests = ["snappy", "gzip"]
+integration_tests = ["snappy", "gzip", "lz4", "zstd"]
 
 [package.metadata.docs.rs]
-features = ["openssl"]
+features = ["openssl", "lz4", "zstd"]

@@ -4,7 +4,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 pub fn compress(src: &[u8]) -> Result<Vec<u8>> {
     let mut e = GzEncoder::new(Vec::new(), Compression::best());
@@ -20,31 +20,7 @@ pub fn uncompress<T: Read>(src: T) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn uncompress_limited<T: Read>(src: T, max_output_size: usize) -> Result<Vec<u8>> {
-    let mut d = GzDecoder::new(src);
-
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8 * 1024];
-    loop {
-        match d.read(&mut chunk) {
-            Ok(0) => return Ok(buffer),
-            Ok(n) => {
-                let new_len =
-                    buffer
-                        .len()
-                        .checked_add(n)
-                        .ok_or(Error::DecompressionLimitExceeded {
-                            limit: max_output_size,
-                        })?;
-                if new_len > max_output_size {
-                    return Err(Error::DecompressionLimitExceeded {
-                        limit: max_output_size,
-                    });
-                }
-                buffer.extend_from_slice(&chunk[..n]);
-            }
-            Err(err) => return Err(From::from(err)),
-        }
-    }
+    super::read_limited(GzDecoder::new(src), max_output_size)
 }
 
 #[test]
@@ -70,6 +46,7 @@ fn test_uncompress_invalid_data() {
 
 #[test]
 fn test_uncompress_limited_rejects_oversized_output() {
+    use crate::error::Error;
     use std::io::Cursor;
 
     let payload = vec![b'a'; 8 * 1024];
