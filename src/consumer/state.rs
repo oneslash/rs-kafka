@@ -603,8 +603,9 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        use crate::codecs::ToByte;
+        use crate::codecs::Writer;
         use crate::test_support::{encode_api_versions_v4, read_frame, write_frame};
+        use crate::utils::TopicId;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -619,31 +620,38 @@ mod tests {
                     3 => {
                         // Two partitions: p0 has leader 1, p1 is leaderless (-1).
                         let mut buf = Vec::new();
-                        corr.encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        "127.0.0.1".encode(&mut buf).unwrap();
-                        port.encode(&mut buf).unwrap();
-                        "".encode(&mut buf).unwrap();
-                        "cluster".encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        "t1".encode(&mut buf).unwrap();
-                        (0i8).encode(&mut buf).unwrap();
-                        (2i32).encode(&mut buf).unwrap();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags(); // ResponseHeader v1
+                        w.i32(0); // throttle_time_ms
+                        w.array_len(1).unwrap(); // brokers
+                        w.i32(1);
+                        w.string("127.0.0.1").unwrap();
+                        w.i32(port);
+                        w.nullable_string(None).unwrap(); // rack
+                        w.tags();
+                        w.nullable_string(Some("cluster")).unwrap();
+                        w.i32(1); // controller_id
+                        w.array_len(1).unwrap(); // topics
+                        w.i16(0); // topic error
+                        w.nullable_string(Some("t1")).unwrap();
+                        w.uuid(TopicId::from_bytes([1; 16]));
+                        w.bool(false); // is_internal
+                        w.array_len(2).unwrap(); // partitions
                         for (pid, leader) in [(0i32, 1i32), (1i32, -1i32)] {
-                            (0i16).encode(&mut buf).unwrap();
-                            pid.encode(&mut buf).unwrap();
-                            leader.encode(&mut buf).unwrap();
-                            (0i32).encode(&mut buf).unwrap();
-                            (0i32).encode(&mut buf).unwrap();
-                            (0i32).encode(&mut buf).unwrap();
-                            (0i32).encode(&mut buf).unwrap();
+                            w.i16(0);
+                            w.i32(pid);
+                            w.i32(leader);
+                            w.i32(0); // leader_epoch
+                            w.array_len(0).unwrap(); // replicas
+                            w.array_len(0).unwrap(); // isr
+                            w.array_len(0).unwrap(); // offline_replicas
+                            w.tags();
                         }
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
+                        w.i32(0); // topic_authorized_operations
+                        w.tags();
+                        w.i16(0); // v13 top-level error_code
+                        w.tags();
                         buf
                     }
                     _ => panic!("unexpected api_key"),

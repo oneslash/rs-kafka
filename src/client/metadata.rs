@@ -149,6 +149,13 @@ impl<'a> Topic<'a> {
         self.name
     }
 
+    /// Retrieves the KIP-516 topic UUID, if advertised by the cluster.
+    #[inline]
+    #[must_use]
+    pub fn id(&self) -> Option<TopicId> {
+        self.tp.id()
+    }
+
     /// Retrieves the list of all partitions for this topic.
     #[inline]
     #[must_use]
@@ -323,6 +330,13 @@ impl<'a> Partition<'a> {
     #[must_use]
     pub fn is_available(&self) -> bool {
         self.leader().is_some()
+    }
+
+    /// Retrieves the leader epoch reported for this partition, or `-1` if unknown.
+    #[inline]
+    #[must_use]
+    pub fn leader_epoch(&self) -> i32 {
+        self.tp.leader_epoch()
     }
 }
 

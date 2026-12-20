@@ -797,6 +797,13 @@ impl KafkaClient {
         metadata::Topics::new(self)
     }
 
+    /// Returns the cluster ID advertised by the brokers in the latest metadata response.
+    #[inline]
+    #[must_use]
+    pub fn cluster_id(&self) -> Option<&str> {
+        self.state.cluster_id()
+    }
+
     /// Resets and loads metadata for all topics from the underlying
     /// brokers.
     ///
@@ -1796,7 +1803,7 @@ mod tests {
                     node_id: 1,
                     host: "127.0.0.1".to_owned(),
                     port,
-                    rack: String::new(),
+                    rack: None,
                 }],
                 topics: vec![protocol::metadata::TopicMetadata {
                     error: 0,
@@ -1847,7 +1854,7 @@ mod tests {
                     node_id: 1,
                     host: "127.0.0.1".to_owned(),
                     port,
-                    rack: String::new(),
+                    rack: None,
                 }],
                 topics: vec![protocol::metadata::TopicMetadata {
                     error: 0,
