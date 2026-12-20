@@ -52,13 +52,6 @@ pub(crate) trait Request {
 
     type Response;
 
-    /// Returns whether the response header for `version` uses ResponseHeader v1
-    /// (with trailing `TAG_BUFFER`). `ApiVersions` overrides this to `false` per KIP-511.
-    #[allow(dead_code)]
-    fn response_header_flexible(version: i16) -> bool {
-        version >= Self::FIRST_FLEXIBLE
-    }
-
     /// Optional per-instance version cap (e.g. capping a topic-ID API at the last
     /// name-based version when any target topic has no cached `TopicId`).
     fn max_version(&self) -> i16 {

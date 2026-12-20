@@ -8,16 +8,10 @@ pub(crate) struct Writer<'a> {
     flexible: bool,
 }
 
-#[allow(dead_code)]
 impl<'a> Writer<'a> {
     #[inline]
     pub(crate) fn new(buf: &'a mut Vec<u8>, flexible: bool) -> Self {
         Self { buf, flexible }
-    }
-
-    #[inline]
-    pub(crate) fn is_flexible(&self) -> bool {
-        self.flexible
     }
 
     #[inline]
@@ -193,16 +187,6 @@ impl<'a> Writer<'a> {
             f(self, item)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn nullable_array<T, F>(&mut self, items: Option<&[T]>, mut f: F) -> Result<()>
-    where
-        F: FnMut(&mut Self, &T) -> Result<()>,
-    {
-        match items {
-            None => self.nullable_array_len(None),
-            Some(items) => self.array(items, &mut f),
-        }
     }
 
     /// Writes an empty `TAG_BUFFER` (`0x00`) when encoding a flexible version; no-op otherwise.

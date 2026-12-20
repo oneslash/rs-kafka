@@ -36,6 +36,8 @@ pub struct FetchRequest<'a, 'b> {
     pub max_decompressed_bytes: usize,
     // topic -> partitions
     pub topic_partitions: HashMap<&'b str, TopicPartitionFetchRequest>,
+    // reverse index for O(1) TopicId -> topic name lookup when decoding v13+
+    topic_id_index: HashMap<TopicId, &'b str>,
 }
 
 #[derive(Debug)]
@@ -75,6 +77,7 @@ impl<'a, 'b> FetchRequest<'a, 'b> {
             validate_crc,
             max_decompressed_bytes,
             topic_partitions: HashMap::new(),
+            topic_id_index: HashMap::new(),
         }
     }
 
@@ -86,6 +89,9 @@ impl<'a, 'b> FetchRequest<'a, 'b> {
         offset: i64,
         max_bytes: i32,
     ) {
+        if let Some(tid) = topic_id.filter(|id| !id.is_zero()) {
+            self.topic_id_index.insert(tid, topic);
+        }
         self.topic_partitions
             .entry(topic)
             .or_insert_with(|| TopicPartitionFetchRequest::new(topic_id))
@@ -97,10 +103,9 @@ impl<'a, 'b> FetchRequest<'a, 'b> {
     }
 
     fn get_by_id(&self, topic_id: TopicId) -> Option<(&str, &TopicPartitionFetchRequest)> {
-        self.topic_partitions
-            .iter()
-            .find(|(_, tp)| tp.topic_id == Some(topic_id))
-            .map(|(&name, tp)| (name, tp))
+        let &name = self.topic_id_index.get(&topic_id)?;
+        let tp = self.topic_partitions.get(name)?;
+        Some((name, tp))
     }
 }
 

@@ -20,9 +20,6 @@ pub struct ClientState {
     // ~ a mapping of topic to information about its partitions
     topic_partitions: HashMap<String, TopicPartitions>,
 
-    // ~ reverse index mapping topic IDs (KIP-516) back to topic names
-    topic_names: HashMap<TopicId, String>,
-
     // ~ a mapping of groups to their coordinators
     group_coordinators: HashMap<String, BrokerRef>,
 
@@ -237,7 +234,6 @@ impl ClientState {
         ClientState {
             brokers: Vec::new(),
             topic_partitions: HashMap::new(),
-            topic_names: HashMap::new(),
             group_coordinators: HashMap::new(),
             cluster_id: None,
         }
@@ -247,16 +243,10 @@ impl ClientState {
         self.cluster_id.as_deref()
     }
 
-    #[allow(dead_code)]
     pub fn topic_id(&self, topic: &str) -> Option<TopicId> {
         self.topic_partitions
             .get(topic)
             .and_then(TopicPartitions::id)
-    }
-
-    #[allow(dead_code)]
-    pub fn topic_name(&self, id: TopicId) -> Option<&str> {
-        self.topic_names.get(&id).map(String::as_str)
     }
 
     pub fn num_topics(&self) -> usize {
@@ -306,7 +296,6 @@ impl ClientState {
         // ~ important to clear all three since `topic_partitions` and
         // `group_coordinators` reference `brokers` through `BrokerRef`
         self.topic_partitions.clear();
-        self.topic_names.clear();
         self.group_coordinators.clear();
         self.brokers.clear();
         self.cluster_id = None;
@@ -323,7 +312,6 @@ impl ClientState {
 
         let mut brokers_state = self.brokers.clone();
         let mut topic_partitions = self.topic_partitions.clone();
-        let mut topic_names = self.topic_names.clone();
         let mut cluster_id = self.cluster_id.clone();
 
         if let Some(ref incoming_cluster_id) = md.cluster_id {
@@ -353,11 +341,7 @@ impl ClientState {
                             "update_metadata: removing/skipping topic '{}' due to {:?}",
                             t.topic, err_code
                         );
-                        if let Some(removed) = topic_partitions.remove(&t.topic) {
-                            if let Some(old_id) = removed.id {
-                                topic_names.remove(&old_id);
-                            }
-                        }
+                        topic_partitions.remove(&t.topic);
                     }
                     _ => {
                         debug!(
@@ -382,8 +366,6 @@ impl ClientState {
                                 "update_metadata: topic '{}' recreated (id {} -> {})",
                                 t.topic, old_id, new_id
                             );
-                            topic_names.remove(&old_id);
-                            topic_names.insert(new_id, t.topic.clone());
                             *existing = TopicPartitions::new_with_partitions(
                                 Some(new_id),
                                 t.partitions.len(),
@@ -392,7 +374,6 @@ impl ClientState {
                         }
                         (None, Some(new_id)) => {
                             existing.id = Some(new_id);
-                            topic_names.insert(new_id, t.topic.clone());
                             false
                         }
                         _ => false,
@@ -412,20 +393,15 @@ impl ClientState {
                     }
                     (&mut existing.partitions, recreated)
                 }
-                Entry::Vacant(e) => {
-                    if let Some(new_id) = incoming_id {
-                        topic_names.insert(new_id, t.topic.clone());
-                    }
-                    (
-                        &mut e
-                            .insert(TopicPartitions::new_with_partitions(
-                                incoming_id,
-                                t.partitions.len(),
-                            ))
-                            .partitions,
-                        true,
-                    )
-                }
+                Entry::Vacant(e) => (
+                    &mut e
+                        .insert(TopicPartitions::new_with_partitions(
+                            incoming_id,
+                            t.partitions.len(),
+                        ))
+                        .partitions,
+                    true,
+                ),
             };
 
             // ~ sync the partitions vector with the new information
@@ -459,7 +435,6 @@ impl ClientState {
         }
         self.brokers = brokers_state;
         self.topic_partitions = topic_partitions;
-        self.topic_names = topic_names;
         self.cluster_id = cluster_id;
         Ok(())
     }
@@ -998,7 +973,6 @@ mod tests {
         let id_new = TopicId::from_bytes([9; 16]);
         assert_eq!(state.cluster_id(), Some("cluster-initial"));
         assert_eq!(state.topic_id("tee-one"), Some(id1));
-        assert_eq!(state.topic_name(id1), Some("tee-one"));
 
         // Broker 10 has rack Some("rack-1"); broker 50 has rack None.
         let p0 = state
@@ -1057,8 +1031,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state.topic_id("tee-one"), Some(id_new));
-        assert_eq!(state.topic_name(id1), None);
-        assert_eq!(state.topic_name(id_new), Some("tee-one"));
         let p0_after = state
             .partitions_for("tee-one")
             .unwrap()
