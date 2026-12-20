@@ -17,23 +17,26 @@ impl<'a> SaslAuthenticateRequest<'a> {
 
 impl Request for SaslAuthenticateRequest<'_> {
     const API_KEY: i16 = API_KEY_SASL_AUTHENTICATE;
-    const MIN_VERSION: i16 = 1;
-    const MAX_VERSION: i16 = 1;
+    const MIN_VERSION: i16 = 2;
+    const MAX_VERSION: i16 = 2;
     const FIRST_FLEXIBLE: i16 = 2;
 
     type Response = SaslAuthenticateResponse;
 
     fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
-        w.bytes(self.auth_bytes)
+        w.bytes(self.auth_bytes)?;
+        w.tags();
+        Ok(())
     }
 
     fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
-        let mut r = Reader::new(&frame, false);
-        let correlation = r.response_header(false)?;
+        let mut r = Reader::new(&frame, true);
+        let correlation = r.response_header(true)?;
         let error_code = r.i16()?;
         let error_message = r.nullable_string()?.unwrap_or_default().to_owned();
         let auth_bytes = r.bytes()?.to_vec();
         let session_lifetime_ms = r.i64()?;
+        r.skip_tags()?;
         Ok(SaslAuthenticateResponse {
             correlation,
             error_code,
@@ -75,35 +78,35 @@ mod tests {
     use super::SaslAuthenticateRequest;
 
     #[test]
-    fn test_sasl_authenticate_request_v1_encoding() {
+    fn test_sasl_authenticate_request_v2_encoding() {
         let req = SaslAuthenticateRequest::new(b"token");
-        let frame = encode_request(&req, 1, 123, "test-client").unwrap();
+        let frame = encode_request(&req, 2, 123, "test-client").unwrap();
 
         let mut expected_body = Vec::new();
         {
-            let mut w = Writer::new(&mut expected_body, false);
-            w.i16(36);
-            w.i16(1);
-            w.i32(123);
-            w.string("test-client").unwrap();
+            let mut w = Writer::new(&mut expected_body, true);
+            w.request_header(36, 2, 123, "test-client").unwrap();
             w.bytes(b"token").unwrap();
+            w.tags();
         }
         assert_eq!(&frame[4..], expected_body.as_slice());
     }
 
     #[test]
-    fn test_sasl_authenticate_response_v1_decoding_null_error_message() {
+    fn test_sasl_authenticate_response_v2_decoding_null_error_message() {
         let mut buf = Vec::new();
         {
-            let mut w = Writer::new(&mut buf, false);
+            let mut w = Writer::new(&mut buf, true);
             w.i32(456);
+            w.tags(); // ResponseHeader v1
             w.i16(0);
             w.nullable_string(None).unwrap();
             w.bytes(&[]).unwrap();
             w.i64(0);
+            w.tags();
         }
 
-        let resp = SaslAuthenticateRequest::new(&[]).decode(1, buf).unwrap();
+        let resp = SaslAuthenticateRequest::new(&[]).decode(2, buf).unwrap();
         assert_eq!(resp.correlation, 456);
         assert_eq!(resp.error_code, 0);
         assert_eq!(resp.error_message, "");
@@ -112,18 +115,20 @@ mod tests {
     }
 
     #[test]
-    fn test_sasl_authenticate_response_v1_decoding_error_message_present() {
+    fn test_sasl_authenticate_response_v2_decoding_error_message_present() {
         let mut buf = Vec::new();
         {
-            let mut w = Writer::new(&mut buf, false);
+            let mut w = Writer::new(&mut buf, true);
             w.i32(789);
+            w.tags(); // ResponseHeader v1
             w.i16(34);
             w.nullable_string(Some("Illegal state")).unwrap();
             w.bytes(&[]).unwrap();
             w.i64(3_600_000);
+            w.tags();
         }
 
-        let resp = SaslAuthenticateRequest::new(&[]).decode(1, buf).unwrap();
+        let resp = SaslAuthenticateRequest::new(&[]).decode(2, buf).unwrap();
         assert_eq!(resp.correlation, 789);
         assert_eq!(resp.error_code, 34);
         assert_eq!(resp.error_message, "Illegal state");
