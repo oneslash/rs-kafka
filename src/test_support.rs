@@ -5,6 +5,8 @@ use crate::codecs::ToByte;
 
 pub(crate) struct RawRequest {
     pub api_key: i16,
+    #[allow(dead_code)]
+    pub api_version: i16,
     pub correlation_id: i32,
     pub body: Vec<u8>,
 }
@@ -21,9 +23,11 @@ pub(crate) fn read_frame(stream: &mut TcpStream) -> Option<RawRequest> {
         return None;
     }
     let api_key = i16::from_be_bytes([body[0], body[1]]);
+    let api_version = i16::from_be_bytes([body[2], body[3]]);
     let correlation_id = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
     Some(RawRequest {
         api_key,
+        api_version,
         correlation_id,
         body,
     })
@@ -36,18 +40,27 @@ pub(crate) fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
 }
 
 pub(crate) fn encode_api_versions_v2(correlation_id: i32) -> Vec<u8> {
-    let keys: &[(i16, i16, i16)] = &[
-        (0, 0, 8),
-        (1, 0, 11),
-        (2, 0, 5),
-        (3, 0, 8),
-        (8, 0, 7),
-        (9, 0, 5),
-        (10, 0, 2),
-        (17, 0, 1),
-        (18, 0, 2),
-        (36, 0, 1),
-    ];
+    encode_api_versions_v2_ranges(
+        correlation_id,
+        &[
+            (0, 0, 8),
+            (1, 0, 11),
+            (2, 0, 5),
+            (3, 0, 8),
+            (8, 0, 7),
+            (9, 0, 5),
+            (10, 0, 2),
+            (17, 0, 1),
+            (18, 0, 2),
+            (36, 0, 1),
+        ],
+    )
+}
+
+pub(crate) fn encode_api_versions_v2_ranges(
+    correlation_id: i32,
+    keys: &[(i16, i16, i16)],
+) -> Vec<u8> {
     let mut buf = Vec::new();
     correlation_id.encode(&mut buf).unwrap();
     (0i16).encode(&mut buf).unwrap(); // error_code

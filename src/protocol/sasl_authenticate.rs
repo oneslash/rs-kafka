@@ -1,49 +1,55 @@
-use std::io::{Read, Write};
-
-use crate::codecs::{FromByte, ToByte};
+use crate::codecs::Writer;
 use crate::error::{Error, Result};
 
-use super::{API_KEY_SASL_AUTHENTICATE, HeaderRequest, HeaderResponse};
-
-const SASL_AUTHENTICATE_REQUEST_VERSION: i16 = 1;
+use super::zreader::Reader;
+use super::{API_KEY_SASL_AUTHENTICATE, Request};
 
 #[derive(Debug)]
 pub struct SaslAuthenticateRequest<'a> {
-    pub header: HeaderRequest<'a>,
     pub auth_bytes: &'a [u8],
 }
 
 impl<'a> SaslAuthenticateRequest<'a> {
-    pub fn new(correlation_id: i32, client_id: &'a str, auth_bytes: &'a [u8]) -> Self {
-        SaslAuthenticateRequest {
-            header: HeaderRequest::new(
-                API_KEY_SASL_AUTHENTICATE,
-                SASL_AUTHENTICATE_REQUEST_VERSION,
-                correlation_id,
-                client_id,
-            ),
+    pub fn new(auth_bytes: &'a [u8]) -> Self {
+        SaslAuthenticateRequest { auth_bytes }
+    }
+}
+
+impl Request for SaslAuthenticateRequest<'_> {
+    const API_KEY: i16 = API_KEY_SASL_AUTHENTICATE;
+    const MIN_VERSION: i16 = 1;
+    const MAX_VERSION: i16 = 1;
+    const FIRST_FLEXIBLE: i16 = 2;
+
+    type Response = SaslAuthenticateResponse;
+
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.bytes(self.auth_bytes)
+    }
+
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let error_code = r.i16()?;
+        let error_message = r.nullable_string()?.unwrap_or_default().to_owned();
+        let auth_bytes = r.bytes()?.to_vec();
+        let session_lifetime_ms = r.i64()?;
+        Ok(SaslAuthenticateResponse {
+            correlation,
+            error_code,
+            error_message,
             auth_bytes,
-        }
-    }
-}
-
-impl ToByte for SaslAuthenticateRequest<'_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        try_multi!(self.header.encode(buffer), self.auth_bytes.encode(buffer))
-    }
-}
-
-impl super::KafkaRequest for SaslAuthenticateRequest<'_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
+            session_lifetime_ms,
+        })
     }
 }
 
 // --------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct SaslAuthenticateResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub error_code: i16,
     pub error_message: String,
     pub auth_bytes: Vec<u8>,
@@ -59,66 +65,46 @@ impl SaslAuthenticateResponse {
     }
 }
 
-impl FromByte for SaslAuthenticateResponse {
-    type R = SaslAuthenticateResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.error_code.decode(buffer),
-            self.error_message.decode(buffer),
-            self.auth_bytes.decode(buffer),
-            self.session_lifetime_ms.decode(buffer)
-        )
-    }
-}
-
 // --------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use crate::codecs::Writer;
+    use crate::protocol::{Request, encode_request};
 
-    use crate::codecs::{FromByte, ToByte};
-
-    use super::{SaslAuthenticateRequest, SaslAuthenticateResponse};
+    use super::SaslAuthenticateRequest;
 
     #[test]
     fn test_sasl_authenticate_request_v1_encoding() {
-        let correlation_id: i32 = 123;
-        let client_id = "test-client";
-        let auth_bytes = b"token";
+        let req = SaslAuthenticateRequest::new(b"token");
+        let frame = encode_request(&req, 1, 123, "test-client").unwrap();
 
-        let req = SaslAuthenticateRequest::new(correlation_id, client_id, auth_bytes);
-
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
-
-        let mut expected = Vec::new();
-        (36i16).encode(&mut expected).unwrap(); // api_key
-        (1i16).encode(&mut expected).unwrap(); // api_version
-        correlation_id.encode(&mut expected).unwrap();
-        client_id.encode(&mut expected).unwrap();
-        auth_bytes.as_slice().encode(&mut expected).unwrap();
-
-        assert_eq!(buf, expected);
+        let mut expected_body = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_body, false);
+            w.i16(36);
+            w.i16(1);
+            w.i32(123);
+            w.string("test-client").unwrap();
+            w.bytes(b"token").unwrap();
+        }
+        assert_eq!(&frame[4..], expected_body.as_slice());
     }
 
     #[test]
     fn test_sasl_authenticate_response_v1_decoding_null_error_message() {
-        let correlation_id: i32 = 456;
-        let error_code: i16 = 0;
-
         let mut buf = Vec::new();
-        correlation_id.encode(&mut buf).unwrap();
-        error_code.encode(&mut buf).unwrap();
-        (-1i16).encode(&mut buf).unwrap(); // error_message: null
-        (0i32).encode(&mut buf).unwrap(); // auth_bytes: empty
-        (0i64).encode(&mut buf).unwrap(); // session_lifetime_ms
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(456);
+            w.i16(0);
+            w.nullable_string(None).unwrap();
+            w.bytes(&[]).unwrap();
+            w.i64(0);
+        }
 
-        let resp = SaslAuthenticateResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, correlation_id);
+        let resp = SaslAuthenticateRequest::new(&[]).decode(1, buf).unwrap();
+        assert_eq!(resp.correlation, 456);
         assert_eq!(resp.error_code, 0);
         assert_eq!(resp.error_message, "");
         assert!(resp.auth_bytes.is_empty());
@@ -127,20 +113,19 @@ mod tests {
 
     #[test]
     fn test_sasl_authenticate_response_v1_decoding_error_message_present() {
-        let correlation_id: i32 = 789;
-        let error_code: i16 = 34;
-        let error_message = "Illegal state";
-
         let mut buf = Vec::new();
-        correlation_id.encode(&mut buf).unwrap();
-        error_code.encode(&mut buf).unwrap();
-        error_message.encode(&mut buf).unwrap();
-        (0i32).encode(&mut buf).unwrap(); // auth_bytes: empty
-        (3600000i64).encode(&mut buf).unwrap(); // session_lifetime_ms
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(789);
+            w.i16(34);
+            w.nullable_string(Some("Illegal state")).unwrap();
+            w.bytes(&[]).unwrap();
+            w.i64(3_600_000);
+        }
 
-        let resp = SaslAuthenticateResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, correlation_id);
-        assert_eq!(resp.error_code, error_code);
+        let resp = SaslAuthenticateRequest::new(&[]).decode(1, buf).unwrap();
+        assert_eq!(resp.correlation, 789);
+        assert_eq!(resp.error_code, 34);
         assert_eq!(resp.error_message, "Illegal state");
         assert!(resp.auth_bytes.is_empty());
         assert_eq!(resp.session_lifetime_ms, 3_600_000);

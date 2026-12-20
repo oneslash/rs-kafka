@@ -1,31 +1,16 @@
-use std::io::{Read, Write};
-
-use crate::codecs::{FromByte, ToByte};
+use crate::codecs::Writer;
 use crate::compression::Compression;
+use crate::error::{KafkaCode, Result};
+use crate::producer::{ProduceConfirm, ProducePartitionConfirm};
 
-use crate::error::{Error, KafkaCode, Result};
-
-use super::API_KEY_PRODUCE;
 use super::records::encode_record_batch;
 #[cfg(feature = "producer_timestamp")]
 use super::records::encode_record_batch_with_timestamp_attr;
-use super::{HeaderRequest, HeaderResponse};
-use crate::producer::{ProduceConfirm, ProducePartitionConfirm};
-
-const PRODUCE_API_VERSION: i16 = 8;
-
-impl ToByte for Option<&str> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        match *self {
-            Some(s) => s.encode(buffer),
-            None => (-1i16).encode(buffer),
-        }
-    }
-}
+use super::zreader::Reader;
+use super::{API_KEY_PRODUCE, Request};
 
 #[derive(Debug)]
 pub struct ProduceRequest<'a, 'b> {
-    pub header: HeaderRequest<'a>,
     pub transactional_id: Option<&'a str>,
     pub required_acks: i16,
     pub timeout: i32,
@@ -67,18 +52,10 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
     pub fn new(
         required_acks: i16,
         timeout: i32,
-        correlation_id: i32,
-        client_id: &'a str,
         compression: Compression,
         #[cfg(feature = "producer_timestamp")] timestamp: Option<ProducerTimestamp>,
     ) -> ProduceRequest<'a, 'b> {
         ProduceRequest {
-            header: HeaderRequest::new(
-                API_KEY_PRODUCE,
-                PRODUCE_API_VERSION,
-                correlation_id,
-                client_id,
-            ),
             transactional_id: None,
             required_acks,
             timeout,
@@ -156,85 +133,25 @@ impl<'a> PartitionProduceRequest<'a> {
     pub fn add(&mut self, key: Option<&'a [u8]>, value: Option<&'a [u8]>) {
         self.messages.push(MessageProduceRequest::new(key, value));
     }
-}
 
-impl ToByte for ProduceRequest<'_, '_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        try_multi!(
-            self.header.encode(buffer),
-            self.transactional_id.encode(buffer),
-            self.required_acks.encode(buffer),
-            self.timeout.encode(buffer),
-            self.topic_partitions.encode(buffer)
-        )
-    }
-}
-
-impl super::KafkaRequest for ProduceRequest<'_, '_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
-    }
-}
-
-impl ToByte for TopicPartitionProduceRequest<'_> {
-    // render: TopicName [Partition MessageSetSize MessageSet]
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        self.topic.encode(buffer)?;
-        let len = i32::try_from(self.partitions.len()).map_err(|_| Error::CodecError)?;
-        len.encode(buffer)?;
-        for e in &self.partitions {
-            #[cfg(not(feature = "producer_timestamp"))]
-            e.encode_partition(buffer, self.compression)?;
-
-            #[cfg(feature = "producer_timestamp")]
-            {
-                match self.timestamp {
-                    Some(timestamp) => {
-                        e.encode_partition_with_timestamp(buffer, self.compression, timestamp)?;
-                    }
-                    None => e.encode_partition(buffer, self.compression)?,
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartitionProduceRequest<'_> {
-    // render: Partition MessageSetSize MessageSet
-    //
-    // MessetSet => [Offset MessageSize Message]
-    // MessageSets are not preceded by an int32 like other array elements in the protocol.
-    fn encode_partition<W: Write>(&self, out: &mut W, compression: Compression) -> Result<()> {
-        self.partition.encode(out)?;
-
-        let mut msgs = Vec::with_capacity(self.messages.len());
-        for msg in &self.messages {
-            msgs.push((msg.key, msg.value));
-        }
-        let batch = encode_record_batch(&msgs, compression)?;
-        batch.encode(out)
-    }
-
-    #[cfg(feature = "producer_timestamp")]
-    fn encode_partition_with_timestamp<W: Write>(
+    fn encode_batch(
         &self,
-        out: &mut W,
         compression: Compression,
-        timestamp: ProducerTimestamp,
-    ) -> Result<()> {
-        self.partition.encode(out)?;
-
+        #[cfg(feature = "producer_timestamp")] timestamp: Option<ProducerTimestamp>,
+    ) -> Result<Vec<u8>> {
         let mut msgs = Vec::with_capacity(self.messages.len());
         for msg in &self.messages {
             msgs.push((msg.key, msg.value));
         }
-        let batch = encode_record_batch_with_timestamp_attr(
-            &msgs,
-            compression,
-            i16::from(timestamp as u8),
-        )?;
-        batch.encode(out)
+        #[cfg(feature = "producer_timestamp")]
+        if let Some(ts) = timestamp {
+            return encode_record_batch_with_timestamp_attr(
+                &msgs,
+                compression,
+                i16::from(ts as u8),
+            );
+        }
+        encode_record_batch(&msgs, compression)
     }
 }
 
@@ -244,20 +161,80 @@ impl MessageProduceRequest<'_> {
     }
 }
 
-impl ToByte for Option<&[u8]> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        match *self {
-            Some(xs) => xs.encode(buffer),
-            None => (-1i32).encode(buffer),
-        }
+impl Request for ProduceRequest<'_, '_> {
+    const API_KEY: i16 = API_KEY_PRODUCE;
+    const MIN_VERSION: i16 = 8;
+    const MAX_VERSION: i16 = 8;
+    const FIRST_FLEXIBLE: i16 = 9;
+
+    type Response = ProduceResponse;
+
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.nullable_string(self.transactional_id)?;
+        w.i16(self.required_acks);
+        w.i32(self.timeout);
+        w.array(&self.topic_partitions, |w, tp| {
+            w.string(tp.topic)?;
+            w.array(&tp.partitions, |w, p| {
+                w.i32(p.partition);
+                let batch = p.encode_batch(
+                    tp.compression,
+                    #[cfg(feature = "producer_timestamp")]
+                    tp.timestamp,
+                )?;
+                w.nullable_bytes(Some(&batch))
+            })
+        })
+    }
+
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let topic_partitions = r.array(|r| {
+            let topic = r.string()?.to_owned();
+            let partitions = r.array(|r| {
+                let partition = r.i32()?;
+                let error = r.i16()?;
+                let offset = r.i64()?;
+                let log_append_time = r.i64()?;
+                let log_start_offset = r.i64()?;
+                let record_errors = r.array(|r| {
+                    Ok(RecordError {
+                        batch_index: r.i32()?,
+                        batch_index_error_message: r
+                            .nullable_string()?
+                            .unwrap_or_default()
+                            .to_owned(),
+                    })
+                })?;
+                let error_message = r.nullable_string()?.unwrap_or_default().to_owned();
+                Ok(PartitionProduceResponse {
+                    partition,
+                    error,
+                    offset,
+                    log_append_time,
+                    log_start_offset,
+                    record_errors,
+                    error_message,
+                })
+            })?;
+            Ok(TopicPartitionProduceResponse { topic, partitions })
+        })?;
+        let throttle_time_ms = r.i32()?;
+        Ok(ProduceResponse {
+            correlation,
+            topic_partitions,
+            throttle_time_ms,
+        })
     }
 }
 
 // --------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default, Debug, Clone)]
 pub struct ProduceResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub topic_partitions: Vec<TopicPartitionProduceResponse>,
     pub throttle_time_ms: i32,
 }
@@ -268,6 +245,7 @@ pub struct TopicPartitionProduceResponse {
     pub partitions: Vec<PartitionProduceResponse>,
 }
 
+#[allow(dead_code)]
 #[derive(Default, Debug, Clone)]
 pub struct PartitionProduceResponse {
     pub partition: i32,
@@ -279,6 +257,7 @@ pub struct PartitionProduceResponse {
     pub error_message: String,
 }
 
+#[allow(dead_code)]
 #[derive(Default, Debug, Clone)]
 pub struct RecordError {
     pub batch_index: i32,
@@ -321,110 +300,61 @@ impl PartitionProduceResponse {
     }
 }
 
-impl FromByte for ProduceResponse {
-    type R = ProduceResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.topic_partitions.decode(buffer),
-            self.throttle_time_ms.decode(buffer)
-        )
-    }
-}
-
-impl FromByte for TopicPartitionProduceResponse {
-    type R = TopicPartitionProduceResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(self.topic.decode(buffer), self.partitions.decode(buffer))
-    }
-}
-
-impl FromByte for PartitionProduceResponse {
-    type R = PartitionProduceResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.partition.decode(buffer),
-            self.error.decode(buffer),
-            self.offset.decode(buffer),
-            self.log_append_time.decode(buffer),
-            self.log_start_offset.decode(buffer),
-            self.record_errors.decode(buffer),
-            self.error_message.decode(buffer)
-        )
-    }
-}
-
-impl FromByte for RecordError {
-    type R = RecordError;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.batch_index.decode(buffer),
-            self.batch_index_error_message.decode(buffer)
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
-    use crate::codecs::{FromByte, ToByte};
+    use crate::codecs::Writer;
     use crate::compression::Compression;
+    use crate::protocol::{Request, encode_request};
 
-    use super::{ProduceRequest, ProduceResponse};
+    use super::ProduceRequest;
 
     #[test]
     fn test_produce_request_uses_v8_header() {
         let mut req = ProduceRequest::new(
             1,
             1_000,
-            123,
-            "client-a",
             Compression::NONE,
             #[cfg(feature = "producer_timestamp")]
             None,
         );
         req.add("topic-a", 0, None, Some(b"v"));
 
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
+        let frame = encode_request(&req, 8, 123, "client-a").unwrap();
 
         // api_key=0, api_version=8
-        assert_eq!(&buf[0..4], &[0, 0, 0, 8]);
+        assert_eq!(&frame[4..8], &[0, 0, 0, 8]);
     }
 
     #[test]
     fn test_decode_v8_produce_response_partition_fields() {
         let mut buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(7); // correlation
+            w.i32(1); // topics
+            w.string("topic-a").unwrap();
+            w.i32(1); // partitions
+            w.i32(0); // partition
+            w.i16(0); // error_code
+            w.i64(42); // base_offset
+            w.i64(-1); // log_append_time_ms
+            w.i64(7); // log_start_offset
+            w.i32(1); // record_errors len
+            w.i32(3); // batch_index
+            w.nullable_string(Some("bad record")).unwrap();
+            w.nullable_string(Some("global error")).unwrap();
+            w.i32(0); // throttle_time_ms
+        }
 
-        // response header
-        (7i32).encode(&mut buf).unwrap();
-        // topics
-        (1i32).encode(&mut buf).unwrap();
-        "topic-a".encode(&mut buf).unwrap();
-        // partitions
-        (1i32).encode(&mut buf).unwrap();
-        (0i32).encode(&mut buf).unwrap(); // partition
-        (0i16).encode(&mut buf).unwrap(); // error_code
-        (42i64).encode(&mut buf).unwrap(); // base_offset
-        (-1i64).encode(&mut buf).unwrap(); // log_append_time_ms
-        (7i64).encode(&mut buf).unwrap(); // log_start_offset
-        (1i32).encode(&mut buf).unwrap(); // record_errors len
-        (3i32).encode(&mut buf).unwrap(); // batch_index
-        "bad record".encode(&mut buf).unwrap(); // batch_index_error_message
-        "global error".encode(&mut buf).unwrap(); // error_message
-        (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
-
-        let resp = ProduceResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, 7);
+        let req = ProduceRequest::new(
+            1,
+            1_000,
+            Compression::NONE,
+            #[cfg(feature = "producer_timestamp")]
+            None,
+        );
+        let resp = req.decode(8, buf).unwrap();
+        assert_eq!(resp.correlation, 7);
         assert_eq!(resp.topic_partitions.len(), 1);
         let p = &resp.topic_partitions[0].partitions[0];
         assert_eq!(p.partition, 0);

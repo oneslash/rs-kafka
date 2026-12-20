@@ -878,7 +878,7 @@ mod tests {
     use crate::client::DEFAULT_MAX_DECOMPRESSED_BYTES;
     use crate::codecs::ToByte;
     use crate::compression::Compression;
-    use crate::protocol::ResponseParser as _;
+    use crate::protocol::Request as _;
     use crate::protocol::records::encode_record_batch;
 
     const TOPIC: &str = "partial-fetch-error";
@@ -909,7 +909,8 @@ mod tests {
     }
 
     fn mixed_success_and_error_response() -> fetch::Response {
-        let mut request = protocol::FetchRequest::new_v11(1, "test", 100, 1, 1024, "");
+        let mut request =
+            protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
         request.add(TOPIC, 1, INITIAL_FETCH_OFFSET, 1024);
 
@@ -934,17 +935,12 @@ mod tests {
             &[],
         );
 
-        protocol::fetch::ResponseParser {
-            validate_crc: true,
-            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
-            requests: Some(&request),
-        }
-        .parse(response)
-        .unwrap()
+        request.decode(11, response).unwrap()
     }
 
     fn control_batch_response() -> fetch::Response {
-        let mut request = protocol::FetchRequest::new_v11(1, "test", 100, 1, 1024, "");
+        let mut request =
+            protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
 
         let control_key = [0, 0, 0, 1]; // version 0, COMMIT marker
@@ -965,13 +961,7 @@ mod tests {
         (1i32).encode(&mut response).unwrap(); // partitions
         encode_fetch_partition(&mut response, 0, 0, 1, &record_set);
 
-        protocol::fetch::ResponseParser {
-            validate_crc: true,
-            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
-            requests: Some(&request),
-        }
-        .parse(response)
-        .unwrap()
+        request.decode(11, response).unwrap()
     }
 
     fn consumer_for_fetch_test(partitions: &[i32]) -> (Consumer, assignment::AssignmentRef) {
@@ -1073,7 +1063,8 @@ mod tests {
         consumer.config.retry_max_bytes_limit = i32::MAX;
         consumer.state.fetch_offsets.get_mut(&tp).unwrap().max_bytes = (i32::MAX / 2) + 100;
 
-        let mut request = protocol::FetchRequest::new_v11(1, "test", 100, 1, 1024, "");
+        let mut request =
+            protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
 
         let mut response = Vec::new();
@@ -1087,13 +1078,7 @@ mod tests {
         // Empty records while highwatermark > offset triggers max_bytes doubling.
         encode_fetch_partition(&mut response, 0, 0, 5, &[]);
 
-        let parsed = protocol::fetch::ResponseParser {
-            validate_crc: true,
-            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
-            requests: Some(&request),
-        }
-        .parse(response)
-        .unwrap();
+        let parsed = request.decode(11, response).unwrap();
 
         consumer.process_fetch_responses(1, vec![parsed]).unwrap();
         assert_eq!(consumer.state.fetch_offsets[&tp].max_bytes, i32::MAX);
@@ -1102,7 +1087,8 @@ mod tests {
     #[test]
     fn process_fetch_responses_returns_codec_error_for_unexpected_topic_or_partition() {
         let (mut consumer, _) = consumer_for_fetch_test(&[0]);
-        let mut request = protocol::FetchRequest::new_v11(1, "test", 100, 1, 1024, "");
+        let mut request =
+            protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
 
         let mut response = Vec::new();
@@ -1115,13 +1101,7 @@ mod tests {
         (1i32).encode(&mut response).unwrap();
         encode_fetch_partition(&mut response, 7, 0, 0, &[]);
 
-        let parsed = protocol::fetch::ResponseParser {
-            validate_crc: true,
-            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
-            requests: Some(&request),
-        }
-        .parse(response)
-        .unwrap();
+        let parsed = request.decode(11, response).unwrap();
 
         assert!(matches!(
             consumer.process_fetch_responses(1, vec![parsed]),

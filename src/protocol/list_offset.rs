@@ -1,21 +1,13 @@
-use std::io::{Read, Write};
-
-use crate::codecs::{FromByte, ToByte};
-use crate::error::{Error, KafkaCode, Result};
+use crate::codecs::Writer;
+use crate::error::{KafkaCode, Result};
 use crate::utils::TimestampedPartitionOffset;
 
-use super::{API_KEY_OFFSET, HeaderRequest, HeaderResponse};
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum ListOffsetVersion {
-    // Highest non-flexible version supported by this crate.
-    V5 = 5,
-}
+use super::zreader::Reader;
+use super::{API_KEY_OFFSET, Request};
 
 /// https://kafka.apache.org/protocol.html#The_Messages_ListOffsets
 #[derive(Debug)]
 pub struct ListOffsetsRequest<'a> {
-    pub header: HeaderRequest<'a>,
     pub replica: i32,
     pub isolation_level: i8,
     pub topics: Vec<TopicListOffsetsRequest<'a>>,
@@ -24,7 +16,6 @@ pub struct ListOffsetsRequest<'a> {
 #[derive(Debug)]
 pub struct TopicListOffsetsRequest<'a> {
     pub topic: &'a str,
-    pub api_version: i16,
     pub partitions: Vec<PartitionListOffsetsRequest>,
 }
 
@@ -36,13 +27,8 @@ pub struct PartitionListOffsetsRequest {
 }
 
 impl<'a> ListOffsetsRequest<'a> {
-    pub fn new(
-        correlation_id: i32,
-        version: ListOffsetVersion,
-        client_id: &'a str,
-    ) -> ListOffsetsRequest<'a> {
+    pub fn new() -> ListOffsetsRequest<'a> {
         ListOffsetsRequest {
-            header: HeaderRequest::new(API_KEY_OFFSET, version as i16, correlation_id, client_id),
             replica: -1,
             isolation_level: 0,
             topics: vec![],
@@ -56,17 +42,16 @@ impl<'a> ListOffsetsRequest<'a> {
                 return;
             }
         }
-        let mut tp = TopicListOffsetsRequest::new(topic, self.header.api_version);
+        let mut tp = TopicListOffsetsRequest::new(topic);
         tp.add(partition, time);
         self.topics.push(tp);
     }
 }
 
 impl<'a> TopicListOffsetsRequest<'a> {
-    fn new(topic: &'a str, api_version: i16) -> TopicListOffsetsRequest<'a> {
+    fn new(topic: &'a str) -> TopicListOffsetsRequest<'a> {
         TopicListOffsetsRequest {
             topic,
-            api_version,
             partitions: vec![],
         }
     }
@@ -86,64 +71,59 @@ impl PartitionListOffsetsRequest {
     }
 }
 
-impl ToByte for ListOffsetsRequest<'_> {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.encode(buffer),
-            self.replica.encode(buffer),
-            if self.header.api_version >= 2 {
-                self.isolation_level.encode(buffer)
-            } else {
+impl Request for ListOffsetsRequest<'_> {
+    const API_KEY: i16 = API_KEY_OFFSET;
+    const MIN_VERSION: i16 = 5;
+    const MAX_VERSION: i16 = 5;
+    const FIRST_FLEXIBLE: i16 = 6;
+
+    type Response = ListOffsetsResponse;
+
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.i32(self.replica);
+        w.i8(self.isolation_level);
+        w.array(&self.topics, |w, tp| {
+            w.string(tp.topic)?;
+            w.array(&tp.partitions, |w, p| {
+                w.i32(p.partition);
+                w.i32(p.current_leader_epoch);
+                w.i64(p.time);
                 Ok(())
-            },
-            self.topics.encode(buffer)
-        )
+            })
+        })
     }
-}
 
-impl super::KafkaRequest for ListOffsetsRequest<'_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
-    }
-}
-
-impl ToByte for TopicListOffsetsRequest<'_> {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        self.topic.encode(buffer)?;
-        let len = i32::try_from(self.partitions.len()).map_err(|_| Error::CodecError)?;
-        len.encode(buffer)?;
-        for p in &self.partitions {
-            p.encode_with_version(self.api_version, buffer)?;
-        }
-        Ok(())
-    }
-}
-
-impl ToByte for PartitionListOffsetsRequest {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        self.encode_with_version(1, buffer)
-    }
-}
-
-impl PartitionListOffsetsRequest {
-    fn encode_with_version<T: Write>(&self, api_version: i16, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.partition.encode(buffer),
-            if api_version >= 4 {
-                self.current_leader_epoch.encode(buffer)
-            } else {
-                Ok(())
-            },
-            self.time.encode(buffer)
-        )
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let throttle_time_ms = r.i32()?;
+        let topics = r.array(|r| {
+            let topic = r.string()?.to_owned();
+            let partitions = r.array(|r| {
+                Ok(TimestampedPartitionOffsetListOffsetsResponse {
+                    partition: r.i32()?,
+                    error_code: r.i16()?,
+                    timestamp: r.i64()?,
+                    offset: r.i64()?,
+                    leader_epoch: r.i32()?,
+                })
+            })?;
+            Ok(TopicListOffsetsResponse { topic, partitions })
+        })?;
+        Ok(ListOffsetsResponse {
+            correlation,
+            throttle_time_ms,
+            topics,
+        })
     }
 }
 
 // -------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct ListOffsetsResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub throttle_time_ms: i32,
     pub topics: Vec<TopicListOffsetsResponse>,
 }
@@ -154,6 +134,7 @@ pub struct TopicListOffsetsResponse {
     pub partitions: Vec<TimestampedPartitionOffsetListOffsetsResponse>,
 }
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct TimestampedPartitionOffsetListOffsetsResponse {
     pub partition: i32,
@@ -176,81 +157,58 @@ impl TimestampedPartitionOffsetListOffsetsResponse {
     }
 }
 
-impl FromByte for ListOffsetsResponse {
-    type R = ListOffsetsResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.throttle_time_ms.decode(buffer),
-            self.topics.decode(buffer)
-        )
-    }
-}
-
-impl FromByte for TopicListOffsetsResponse {
-    type R = TopicListOffsetsResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(self.topic.decode(buffer), self.partitions.decode(buffer))
-    }
-}
-
-impl FromByte for TimestampedPartitionOffsetListOffsetsResponse {
-    type R = TimestampedPartitionOffsetListOffsetsResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.partition.decode(buffer),
-            self.error_code.decode(buffer),
-            self.timestamp.decode(buffer),
-            self.offset.decode(buffer),
-            self.leader_epoch.decode(buffer)
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use crate::codecs::Writer;
+    use crate::protocol::{Request, encode_request};
 
-    use crate::codecs::{FromByte, ToByte};
-
-    use super::{ListOffsetVersion, ListOffsetsRequest, ListOffsetsResponse};
+    use super::ListOffsetsRequest;
 
     #[test]
     fn test_list_offsets_request_v5_encoding_includes_isolation_and_leader_epoch() {
-        let mut req = ListOffsetsRequest::new(11, ListOffsetVersion::V5, "client-a");
+        let mut req = ListOffsetsRequest::new();
         req.add("topic-a", 2, -1);
 
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
+        let frame = encode_request(&req, 5, 11, "client-a").unwrap();
+        let buf = &frame[4..];
 
         // api_key=2, api_version=5
         assert_eq!(&buf[0..4], &[0, 2, 0, 5]);
-        // The isolation level is present in v2+ requests (defaults to 0)
-        assert!(buf.windows(1).any(|w| w == [0]));
+        let mut expected = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected, false);
+            w.request_header(2, 5, 11, "client-a").unwrap();
+            w.i32(-1); // replica
+            w.i8(0); // isolation_level
+            w.i32(1); // topics len
+            w.string("topic-a").unwrap();
+            w.i32(1); // partitions len
+            w.i32(2); // partition
+            w.i32(-1); // current_leader_epoch
+            w.i64(-1); // time
+        }
+        assert_eq!(buf, expected.as_slice());
     }
 
     #[test]
     fn test_list_offsets_response_v5_decoding() {
         let mut buf = Vec::new();
-        (11i32).encode(&mut buf).unwrap(); // correlation
-        (25i32).encode(&mut buf).unwrap(); // throttle_time_ms
-        (1i32).encode(&mut buf).unwrap(); // topics len
-        "topic-a".encode(&mut buf).unwrap();
-        (1i32).encode(&mut buf).unwrap(); // partitions len
-        (2i32).encode(&mut buf).unwrap(); // partition
-        (0i16).encode(&mut buf).unwrap(); // error_code
-        (123i64).encode(&mut buf).unwrap(); // timestamp
-        (456i64).encode(&mut buf).unwrap(); // offset
-        (9i32).encode(&mut buf).unwrap(); // leader_epoch
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(11); // correlation
+            w.i32(25); // throttle_time_ms
+            w.i32(1); // topics len
+            w.string("topic-a").unwrap();
+            w.i32(1); // partitions len
+            w.i32(2); // partition
+            w.i16(0); // error_code
+            w.i64(123); // timestamp
+            w.i64(456); // offset
+            w.i32(9); // leader_epoch
+        }
 
-        let resp = ListOffsetsResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, 11);
+        let resp = ListOffsetsRequest::new().decode(5, buf).unwrap();
+        assert_eq!(resp.correlation, 11);
         assert_eq!(resp.throttle_time_ms, 25);
         let p = &resp.topics[0].partitions[0];
         assert_eq!(p.partition, 2);

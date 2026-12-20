@@ -1,40 +1,66 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
 
-use crate::codecs::{FromByte, ToByte};
+use crate::codecs::Writer;
 use crate::error::{Error, KafkaCode, Result};
 
-use super::{API_KEY_API_VERSIONS, HeaderRequest, HeaderResponse};
+use super::zreader::Reader;
+use super::{API_KEY_API_VERSIONS, Request};
 
-const API_VERSIONS_REQUEST_VERSION: i16 = 2;
+#[derive(Debug, Default)]
+pub struct ApiVersionsRequest;
 
-#[derive(Debug)]
-pub struct ApiVersionsRequest<'a> {
-    pub header: HeaderRequest<'a>,
-}
-
-impl<'a> ApiVersionsRequest<'a> {
-    pub fn new(correlation_id: i32, client_id: &'a str) -> Self {
-        ApiVersionsRequest {
-            header: HeaderRequest::new(
-                API_KEY_API_VERSIONS,
-                API_VERSIONS_REQUEST_VERSION,
-                correlation_id,
-                client_id,
-            ),
-        }
+impl ApiVersionsRequest {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
     }
 }
 
-impl ToByte for ApiVersionsRequest<'_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        self.header.encode(buffer)
-    }
-}
+impl Request for ApiVersionsRequest {
+    const API_KEY: i16 = API_KEY_API_VERSIONS;
+    const MIN_VERSION: i16 = 2;
+    const MAX_VERSION: i16 = 2;
+    const FIRST_FLEXIBLE: i16 = 3;
 
-impl super::KafkaRequest for ApiVersionsRequest<'_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
+    type Response = ApiVersionsResponse;
+
+    fn response_header_flexible(_version: i16) -> bool {
+        false
+    }
+
+    fn encode_body(&self, _version: i16, _w: &mut Writer<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let error_code = r.i16()?;
+        let api_keys = r.array(|r| {
+            Ok(ApiKeyVersionRange {
+                api_key: r.i16()?,
+                min_version: r.i16()?,
+                max_version: r.i16()?,
+            })
+        })?;
+        // Per KIP-35 / KIP-511, when a broker does not support the requested
+        // ApiVersions version, it replies with UNSUPPORTED_VERSION (35) using
+        // the v0 response shape (which omits `throttle_time_ms`).
+        let throttle_time_ms = if error_code == KafkaCode::UnsupportedVersion.code() {
+            match r.i32() {
+                Ok(v) => v,
+                Err(Error::UnexpectedEOF) => 0,
+                Err(e) => return Err(e),
+            }
+        } else {
+            r.i32()?
+        };
+        Ok(ApiVersionsResponse {
+            correlation,
+            error_code,
+            api_keys,
+            throttle_time_ms,
+        })
     }
 }
 
@@ -47,7 +73,7 @@ pub struct ApiVersionRange {
 }
 
 impl ApiVersionRange {
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    #[allow(dead_code, clippy::trivially_copy_pass_by_ref)]
     #[must_use]
     pub fn contains(&self, version: i16) -> bool {
         version >= self.min_version && version <= self.max_version
@@ -65,24 +91,31 @@ impl BrokerApiVersions {
         self.ranges.get(&api_key).copied()
     }
 
-    pub fn select_highest_common_version(
+    pub(crate) fn select_version(
         &self,
         api_key: i16,
-        implemented_versions: &[i16],
+        client_min: i16,
+        client_max: i16,
     ) -> Result<i16> {
-        let range = self
-            .range(api_key)
-            .ok_or(Error::Kafka(KafkaCode::UnsupportedVersion))?;
-
-        implemented_versions
-            .iter()
-            .copied()
-            .filter(|v| range.contains(*v))
-            .max()
-            .ok_or(Error::Kafka(KafkaCode::UnsupportedVersion))
+        let range = self.range(api_key).ok_or(Error::UnsupportedApiVersion {
+            api_key,
+            broker_min: -1,
+            broker_max: -1,
+        })?;
+        let lo = client_min.max(range.min_version);
+        let hi = client_max.min(range.max_version);
+        if hi < lo {
+            Err(Error::UnsupportedApiVersion {
+                api_key,
+                broker_min: range.min_version,
+                broker_max: range.max_version,
+            })
+        } else {
+            Ok(hi)
+        }
     }
 
-    fn insert(&mut self, api_key: i16, min_version: i16, max_version: i16) {
+    pub(crate) fn insert(&mut self, api_key: i16, min_version: i16, max_version: i16) {
         self.ranges.insert(
             api_key,
             ApiVersionRange {
@@ -95,9 +128,10 @@ impl BrokerApiVersions {
 
 // --------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct ApiVersionsResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub error_code: i16,
     pub api_keys: Vec<ApiKeyVersionRange>,
     pub throttle_time_ms: i32,
@@ -124,84 +158,50 @@ impl ApiVersionsResponse {
     }
 }
 
-impl FromByte for ApiVersionsResponse {
-    type R = ApiVersionsResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        self.header.decode(buffer)?;
-        self.error_code.decode(buffer)?;
-        self.api_keys.decode(buffer)?;
-        // Per KIP-35 / KIP-511, when a broker does not support the requested
-        // ApiVersions version, it replies with UNSUPPORTED_VERSION (35) using
-        // the v0 response shape (which omits `throttle_time_ms`).
-        if self.error_code == KafkaCode::UnsupportedVersion.code() {
-            match self.throttle_time_ms.decode(buffer) {
-                Ok(()) => Ok(()),
-                Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    self.throttle_time_ms = 0;
-                    Ok(())
-                }
-                Err(Error::UnexpectedEOF) => {
-                    self.throttle_time_ms = 0;
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            self.throttle_time_ms.decode(buffer)
-        }
-    }
-}
-
-impl FromByte for ApiKeyVersionRange {
-    type R = ApiKeyVersionRange;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.api_key.decode(buffer),
-            self.min_version.decode(buffer),
-            self.max_version.decode(buffer)
-        )
-    }
-}
-
 // --------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use crate::codecs::Writer;
+    use crate::error::{Error, KafkaCode};
+    use crate::protocol::{Request, encode_request};
 
-    use crate::codecs::{FromByte, ToByte};
+    use super::{ApiVersionRange, ApiVersionsRequest, BrokerApiVersions};
 
-    use super::{ApiVersionsResponse, BrokerApiVersions};
+    #[test]
+    fn test_api_versions_request_v2_golden_bytes() {
+        let frame = encode_request(&ApiVersionsRequest::new(), 2, 7, "client-a").unwrap();
+        let mut expected = Vec::new();
+        // frame_len = 2 + 2 + 4 + 2 + 8 = 18
+        expected.extend_from_slice(&18i32.to_be_bytes());
+        expected.extend_from_slice(&18i16.to_be_bytes()); // api_key
+        expected.extend_from_slice(&2i16.to_be_bytes()); // api_version
+        expected.extend_from_slice(&7i32.to_be_bytes()); // correlation_id
+        expected.extend_from_slice(&8i16.to_be_bytes());
+        expected.extend_from_slice(b"client-a");
+        assert_eq!(frame, expected);
+    }
 
     #[test]
     fn test_api_versions_response_v2_parsing() {
         let correlation_id: i32 = 123;
-        let error_code: i16 = 0;
-
         let mut buf = Vec::new();
-        correlation_id.encode(&mut buf).unwrap();
-        error_code.encode(&mut buf).unwrap();
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(correlation_id);
+            w.i16(0); // error_code
+            w.i32(2); // api_keys len
+            w.i16(3);
+            w.i16(0);
+            w.i16(12);
+            w.i16(18);
+            w.i16(0);
+            w.i16(3);
+            w.i32(50); // throttle_time_ms
+        }
 
-        // api_keys array
-        (2i32).encode(&mut buf).unwrap();
-        // (api_key=3, min=0, max=12)
-        (3i16).encode(&mut buf).unwrap();
-        (0i16).encode(&mut buf).unwrap();
-        (12i16).encode(&mut buf).unwrap();
-        // (api_key=18, min=0, max=3)
-        (18i16).encode(&mut buf).unwrap();
-        (0i16).encode(&mut buf).unwrap();
-        (3i16).encode(&mut buf).unwrap();
-
-        // throttle_time_ms
-        (50i32).encode(&mut buf).unwrap();
-
-        let resp = ApiVersionsResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, correlation_id);
+        let resp = ApiVersionsRequest::new().decode(2, buf).unwrap();
+        assert_eq!(resp.correlation, correlation_id);
         assert_eq!(resp.error_code, 0);
         assert_eq!(resp.api_keys.len(), 2);
         assert_eq!(resp.throttle_time_ms, 50);
@@ -209,7 +209,7 @@ mod tests {
         let versions = resp.into_broker_api_versions().unwrap();
         assert_eq!(
             versions.range(3),
-            Some(super::ApiVersionRange {
+            Some(ApiVersionRange {
                 min_version: 0,
                 max_version: 12
             })
@@ -217,40 +217,43 @@ mod tests {
     }
 
     #[test]
-    fn test_select_highest_common_version() {
+    fn test_select_version_ranges() {
         let mut versions = BrokerApiVersions::default();
         versions.insert(3, 1, 5);
 
-        assert_eq!(
-            versions
-                .select_highest_common_version(3, &[0, 1, 2, 3, 4])
-                .unwrap(),
-            4
-        );
-        assert!(versions.select_highest_common_version(3, &[0]).is_err());
-        assert!(
-            versions
-                .select_highest_common_version(999, &[0, 1])
-                .is_err()
-        );
+        assert_eq!(versions.select_version(3, 0, 4).unwrap(), 4);
+        assert_eq!(versions.select_version(3, 2, 10).unwrap(), 5);
+        assert!(matches!(
+            versions.select_version(3, 6, 10),
+            Err(Error::UnsupportedApiVersion {
+                api_key: 3,
+                broker_min: 1,
+                broker_max: 5,
+            })
+        ));
+        assert!(matches!(
+            versions.select_version(999, 0, 1),
+            Err(Error::UnsupportedApiVersion {
+                api_key: 999,
+                broker_min: -1,
+                broker_max: -1,
+            })
+        ));
     }
 
     #[test]
     fn test_api_versions_response_v0_fallback_on_unsupported_version() {
         let mut buf = Vec::new();
-        (7i32).encode(&mut buf).unwrap(); // correlation_id
-        crate::error::KafkaCode::UnsupportedVersion
-            .code()
-            .encode(&mut buf)
-            .unwrap();
-        (0i32).encode(&mut buf).unwrap(); // empty api_keys, no throttle_time_ms
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(7); // correlation_id
+            w.i16(KafkaCode::UnsupportedVersion.code());
+            w.i32(0); // empty api_keys, no throttle_time_ms
+        }
 
-        let resp = ApiVersionsResponse::decode_new(&mut Cursor::new(buf)).unwrap();
+        let resp = ApiVersionsRequest::new().decode(2, buf).unwrap();
         assert_eq!(resp.throttle_time_ms, 0);
         let err = resp.into_broker_api_versions().unwrap_err();
-        assert!(matches!(
-            err,
-            crate::error::Error::Kafka(crate::error::KafkaCode::UnsupportedVersion)
-        ));
+        assert!(matches!(err, Error::Kafka(KafkaCode::UnsupportedVersion)));
     }
 }

@@ -7,10 +7,6 @@ use crate::protocol;
 
 #[derive(Debug)]
 pub struct ClientState {
-    // ~ the last correlation used when communicating with kafka
-    // (see `#next_correlation_id`)
-    correlation: i32,
-
     // ~ a list of known brokers referred to by the index in this
     // vector.  This index is also referred to as `BrokerRef` and is
     // enforced by this module.
@@ -209,7 +205,6 @@ impl Default for ClientState {
 impl ClientState {
     pub fn new() -> Self {
         ClientState {
-            correlation: 0,
             brokers: Vec::new(),
             topic_partitions: HashMap::new(),
             group_coordinators: HashMap::new(),
@@ -248,11 +243,6 @@ impl ClientState {
 
     pub fn partitions_for<'a>(&'a self, topic: &str) -> Option<&'a TopicPartitions> {
         self.topic_partitions.get(topic)
-    }
-
-    pub fn next_correlation_id(&mut self) -> i32 {
-        self.correlation = (self.correlation + 1) % (1i32 << 30);
-        self.correlation
     }
 
     pub fn find_broker<'a>(&'a self, topic: &str, partition_id: i32) -> Option<&'a str> {
@@ -482,7 +472,7 @@ mod tests {
     // mock data for an initial kafka metadata response
     fn metadata_response_initial() -> protocol::MetadataResponse {
         protocol::MetadataResponse {
-            header: protocol::HeaderResponse { correlation: 1 },
+            correlation: 1,
             throttle_time_ms: 0,
             brokers: vec![
                 md::BrokerMetadata {
@@ -611,7 +601,7 @@ mod tests {
 
     fn metadata_response_update() -> protocol::MetadataResponse {
         protocol::MetadataResponse {
-            header: protocol::HeaderResponse { correlation: 2 },
+            correlation: 2,
             throttle_time_ms: 0,
             brokers: vec![
                 md::BrokerMetadata {
@@ -794,7 +784,7 @@ mod tests {
         state.update_metadata(metadata_response_initial()).unwrap();
 
         let err_md = protocol::MetadataResponse {
-            header: protocol::HeaderResponse { correlation: 3 },
+            correlation: 3,
             brokers: metadata_response_initial().brokers,
             topics: vec![
                 md::TopicMetadata {
@@ -832,7 +822,7 @@ mod tests {
     fn test_ipv6_broker_and_coordinator_hosts_are_bracketed() {
         let mut state = ClientState::new();
         let md = protocol::MetadataResponse {
-            header: protocol::HeaderResponse { correlation: 1 },
+            correlation: 1,
             brokers: vec![md::BrokerMetadata {
                 node_id: 1,
                 host: "::1".to_owned(),

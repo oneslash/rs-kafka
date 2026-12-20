@@ -1,50 +1,51 @@
-use std::io::{Read, Write};
-
-use crate::codecs::{FromByte, ToByte};
+use crate::codecs::Writer;
 use crate::error::{Error, Result};
 
-use super::{API_KEY_SASL_HANDSHAKE, HeaderRequest, HeaderResponse};
-
-// v1 indicates that the SASL tokens will be wrapped in `SaslAuthenticate` requests (KIP-86).
-const SASL_HANDSHAKE_REQUEST_VERSION: i16 = 1;
+use super::zreader::Reader;
+use super::{API_KEY_SASL_HANDSHAKE, Request};
 
 #[derive(Debug)]
 pub struct SaslHandshakeRequest<'a> {
-    pub header: HeaderRequest<'a>,
     pub mechanism: &'a str,
 }
 
 impl<'a> SaslHandshakeRequest<'a> {
-    pub fn new(correlation_id: i32, client_id: &'a str, mechanism: &'a str) -> Self {
-        SaslHandshakeRequest {
-            header: HeaderRequest::new(
-                API_KEY_SASL_HANDSHAKE,
-                SASL_HANDSHAKE_REQUEST_VERSION,
-                correlation_id,
-                client_id,
-            ),
-            mechanism,
-        }
+    pub fn new(mechanism: &'a str) -> Self {
+        SaslHandshakeRequest { mechanism }
     }
 }
 
-impl ToByte for SaslHandshakeRequest<'_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        try_multi!(self.header.encode(buffer), self.mechanism.encode(buffer))
-    }
-}
+impl Request for SaslHandshakeRequest<'_> {
+    const API_KEY: i16 = API_KEY_SASL_HANDSHAKE;
+    const MIN_VERSION: i16 = 1;
+    const MAX_VERSION: i16 = 1;
+    const FIRST_FLEXIBLE: i16 = i16::MAX;
 
-impl super::KafkaRequest for SaslHandshakeRequest<'_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
+    type Response = SaslHandshakeResponse;
+
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.string(self.mechanism)
+    }
+
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let error_code = r.i16()?;
+        let enabled_mechanisms = r.array(|r| Ok(r.string()?.to_owned()))?;
+        Ok(SaslHandshakeResponse {
+            correlation,
+            error_code,
+            enabled_mechanisms,
+        })
     }
 }
 
 // --------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct SaslHandshakeResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub error_code: i16,
     pub enabled_mechanisms: Vec<String>,
 }
@@ -58,66 +59,45 @@ impl SaslHandshakeResponse {
     }
 }
 
-impl FromByte for SaslHandshakeResponse {
-    type R = SaslHandshakeResponse;
-
-    #[allow(unused_must_use)]
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.error_code.decode(buffer),
-            self.enabled_mechanisms.decode(buffer)
-        )
-    }
-}
-
 // --------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use crate::codecs::Writer;
+    use crate::protocol::{Request, encode_request};
 
-    use crate::codecs::{FromByte, ToByte};
-
-    use super::{SaslHandshakeRequest, SaslHandshakeResponse};
+    use super::SaslHandshakeRequest;
 
     #[test]
     fn test_sasl_handshake_request_v1_encoding() {
-        let correlation_id: i32 = 123;
-        let client_id = "test-client";
-        let mechanism = "PLAIN";
+        let req = SaslHandshakeRequest::new("PLAIN");
+        let frame = encode_request(&req, 1, 123, "test-client").unwrap();
 
-        let req = SaslHandshakeRequest::new(correlation_id, client_id, mechanism);
-
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
-
-        let mut expected = Vec::new();
-        (17i16).encode(&mut expected).unwrap(); // api_key
-        (1i16).encode(&mut expected).unwrap(); // api_version
-        correlation_id.encode(&mut expected).unwrap();
-        client_id.encode(&mut expected).unwrap();
-        mechanism.encode(&mut expected).unwrap();
-
-        assert_eq!(buf, expected);
+        let mut expected_body = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_body, false);
+            w.i16(17);
+            w.i16(1);
+            w.i32(123);
+            w.string("test-client").unwrap();
+            w.string("PLAIN").unwrap();
+        }
+        assert_eq!(&frame[4..], expected_body.as_slice());
     }
 
     #[test]
-    fn test_sasl_handshake_response_v0_decoding() {
-        let correlation_id: i32 = 456;
-        let error_code: i16 = 0;
-        let mechanisms = ["PLAIN", "SCRAM-SHA-256"];
-
+    fn test_sasl_handshake_response_v1_decoding() {
         let mut buf = Vec::new();
-        correlation_id.encode(&mut buf).unwrap();
-        error_code.encode(&mut buf).unwrap();
-        (mechanisms.len() as i32).encode(&mut buf).unwrap();
-        for m in mechanisms {
-            m.encode(&mut buf).unwrap();
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(456);
+            w.i16(0);
+            w.array(&["PLAIN", "SCRAM-SHA-256"], |w, m| w.string(m))
+                .unwrap();
         }
 
-        let resp = SaslHandshakeResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, correlation_id);
+        let resp = SaslHandshakeRequest::new("PLAIN").decode(1, buf).unwrap();
+        assert_eq!(resp.correlation, 456);
         assert_eq!(resp.error_code, 0);
         assert_eq!(resp.enabled_mechanisms, ["PLAIN", "SCRAM-SHA-256"]);
     }

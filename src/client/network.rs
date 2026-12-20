@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -15,12 +15,10 @@ use super::sasl::SaslConfig;
 #[cfg(any(feature = "rustls", feature = "openssl"))]
 use super::tls::{self, SecurityConfig};
 
-use crate::codecs::{FromByte, ToByte};
 use crate::error::{Error, KafkaCode, Result};
-use crate::protocol::KafkaRequest;
 use crate::protocol::{
-    ApiVersionsRequest, ApiVersionsResponse, BrokerApiVersions, SaslAuthenticateRequest,
-    SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    self, ApiVersionsRequest, BrokerApiVersions, Request, SaslAuthenticateRequest,
+    SaslHandshakeRequest,
 };
 
 // --------------------------------------------------------------------
@@ -63,11 +61,10 @@ impl Config {
     #[cfg(not(any(feature = "rustls", feature = "openssl")))]
     fn new_conn(&self, id: u32, host: &str) -> Result<KafkaConnection> {
         let mut conn = KafkaConnection::new(id, host, self.rw_timeout)?;
-        // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43),
-        // so we can validate SASL API versions before starting SASL authentication.
-        conn.negotiate_api_versions(id as i32, &self.client_id, self.sasl.is_some())?;
+        // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43).
+        conn.negotiate_api_versions(&self.client_id)?;
         if let Some(sasl) = self.sasl.as_ref() {
-            conn.authenticate_sasl((id as i32).wrapping_add(1), &self.client_id, sasl)?;
+            conn.authenticate_sasl(&self.client_id, sasl)?;
         }
         debug!("Established: {:?}", conn);
         Ok(conn)
@@ -76,11 +73,10 @@ impl Config {
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     fn new_conn(&self, id: u32, host: &str) -> Result<KafkaConnection> {
         let mut conn = KafkaConnection::new(id, host, self.rw_timeout, self.security.as_ref())?;
-        // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43),
-        // so we can validate SASL API versions before starting SASL authentication.
-        conn.negotiate_api_versions(id as i32, &self.client_id, self.sasl.is_some())?;
+        // Kafka allows unauthenticated ApiVersions before SaslHandshake (KIP-35/KIP-43).
+        conn.negotiate_api_versions(&self.client_id)?;
         if let Some(sasl) = self.sasl.as_ref() {
-            conn.authenticate_sasl((id as i32).wrapping_add(1), &self.client_id, sasl)?;
+            conn.authenticate_sasl(&self.client_id, sasl)?;
         }
         debug!("Established: {:?}", conn);
         Ok(conn)
@@ -179,6 +175,11 @@ impl Connections {
         self.config.idle_timeout
     }
 
+    #[allow(dead_code)]
+    pub fn rw_timeout(&self) -> Option<Duration> {
+        self.config.rw_timeout
+    }
+
     pub fn get_conn<'a>(&'a mut self, host: &str, now: Instant) -> Result<&'a mut KafkaConnection> {
         match self.conns.entry(host.to_owned()) {
             Entry::Occupied(mut entry) => {
@@ -210,26 +211,50 @@ impl Connections {
         }
     }
 
-    pub fn with_conn<T, F>(&mut self, host: &str, now: Instant, operation: F) -> Result<T>
-    where
-        F: FnOnce(&mut KafkaConnection) -> Result<T>,
-    {
-        let result = operation(self.get_conn(host, now)?);
-        if result.is_err() {
-            self.invalidate(host);
+    /// Negotiates the API version on `host`'s connection, encodes `req`, performs
+    /// the wire round-trip, and decodes the response.
+    ///
+    /// Pre-send errors (version negotiation / request encoding) do not evict the
+    /// connection. I/O errors, correlation mismatches, and `UNSUPPORTED_VERSION`
+    /// responses evict the connection so the next attempt reconnects and
+    /// renegotiates.
+    pub(crate) fn send_receive<R: Request>(
+        &mut self,
+        host: &str,
+        now: Instant,
+        req: &R,
+    ) -> Result<R::Response> {
+        let client_id = self.config.client_id.clone();
+        let (version, frame) = {
+            let conn = self.get_conn(host, now)?;
+            let version = conn.select_version::<R>(req.max_version())?;
+            let corr = conn.next_correlation_id();
+            let bytes = protocol::encode_request(req, version, corr, &client_id)?;
+            trace!("send_receive: sending {} bytes to {}", bytes.len(), host);
+            match conn.round_trip(&bytes, corr) {
+                Ok(frame) => (version, frame),
+                Err(e) => {
+                    self.invalidate(host);
+                    return Err(e);
+                }
+            }
+        };
+        match req.decode(version, frame) {
+            Err(Error::Kafka(KafkaCode::UnsupportedVersion)) => {
+                self.invalidate(host);
+                Err(Error::Kafka(KafkaCode::UnsupportedVersion))
+            }
+            other => other,
         }
-        result
     }
 
-    pub fn with_conn_any<T, F>(
+    /// Attempts `send_receive` across pooled hosts first, then `fallback_hosts`.
+    pub(crate) fn send_receive_any<R: Request>(
         &mut self,
         fallback_hosts: &[String],
         now: Instant,
-        mut operation: F,
-    ) -> Result<T>
-    where
-        F: FnMut(&mut KafkaConnection) -> Result<T>,
-    {
+        req: &R,
+    ) -> Result<R::Response> {
         let mut hosts: Vec<String> = self.conns.keys().cloned().collect();
         for host in fallback_hosts {
             if !hosts.contains(host) {
@@ -238,23 +263,35 @@ impl Connections {
         }
         let mut last_error = None;
         for host in hosts {
-            let result = match self.get_conn(&host, now) {
-                Ok(conn) => operation(conn),
-                Err(e) => {
-                    warn!("Failed to establish connection to {}: {:?}", host, e);
-                    last_error = Some(e);
-                    continue;
-                }
-            };
-            match result {
+            match self.send_receive(&host, now, req) {
                 Ok(val) => return Ok(val),
                 Err(e) => {
-                    self.invalidate(&host);
+                    warn!("Request to {} failed: {:?}", host, e);
                     last_error = Some(e);
                 }
             }
         }
         Err(last_error.unwrap_or(Error::NoHostReachable))
+    }
+
+    /// Negotiates the API version on `host`'s connection, encodes `req`, and sends
+    /// it without waiting for a response (used for `RequiredAcks::None`).
+    pub(crate) fn send_noack<R: Request>(
+        &mut self,
+        host: &str,
+        now: Instant,
+        req: &R,
+    ) -> Result<()> {
+        let client_id = self.config.client_id.clone();
+        let conn = self.get_conn(host, now)?;
+        let version = conn.select_version::<R>(req.max_version())?;
+        let corr = conn.next_correlation_id();
+        let bytes = protocol::encode_request(req, version, corr, &client_id)?;
+        if let Err(e) = conn.send(&bytes) {
+            self.invalidate(host);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn invalidate(&mut self, host: &str) {
@@ -359,6 +396,8 @@ pub struct KafkaConnection {
     host: String,
     // the (wrapped) tcp stream
     stream: KafkaStream,
+    // per-connection correlation id counter
+    correlation: i32,
     broker_api_versions: Option<BrokerApiVersions>,
 }
 
@@ -376,6 +415,23 @@ impl fmt::Debug for KafkaConnection {
 }
 
 impl KafkaConnection {
+    pub(crate) fn next_correlation_id(&mut self) -> i32 {
+        self.correlation = (self.correlation + 1) % (1i32 << 30);
+        self.correlation
+    }
+
+    pub(crate) fn select_version<R: Request>(&self, req_max: i16) -> Result<i16> {
+        let versions = self
+            .broker_api_versions
+            .as_ref()
+            .ok_or(Error::UnsupportedApiVersion {
+                api_key: R::API_KEY,
+                broker_min: -1,
+                broker_max: -1,
+            })?;
+        versions.select_version(R::API_KEY, R::MIN_VERSION, req_max.min(R::MAX_VERSION))
+    }
+
     pub fn send(&mut self, msg: &[u8]) -> Result<()> {
         // `Write::write` is permitted to consume fewer bytes than provided, and
         // rustls's synchronous `Stream` does exactly that for large frames — it
@@ -429,65 +485,64 @@ impl KafkaConnection {
         Ok(buffer)
     }
 
+    pub(crate) fn round_trip(
+        &mut self,
+        request_bytes: &[u8],
+        correlation_id: i32,
+    ) -> Result<Vec<u8>> {
+        self.send(request_bytes)?;
+        let mut size_buf = [0u8; 4];
+        self.read_exact(&mut size_buf)?;
+        let size = protocol::validate_response_frame_size(i32::from_be_bytes(size_buf))?;
+        let resp = self.read_exact_alloc(size)?;
+        trace!("round_trip: received {} bytes from {:?}", resp.len(), self);
+        protocol::validate_response_correlation(&resp, correlation_id)?;
+        Ok(resp)
+    }
+
     fn shutdown(&mut self) -> Result<()> {
         let r = self.stream.shutdown(Shutdown::Both);
         debug!("Shut down: {:?} => {:?}", self, r);
         r.map_err(From::from)
     }
 
-    fn negotiate_api_versions(
-        &mut self,
-        correlation_id: i32,
-        client_id: &str,
-        sasl_enabled: bool,
-    ) -> Result<()> {
-        let req = ApiVersionsRequest::new(correlation_id, client_id);
-        let correlation_id = __send_request(self, req)?;
-        let resp = __get_response::<ApiVersionsResponse>(self, correlation_id)?;
+    fn negotiate_api_versions(&mut self, client_id: &str) -> Result<()> {
+        let req = ApiVersionsRequest::new();
+        let corr = self.next_correlation_id();
+        let bytes =
+            protocol::encode_request(&req, ApiVersionsRequest::MAX_VERSION, corr, client_id)?;
+        let frame = self.round_trip(&bytes, corr)?;
+        let resp = req.decode(ApiVersionsRequest::MAX_VERSION, frame)?;
         let versions = resp.into_broker_api_versions()?;
-        let _ = versions.select_highest_common_version(0, &[8])?; // Produce v8
-        let _ = versions.select_highest_common_version(1, &[11])?; // Fetch v11
-        let _ = versions.select_highest_common_version(2, &[5])?; // ListOffsets v5
-        let _ = versions.select_highest_common_version(3, &[8])?; // Metadata v8
-        let _ = versions.select_highest_common_version(8, &[7])?; // OffsetCommit v7
-        let _ = versions.select_highest_common_version(9, &[5])?; // OffsetFetch v5
-        let _ = versions.select_highest_common_version(10, &[2])?; // FindCoordinator v2
-        if sasl_enabled {
-            let _ = versions.select_highest_common_version(17, &[1])?; // SaslHandshake v1
-            let _ = versions.select_highest_common_version(36, &[1])?; // SaslAuthenticate v1
-        }
-        let _ = versions.select_highest_common_version(18, &[2])?; // ApiVersions v2
         self.broker_api_versions = Some(versions);
         Ok(())
     }
 
-    fn authenticate_sasl(
-        &mut self,
-        correlation_seed: i32,
-        client_id: &str,
-        sasl: &SaslConfig,
-    ) -> Result<()> {
+    fn authenticate_sasl(&mut self, client_id: &str, sasl: &SaslConfig) -> Result<()> {
         match sasl {
             SaslConfig::Plain(cfg) => {
                 let mechanism = "PLAIN";
-                let req = SaslHandshakeRequest::new(correlation_seed, client_id, mechanism);
-                let correlation_id = __send_request(self, req)?;
-
-                let resp = __get_response::<SaslHandshakeResponse>(self, correlation_id)?;
+                let handshake_req = SaslHandshakeRequest::new(mechanism);
+                let handshake_ver =
+                    self.select_version::<SaslHandshakeRequest<'_>>(handshake_req.max_version())?;
+                let corr = self.next_correlation_id();
+                let bytes =
+                    protocol::encode_request(&handshake_req, handshake_ver, corr, client_id)?;
+                let frame = self.round_trip(&bytes, corr)?;
+                let resp = handshake_req.decode(handshake_ver, frame)?;
                 resp.check_error()?;
                 if !resp.enabled_mechanisms.iter().any(|m| m == mechanism) {
                     return Err(Error::Kafka(KafkaCode::UnsupportedSaslMechanism));
                 }
 
                 let token = cfg.initial_response();
-                let req = SaslAuthenticateRequest::new(
-                    correlation_seed.wrapping_add(1),
-                    client_id,
-                    token.as_slice(),
-                );
-                let correlation_id = __send_request(self, req)?;
-
-                let resp = __get_response::<SaslAuthenticateResponse>(self, correlation_id)?;
+                let auth_req = SaslAuthenticateRequest::new(token.as_slice());
+                let auth_ver =
+                    self.select_version::<SaslAuthenticateRequest<'_>>(auth_req.max_version())?;
+                let corr = self.next_correlation_id();
+                let bytes = protocol::encode_request(&auth_req, auth_ver, corr, client_id)?;
+                let frame = self.round_trip(&bytes, corr)?;
+                let resp = auth_req.decode(auth_ver, frame)?;
                 if let Err(err) = resp.check_error() {
                     if !resp.error_message.is_empty() {
                         warn!("SASL authentication failed: {}", resp.error_message);
@@ -511,6 +566,7 @@ impl KafkaConnection {
             id,
             host: host.to_owned(),
             stream,
+            correlation: 0,
             broker_api_versions: None,
         })
     }
@@ -536,43 +592,42 @@ impl KafkaConnection {
     }
 }
 
-fn __send_request<T: KafkaRequest>(conn: &mut KafkaConnection, request: T) -> Result<i32> {
-    let correlation_id = request.correlation_id();
-    let mut buffer = Vec::with_capacity(4);
-    buffer.extend_from_slice(&[0, 0, 0, 0]);
-    request.encode(&mut buffer)?;
-    let size = i32::try_from(buffer.len().saturating_sub(4)).map_err(|_| Error::CodecError)?;
-    size.encode(&mut &mut buffer[..])?;
-    conn.send(&buffer)?;
-    Ok(correlation_id)
-}
-
-fn __get_response<T: FromByte>(conn: &mut KafkaConnection, correlation_id: i32) -> Result<T::R> {
-    let size = crate::protocol::validate_response_frame_size(__get_response_size(conn)?)?;
-    let resp = conn.read_exact_alloc(size)?;
-    crate::protocol::validate_response_correlation(&resp, correlation_id)?;
-    T::decode_new(&mut Cursor::new(resp))
-}
-
-fn __get_response_size(conn: &mut KafkaConnection) -> Result<i32> {
-    let mut buf = [0u8; 4];
-    conn.read_exact(&mut buf)?;
-    i32::decode_new(&mut Cursor::new(&buf))
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
+    use std::time::{Duration, Instant};
 
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     use super::KafkaStream;
-    use super::{__get_response, Connections, KafkaConnection, Pooled};
+    use super::{Connections, KafkaConnection, Pooled};
+    use crate::codecs::Writer;
     use crate::error::Error;
-    use crate::protocol::HeaderResponse;
+    use crate::protocol::{BrokerApiVersions, Request};
+    use crate::test_support::{encode_api_versions_v2_ranges, read_frame, write_frame};
 
     const HOST: &str = "mock-broker";
+
+    struct DummyRequest;
+
+    impl Request for DummyRequest {
+        const API_KEY: i16 = 99;
+        const MIN_VERSION: i16 = 1;
+        const MAX_VERSION: i16 = 3;
+        const FIRST_FLEXIBLE: i16 = i16::MAX;
+
+        type Response = (i16, i32);
+
+        fn encode_body(&self, _version: i16, _w: &mut Writer<'_>) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn decode(&self, version: i16, frame: Vec<u8>) -> crate::Result<Self::Response> {
+            let corr = i32::from_be_bytes(frame[0..4].try_into().unwrap());
+            Ok((version, corr))
+        }
+    }
 
     fn connected_streams() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -582,39 +637,42 @@ mod tests {
         (client, server)
     }
 
-    fn connections_with_stream(stream: TcpStream) -> Connections {
-        let mut connections = Connections::new(
-            "test-client".to_owned(),
-            None,
-            std::time::Duration::from_secs(60),
-        );
+    fn connections_with_stream(stream: TcpStream, versions: BrokerApiVersions) -> Connections {
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
         #[cfg(any(feature = "rustls", feature = "openssl"))]
         let stream = KafkaStream::Plain(stream);
-        let connection = KafkaConnection::from_stream(stream, 0, HOST, None).unwrap();
-        connections.conns.insert(
-            HOST.to_owned(),
-            Pooled::new(std::time::Instant::now(), connection),
-        );
+        let mut connection = KafkaConnection::from_stream(stream, 0, HOST, None).unwrap();
+        connection.broker_api_versions = Some(versions);
         connections
+            .conns
+            .insert(HOST.to_owned(), Pooled::new(Instant::now(), connection));
+        connections
+    }
+
+    fn dummy_versions(min: i16, max: i16) -> BrokerApiVersions {
+        let mut v = BrokerApiVersions::default();
+        v.insert(DummyRequest::API_KEY, min, max);
+        v
     }
 
     #[test]
     fn matching_correlation_keeps_connection_pooled() {
         let (client, mut server) = connected_streams();
         let writer = thread::spawn(move || {
-            server.write_all(&4i32.to_be_bytes()).unwrap();
-            server.write_all(&42i32.to_be_bytes()).unwrap();
+            let req = read_frame(&mut server).unwrap();
+            assert_eq!(req.api_key, DummyRequest::API_KEY);
+            write_frame(&mut server, &req.correlation_id.to_be_bytes());
         });
-        let mut connections = connections_with_stream(client);
+        let mut connections = connections_with_stream(client, dummy_versions(1, 3));
 
-        let response = connections
-            .with_conn(HOST, std::time::Instant::now(), |conn| {
-                __get_response::<HeaderResponse>(conn, 42)
-            })
+        let (ver, corr) = connections
+            .send_receive(HOST, Instant::now(), &DummyRequest)
             .unwrap();
 
         writer.join().unwrap();
-        assert_eq!(response.correlation, 42);
+        assert_eq!(ver, 3);
+        assert_eq!(corr, 1);
         assert!(connections.conns.contains_key(HOST));
     }
 
@@ -622,23 +680,21 @@ mod tests {
     fn correlation_mismatch_evicts_connection() {
         let (client, mut server) = connected_streams();
         let writer = thread::spawn(move || {
-            server.write_all(&4i32.to_be_bytes()).unwrap();
-            server.write_all(&7i32.to_be_bytes()).unwrap();
+            let _ = read_frame(&mut server).unwrap();
+            write_frame(&mut server, &999i32.to_be_bytes());
         });
-        let mut connections = connections_with_stream(client);
+        let mut connections = connections_with_stream(client, dummy_versions(1, 3));
 
         let error = connections
-            .with_conn(HOST, std::time::Instant::now(), |conn| {
-                __get_response::<HeaderResponse>(conn, 42)
-            })
+            .send_receive(HOST, Instant::now(), &DummyRequest)
             .unwrap_err();
 
         writer.join().unwrap();
         assert!(matches!(
             error,
             Error::CorrelationIdMismatch {
-                expected: 42,
-                actual: 7
+                expected: 1,
+                actual: 999
             }
         ));
         assert!(!connections.conns.contains_key(HOST));
@@ -648,15 +704,14 @@ mod tests {
     fn incomplete_response_evicts_connection() {
         let (client, mut server) = connected_streams();
         let writer = thread::spawn(move || {
+            let _ = read_frame(&mut server).unwrap();
             server.write_all(&8i32.to_be_bytes()).unwrap();
             server.write_all(&[0, 0]).unwrap();
         });
-        let mut connections = connections_with_stream(client);
+        let mut connections = connections_with_stream(client, dummy_versions(1, 3));
 
         let error = connections
-            .with_conn(HOST, std::time::Instant::now(), |conn| {
-                __get_response::<HeaderResponse>(conn, 42)
-            })
+            .send_receive(HOST, Instant::now(), &DummyRequest)
             .unwrap_err();
 
         writer.join().unwrap();
@@ -668,15 +723,14 @@ mod tests {
     fn huge_truncated_frame_header_fails_without_huge_allocation() {
         let (client, mut server) = connected_streams();
         let writer = thread::spawn(move || {
+            let _ = read_frame(&mut server).unwrap();
             // Bogus 2 GiB frame size followed by immediate EOF.
             server.write_all(&i32::MAX.to_be_bytes()).unwrap();
         });
-        let mut connections = connections_with_stream(client);
+        let mut connections = connections_with_stream(client, dummy_versions(1, 3));
 
         let error = connections
-            .with_conn(HOST, std::time::Instant::now(), |conn| {
-                __get_response::<HeaderResponse>(conn, 42)
-            })
+            .send_receive(HOST, Instant::now(), &DummyRequest)
             .unwrap_err();
 
         writer.join().unwrap();
@@ -685,21 +739,91 @@ mod tests {
     }
 
     #[test]
-    fn with_conn_any_fails_over_to_healthy_pooled_host() {
+    fn unsupported_api_version_returns_error_and_keeps_connection_pooled() {
+        let (client, _server) = connected_streams();
+        // Broker advertises 5..=6 while DummyRequest implements 1..=3.
+        let mut connections = connections_with_stream(client, dummy_versions(5, 6));
+
+        let error = connections
+            .send_receive(HOST, Instant::now(), &DummyRequest)
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::UnsupportedApiVersion {
+                api_key: 99,
+                broker_min: 5,
+                broker_max: 6,
+            }
+        ));
+        assert!(
+            connections.conns.contains_key(HOST),
+            "pre-send version mismatch must not evict a healthy connection"
+        );
+    }
+
+    #[test]
+    fn two_brokers_with_different_version_ranges_each_receive_negotiated_version() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let broker_a = thread::spawn(move || {
+            let (mut stream, _) = listener_a.accept().unwrap();
+            let api_req = read_frame(&mut stream).unwrap();
+            assert_eq!(api_req.api_key, 18);
+            write_frame(
+                &mut stream,
+                &encode_api_versions_v2_ranges(api_req.correlation_id, &[(18, 0, 2), (99, 1, 2)]),
+            );
+            let req = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &req.correlation_id.to_be_bytes());
+            req.api_version
+        });
+
+        let broker_b = thread::spawn(move || {
+            let (mut stream, _) = listener_b.accept().unwrap();
+            let api_req = read_frame(&mut stream).unwrap();
+            assert_eq!(api_req.api_key, 18);
+            write_frame(
+                &mut stream,
+                &encode_api_versions_v2_ranges(api_req.correlation_id, &[(18, 0, 2), (99, 1, 5)]),
+            );
+            let req = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &req.correlation_id.to_be_bytes());
+            req.api_version
+        });
+
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
+        let now = Instant::now();
+        let (ver_a, _) = connections
+            .send_receive(&addr_a.to_string(), now, &DummyRequest)
+            .unwrap();
+        let (ver_b, _) = connections
+            .send_receive(&addr_b.to_string(), now, &DummyRequest)
+            .unwrap();
+
+        assert_eq!(ver_a, 2);
+        assert_eq!(ver_b, 3);
+        assert_eq!(broker_a.join().unwrap(), 2);
+        assert_eq!(broker_b.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn send_receive_any_fails_over_to_healthy_pooled_host() {
         let (dead_client, dead_server) = connected_streams();
         drop(dead_server); // immediate EOF on read
 
         let (good_client, mut good_server) = connected_streams();
         let writer = thread::spawn(move || {
-            good_server.write_all(&4i32.to_be_bytes()).unwrap();
-            good_server.write_all(&42i32.to_be_bytes()).unwrap();
+            let req = read_frame(&mut good_server).unwrap();
+            write_frame(&mut good_server, &req.correlation_id.to_be_bytes());
         });
 
-        let mut connections = Connections::new(
-            "test-client".to_owned(),
-            None,
-            std::time::Duration::from_secs(60),
-        );
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
         #[cfg(any(feature = "rustls", feature = "openssl"))]
         let (dead_stream, good_stream) = (
             KafkaStream::Plain(dead_client),
@@ -708,27 +832,27 @@ mod tests {
         #[cfg(not(any(feature = "rustls", feature = "openssl")))]
         let (dead_stream, good_stream) = (dead_client, good_client);
 
-        let now = std::time::Instant::now();
-        connections.conns.insert(
-            "dead-broker".to_owned(),
-            Pooled::new(
-                now,
-                KafkaConnection::from_stream(dead_stream, 0, "dead-broker", None).unwrap(),
-            ),
-        );
-        connections.conns.insert(
-            "good-broker".to_owned(),
-            Pooled::new(
-                now,
-                KafkaConnection::from_stream(good_stream, 1, "good-broker", None).unwrap(),
-            ),
-        );
+        let now = Instant::now();
+        let mut dead_conn =
+            KafkaConnection::from_stream(dead_stream, 0, "dead-broker", None).unwrap();
+        dead_conn.broker_api_versions = Some(dummy_versions(1, 3));
+        connections
+            .conns
+            .insert("dead-broker".to_owned(), Pooled::new(now, dead_conn));
 
-        let response = connections
-            .with_conn_any(&[], now, |conn| __get_response::<HeaderResponse>(conn, 42))
+        let mut good_conn =
+            KafkaConnection::from_stream(good_stream, 1, "good-broker", None).unwrap();
+        good_conn.broker_api_versions = Some(dummy_versions(1, 3));
+        connections
+            .conns
+            .insert("good-broker".to_owned(), Pooled::new(now, good_conn));
+
+        let (ver, corr) = connections
+            .send_receive_any(&[], now, &DummyRequest)
             .unwrap();
 
         writer.join().unwrap();
-        assert_eq!(response.correlation, 42);
+        assert_eq!(ver, 3);
+        assert_eq!(corr, 1);
     }
 }
