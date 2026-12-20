@@ -2347,7 +2347,7 @@ mod tests {
                         pc1.fetch_add(1, Ordering::SeqCst);
                         break;
                     }
-                    _ => panic!("unexpected api_key {}", req.api_key),
+                    _ => panic!("unexpected Kafka request"),
                 };
                 write_frame(&mut stream, &resp);
             }
