@@ -155,31 +155,47 @@ pub(crate) fn encode_list_offsets_v5(
     buf
 }
 
-pub(crate) fn encode_find_coordinator_v2(correlation_id: i32, host: &str, port: i32) -> Vec<u8> {
+pub(crate) fn encode_find_coordinator_v6(
+    correlation_id: i32,
+    key: &str,
+    host: &str,
+    port: i32,
+) -> Vec<u8> {
     let mut buf = Vec::new();
-    correlation_id.encode(&mut buf).unwrap();
-    (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
-    (0i16).encode(&mut buf).unwrap(); // error_code
-    "".encode(&mut buf).unwrap(); // error_message
-    (1i32).encode(&mut buf).unwrap(); // node_id
-    host.encode(&mut buf).unwrap();
-    port.encode(&mut buf).unwrap();
+    let mut w = Writer::new(&mut buf, true);
+    w.i32(correlation_id);
+    w.tags(); // ResponseHeader v1
+    w.i32(0); // throttle_time_ms
+    w.array_len(1).unwrap(); // coordinators
+    w.string(key).unwrap();
+    w.i32(1); // node_id
+    w.string(host).unwrap();
+    w.i32(port);
+    w.i16(0); // error_code
+    w.nullable_string(None).unwrap(); // error_message
+    w.tags();
+    w.tags();
     buf
 }
 
-pub(crate) fn encode_offset_commit_v7(
+pub(crate) fn encode_offset_commit_v9(
     correlation_id: i32,
     topic: &str,
     partition: i32,
     err: i16,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
-    correlation_id.encode(&mut buf).unwrap();
-    (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
-    (1i32).encode(&mut buf).unwrap(); // topics len
-    topic.encode(&mut buf).unwrap();
-    (1i32).encode(&mut buf).unwrap(); // partitions len
-    partition.encode(&mut buf).unwrap();
-    err.encode(&mut buf).unwrap();
+    let mut w = Writer::new(&mut buf, true);
+    w.i32(correlation_id);
+    w.tags(); // ResponseHeader v1
+    w.i32(0); // throttle_time_ms
+    w.array_len(1).unwrap(); // topics
+    w.string(topic).unwrap();
+    w.array_len(1).unwrap(); // partitions
+    w.i32(partition);
+    w.i16(err);
+    w.tags();
+    w.tags();
+    w.tags();
     buf
 }
