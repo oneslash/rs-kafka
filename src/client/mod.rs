@@ -1159,6 +1159,7 @@ impl KafkaClient {
         for inp in input {
             let inp = inp.as_ref();
             if let Some(broker) = state.find_broker(inp.topic, inp.partition) {
+                let topic_id = state.topic_id(inp.topic);
                 reqs.entry(broker)
                     .or_insert_with(|| {
                         protocol::FetchRequest::new(
@@ -1172,6 +1173,7 @@ impl KafkaClient {
                     })
                     .add(
                         inp.topic,
+                        topic_id,
                         inp.partition,
                         inp.offset,
                         if inp.max_bytes > 0 {

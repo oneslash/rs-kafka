@@ -434,14 +434,7 @@ fn unique_topics<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
 }
 
 fn is_stale_metadata_code(code: Option<KafkaCode>) -> bool {
-    matches!(
-        code,
-        Some(
-            KafkaCode::NotLeaderForPartition
-                | KafkaCode::LeaderNotAvailable
-                | KafkaCode::UnknownTopicOrPartition
-        )
-    )
+    code.is_some_and(KafkaCode::invalidates_metadata)
 }
 
 fn merge_produce_confirms(base: &mut Vec<ProduceConfirm>, updates: Vec<ProduceConfirm>) {
