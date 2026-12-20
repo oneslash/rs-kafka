@@ -4,6 +4,7 @@ use std::slice;
 
 use crate::error::{Error, KafkaCode, Result};
 use crate::protocol;
+use crate::utils::TopicId;
 
 #[derive(Debug)]
 pub struct ClientState {
@@ -19,8 +20,14 @@ pub struct ClientState {
     // ~ a mapping of topic to information about its partitions
     topic_partitions: HashMap<String, TopicPartitions>,
 
+    // ~ reverse index mapping topic IDs (KIP-516) back to topic names
+    topic_names: HashMap<TopicId, String>,
+
     // ~ a mapping of groups to their coordinators
     group_coordinators: HashMap<String, BrokerRef>,
+
+    // ~ the cluster ID advertised by the brokers, if known
+    cluster_id: Option<String>,
 }
 
 // --------------------------------------------------------------------
@@ -36,6 +43,8 @@ pub struct Broker {
     /// "host:port" of this broker. This information is advertised by
     /// and originating from Kafka cluster itself.
     host: String,
+    /// Optional rack identifier advertised by this broker.
+    rack: Option<String>,
 }
 
 impl Broker {
@@ -52,6 +61,13 @@ impl Broker {
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Retrieves the rack identifier of this broker, if configured.
+    #[inline]
+    #[must_use]
+    pub fn rack(&self) -> Option<&str> {
+        self.rack.as_deref()
     }
 }
 
@@ -98,6 +114,9 @@ impl BrokerRef {
 /// A representation of partitions for a single topic.
 #[derive(Clone, Debug)]
 pub struct TopicPartitions {
+    // ~ KIP-516 topic UUID, if reported by the broker
+    id: Option<TopicId>,
+
     // ~ This list keeps information about each partition of the
     // corresponding topic - even about partitions currently without a
     // leader.  The index into this list specifies the partition
@@ -108,10 +127,15 @@ pub struct TopicPartitions {
 
 impl TopicPartitions {
     /// Creates a new partitions vector with all partitions leaderless
-    fn new_with_partitions(n: usize) -> TopicPartitions {
+    fn new_with_partitions(id: Option<TopicId>, n: usize) -> TopicPartitions {
         TopicPartitions {
+            id,
             partitions: (0..n).map(|_| TopicPartition::new()).collect(),
         }
+    }
+
+    pub fn id(&self) -> Option<TopicId> {
+        self.id
     }
 
     pub fn len(&self) -> usize {
@@ -147,17 +171,23 @@ impl<'a> IntoIterator for &'a TopicPartitions {
 #[derive(Clone, Debug)]
 pub struct TopicPartition {
     broker: BrokerRef,
+    leader_epoch: i32,
 }
 
 impl TopicPartition {
     fn new() -> TopicPartition {
         TopicPartition {
             broker: BrokerRef::new(UNKNOWN_BROKER_INDEX),
+            leader_epoch: -1,
         }
     }
 
     pub fn broker<'a>(&self, state: &'a ClientState) -> Option<&'a Broker> {
         state.brokers.get(self.broker.index())
+    }
+
+    pub fn leader_epoch(&self) -> i32 {
+        self.leader_epoch
     }
 }
 
@@ -207,8 +237,26 @@ impl ClientState {
         ClientState {
             brokers: Vec::new(),
             topic_partitions: HashMap::new(),
+            topic_names: HashMap::new(),
             group_coordinators: HashMap::new(),
+            cluster_id: None,
         }
+    }
+
+    pub fn cluster_id(&self) -> Option<&str> {
+        self.cluster_id.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub fn topic_id(&self, topic: &str) -> Option<TopicId> {
+        self.topic_partitions
+            .get(topic)
+            .and_then(TopicPartitions::id)
+    }
+
+    #[allow(dead_code)]
+    pub fn topic_name(&self, id: TopicId) -> Option<&str> {
+        self.topic_names.get(&id).map(String::as_str)
     }
 
     pub fn num_topics(&self) -> usize {
@@ -258,8 +306,10 @@ impl ClientState {
         // ~ important to clear all three since `topic_partitions` and
         // `group_coordinators` reference `brokers` through `BrokerRef`
         self.topic_partitions.clear();
+        self.topic_names.clear();
         self.group_coordinators.clear();
         self.brokers.clear();
+        self.cluster_id = None;
     }
 
     /// Loads new and updates existing metadata from the given
@@ -267,8 +317,26 @@ impl ClientState {
     pub fn update_metadata(&mut self, md: protocol::MetadataResponse) -> Result<()> {
         debug!("updating metadata from: {:?}", md);
 
+        if let Some(code) = KafkaCode::from_protocol(md.error) {
+            return Err(Error::Kafka(code));
+        }
+
         let mut brokers_state = self.brokers.clone();
         let mut topic_partitions = self.topic_partitions.clone();
+        let mut topic_names = self.topic_names.clone();
+        let mut cluster_id = self.cluster_id.clone();
+
+        if let Some(ref incoming_cluster_id) = md.cluster_id {
+            if let Some(ref existing) = cluster_id {
+                if existing != incoming_cluster_id {
+                    warn!(
+                        "update_metadata: cluster_id changed from '{}' to '{}'",
+                        existing, incoming_cluster_id
+                    );
+                }
+            }
+            cluster_id = Some(incoming_cluster_id.clone());
+        }
 
         // ~ register new brokers with self.brokers and obtain an
         // index over them by broker-node-id
@@ -285,7 +353,11 @@ impl ClientState {
                             "update_metadata: removing/skipping topic '{}' due to {:?}",
                             t.topic, err_code
                         );
-                        topic_partitions.remove(&t.topic);
+                        if let Some(removed) = topic_partitions.remove(&t.topic) {
+                            if let Some(old_id) = removed.id {
+                                topic_names.remove(&old_id);
+                            }
+                        }
                     }
                     _ => {
                         debug!(
@@ -296,29 +368,66 @@ impl ClientState {
                 }
                 continue;
             }
-            // ~ get a mutable reference to the partitions vector
-            // (maintained in self.topic_partitions) for the topic
-            let tps = match topic_partitions.entry(t.topic) {
+            if t.topic.is_empty() {
+                continue;
+            }
+            let incoming_id = (!t.topic_id.is_zero()).then_some(t.topic_id);
+
+            let (tps, recreated) = match topic_partitions.entry(t.topic.clone()) {
                 Entry::Occupied(e) => {
-                    let ps = &mut e.into_mut().partitions;
-                    match (ps.len(), t.partitions.len()) {
-                        (n, m) if n > m => ps.truncate(m),
-                        (n, m) if n < m => {
-                            ps.reserve(m - n);
-                            for _ in 0..(m - n) {
-                                ps.push(TopicPartition::new());
-                            }
+                    let existing = e.into_mut();
+                    let recreated = match (existing.id, incoming_id) {
+                        (Some(old_id), Some(new_id)) if old_id != new_id => {
+                            warn!(
+                                "update_metadata: topic '{}' recreated (id {} -> {})",
+                                t.topic, old_id, new_id
+                            );
+                            topic_names.remove(&old_id);
+                            topic_names.insert(new_id, t.topic.clone());
+                            *existing = TopicPartitions::new_with_partitions(
+                                Some(new_id),
+                                t.partitions.len(),
+                            );
+                            true
                         }
-                        _ => {}
+                        (None, Some(new_id)) => {
+                            existing.id = Some(new_id);
+                            topic_names.insert(new_id, t.topic.clone());
+                            false
+                        }
+                        _ => false,
+                    };
+                    if !recreated {
+                        let ps = &mut existing.partitions;
+                        match (ps.len(), t.partitions.len()) {
+                            (n, m) if n > m => ps.truncate(m),
+                            (n, m) if n < m => {
+                                ps.reserve(m - n);
+                                for _ in 0..(m - n) {
+                                    ps.push(TopicPartition::new());
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    ps
+                    (&mut existing.partitions, recreated)
                 }
                 Entry::Vacant(e) => {
-                    &mut e
-                        .insert(TopicPartitions::new_with_partitions(t.partitions.len()))
-                        .partitions
+                    if let Some(new_id) = incoming_id {
+                        topic_names.insert(new_id, t.topic.clone());
+                    }
+                    (
+                        &mut e
+                            .insert(TopicPartitions::new_with_partitions(
+                                incoming_id,
+                                t.partitions.len(),
+                            ))
+                            .partitions,
+                        true,
+                    )
                 }
             };
+
             // ~ sync the partitions vector with the new information
             for partition in t.partitions {
                 let partition_id = usize::try_from(partition.id).map_err(|_| Error::CodecError)?;
@@ -326,15 +435,32 @@ impl ClientState {
                     return Err(Error::CodecError);
                 }
                 let tp = &mut tps[partition_id];
+                // Stale-metadata guard: ignore an older leader_epoch for the same topic ID.
+                if !recreated
+                    && tp.leader_epoch >= 0
+                    && partition.leader_epoch >= 0
+                    && partition.leader_epoch < tp.leader_epoch
+                {
+                    debug!(
+                        "update_metadata: ignoring stale partition {}:{} update (epoch {} < {})",
+                        t.topic, partition.id, partition.leader_epoch, tp.leader_epoch
+                    );
+                    continue;
+                }
                 if let Some(bref) = brokers.get(&partition.leader) {
                     tp.broker.set(*bref);
                 } else {
                     tp.broker.set_unknown();
                 }
+                if partition.leader_epoch >= 0 || recreated {
+                    tp.leader_epoch = partition.leader_epoch;
+                }
             }
         }
         self.brokers = brokers_state;
         self.topic_partitions = topic_partitions;
+        self.topic_names = topic_names;
+        self.cluster_id = cluster_id;
         Ok(())
     }
 
@@ -363,6 +489,9 @@ impl ClientState {
                     if b.host != broker_host {
                         b.host = broker_host;
                     }
+                    if b.rack != broker.rack {
+                        b.rack.clone_from(&broker.rack);
+                    }
                 }
                 Entry::Vacant(e) => {
                     // ~ insert the new broker
@@ -370,6 +499,7 @@ impl ClientState {
                     brokers_state.push(Broker {
                         node_id: broker.node_id,
                         host: broker_host,
+                        rack: broker.rack.clone(),
                     });
                     // ~ track the pushed broker's index
                     e.insert(BrokerRef::new(new_index as u32));
@@ -430,6 +560,7 @@ impl ClientState {
             self.brokers.push(Broker {
                 node_id: gc.broker_id,
                 host: group_host,
+                rack: None,
             });
         }
         self.group_coordinators.insert(group.to_owned(), broker_ref);
@@ -448,8 +579,10 @@ fn format_host_port(host: &str, port: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::ClientState;
+    use crate::error::{Error, KafkaCode};
     use crate::protocol;
     use crate::protocol::metadata as md;
+    use crate::utils::TopicId;
 
     fn new_partition(id: i32, leader: i32) -> md::PartitionMetadata {
         md::PartitionMetadata {
@@ -479,28 +612,29 @@ mod tests {
                     node_id: 10,
                     host: "gin1.dev".to_owned(),
                     port: 1234,
-                    rack: String::new(),
+                    rack: Some("rack-1".to_owned()),
                 },
                 md::BrokerMetadata {
                     node_id: 50,
                     host: "gin2.dev".to_owned(),
                     port: 9876,
-                    rack: String::new(),
+                    rack: None,
                 },
                 md::BrokerMetadata {
                     node_id: 30,
                     host: "gin3.dev".to_owned(),
                     port: 9092,
-                    rack: String::new(),
+                    rack: None,
                 },
             ],
-            cluster_id: String::new(),
+            cluster_id: Some("cluster-initial".to_owned()),
             controller_id: -1,
             topics: vec![
                 md::TopicMetadata {
                     error: 0,
                     topic: "tee-one".to_owned(),
-                    is_internal: 0,
+                    topic_id: TopicId::from_bytes([1; 16]),
+                    is_internal: false,
                     partitions: vec![
                         new_partition(0, 50),
                         new_partition(1, 10),
@@ -513,7 +647,8 @@ mod tests {
                 md::TopicMetadata {
                     error: 0,
                     topic: "tee-two".to_owned(),
-                    is_internal: 0,
+                    topic_id: TopicId::from_bytes([2; 16]),
+                    is_internal: false,
                     partitions: vec![
                         new_partition(0, 30),
                         new_partition(1, -1),
@@ -525,12 +660,13 @@ mod tests {
                 md::TopicMetadata {
                     error: 0,
                     topic: "tee-three".to_owned(),
-                    is_internal: 0,
+                    topic_id: TopicId::from_bytes([3; 16]),
+                    is_internal: false,
                     partitions: vec![],
                     topic_authorized_operations: 0,
                 },
             ],
-            cluster_authorized_operations: 0,
+            error: 0,
         }
     }
 
@@ -608,7 +744,7 @@ mod tests {
                     node_id: 10,
                     host: "gin1.dev".to_owned(),
                     port: 1234,
-                    rack: String::new(),
+                    rack: Some("rack-1".to_owned()),
                 },
                 // note: compared to the initial metadata
                 // response this broker moved to a different
@@ -617,22 +753,23 @@ mod tests {
                     node_id: 50,
                     host: "aladin1.dev".to_owned(),
                     port: 9091,
-                    rack: String::new(),
+                    rack: None,
                 },
                 md::BrokerMetadata {
                     node_id: 30,
                     host: "gin3.dev".to_owned(),
                     port: 9092,
-                    rack: String::new(),
+                    rack: None,
                 },
             ],
-            cluster_id: String::new(),
+            cluster_id: Some("cluster-initial".to_owned()),
             controller_id: -1,
             // metadata for topic "tee-two" only
             topics: vec![md::TopicMetadata {
                 error: 0,
                 topic: "tee-two".to_owned(),
-                is_internal: 0,
+                topic_id: TopicId::from_bytes([2; 16]),
+                is_internal: false,
                 partitions: vec![
                     new_partition(0, 10),
                     new_partition(1, 10),
@@ -642,7 +779,7 @@ mod tests {
                 ],
                 topic_authorized_operations: 0,
             }],
-            cluster_authorized_operations: 0,
+            error: 0,
         }
     }
 
@@ -827,7 +964,7 @@ mod tests {
                 node_id: 1,
                 host: "::1".to_owned(),
                 port: 9092,
-                rack: String::new(),
+                rack: None,
             }],
             topics: vec![md::TopicMetadata {
                 error: 0,
@@ -850,5 +987,144 @@ mod tests {
             state.set_group_coordinator("v6-group", &gc),
             "[2001:db8::1]:9093"
         );
+    }
+
+    #[test]
+    fn test_metadata_tracks_topic_id_rack_cluster_id_and_recreation() {
+        let mut state = ClientState::new();
+        state.update_metadata(metadata_response_initial()).unwrap();
+
+        let id1 = TopicId::from_bytes([1; 16]);
+        let id_new = TopicId::from_bytes([9; 16]);
+        assert_eq!(state.cluster_id(), Some("cluster-initial"));
+        assert_eq!(state.topic_id("tee-one"), Some(id1));
+        assert_eq!(state.topic_name(id1), Some("tee-one"));
+
+        // Broker 10 has rack Some("rack-1"); broker 50 has rack None.
+        let p0 = state
+            .partitions_for("tee-one")
+            .unwrap()
+            .partition(0)
+            .unwrap();
+        assert_eq!(p0.broker(&state).unwrap().rack(), None);
+        let p1 = state
+            .partitions_for("tee-one")
+            .unwrap()
+            .partition(1)
+            .unwrap();
+        assert_eq!(p1.broker(&state).unwrap().rack(), Some("rack-1"));
+
+        // Recreate "tee-one" with a brand-new TopicId and fewer partitions,
+        // resetting leader_epoch to 0 (even though old epoch was higher).
+        let mut p0_high = new_partition(0, 10);
+        p0_high.leader_epoch = 5;
+        state
+            .update_metadata(protocol::MetadataResponse {
+                brokers: metadata_response_initial().brokers,
+                topics: vec![md::TopicMetadata {
+                    error: 0,
+                    topic: "tee-one".to_owned(),
+                    topic_id: id1,
+                    partitions: vec![p0_high],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            state
+                .partitions_for("tee-one")
+                .unwrap()
+                .partition(0)
+                .unwrap()
+                .leader_epoch(),
+            5
+        );
+
+        let mut p0_recreated = new_partition(0, 30);
+        p0_recreated.leader_epoch = 0;
+        state
+            .update_metadata(protocol::MetadataResponse {
+                brokers: metadata_response_initial().brokers,
+                topics: vec![md::TopicMetadata {
+                    error: 0,
+                    topic: "tee-one".to_owned(),
+                    topic_id: id_new,
+                    partitions: vec![p0_recreated],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(state.topic_id("tee-one"), Some(id_new));
+        assert_eq!(state.topic_name(id1), None);
+        assert_eq!(state.topic_name(id_new), Some("tee-one"));
+        let p0_after = state
+            .partitions_for("tee-one")
+            .unwrap()
+            .partition(0)
+            .unwrap();
+        assert_eq!(p0_after.broker(&state).unwrap().id(), 30);
+        assert_eq!(p0_after.leader_epoch(), 0);
+    }
+
+    #[test]
+    fn test_stale_leader_epoch_update_is_ignored() {
+        let mut state = ClientState::new();
+        let id = TopicId::from_bytes([7; 16]);
+        let mut p_fresh = new_partition(0, 10);
+        p_fresh.leader_epoch = 4;
+        state
+            .update_metadata(protocol::MetadataResponse {
+                brokers: metadata_response_initial().brokers,
+                topics: vec![md::TopicMetadata {
+                    error: 0,
+                    topic: "t-epoch".to_owned(),
+                    topic_id: id,
+                    partitions: vec![p_fresh],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut p_stale = new_partition(0, 50);
+        p_stale.leader_epoch = 3;
+        state
+            .update_metadata(protocol::MetadataResponse {
+                brokers: metadata_response_initial().brokers,
+                topics: vec![md::TopicMetadata {
+                    error: 0,
+                    topic: "t-epoch".to_owned(),
+                    topic_id: id,
+                    partitions: vec![p_stale],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let p0 = state
+            .partitions_for("t-epoch")
+            .unwrap()
+            .partition(0)
+            .unwrap();
+        assert_eq!(p0.broker(&state).unwrap().id(), 10);
+        assert_eq!(p0.leader_epoch(), 4);
+    }
+
+    #[test]
+    fn test_metadata_v13_top_level_error_aborts_update() {
+        let mut state = ClientState::new();
+        state.update_metadata(metadata_response_initial()).unwrap();
+
+        let err = state
+            .update_metadata(protocol::MetadataResponse {
+                error: KafkaCode::RebootstrapRequired.code(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Kafka(KafkaCode::RebootstrapRequired)));
+        assert_initial_metadata_load(&state);
     }
 }

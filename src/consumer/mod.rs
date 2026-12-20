@@ -1115,7 +1115,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1130,7 +1130,7 @@ mod tests {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
                     18 => encode_api_versions_v4(corr),
-                    3 => encode_single_partition_metadata_v8(corr, port, TOPIC, 1),
+                    3 => encode_single_partition_metadata_v13(corr, port, TOPIC, 1),
                     2 => encode_list_offsets_v5(corr, TOPIC, 0, 5),
                     1 => {
                         fetch_calls += 1;
@@ -1203,7 +1203,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1218,7 +1218,7 @@ mod tests {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
                     18 => encode_api_versions_v4(corr),
-                    3 => encode_single_partition_metadata_v8(corr, port, TOPIC, 1),
+                    3 => encode_single_partition_metadata_v13(corr, port, TOPIC, 1),
                     2 => encode_list_offsets_v5(corr, TOPIC, 0, 50),
                     1 => {
                         fetch_calls += 1;
@@ -1267,7 +1267,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1289,7 +1289,7 @@ mod tests {
                         if metadata_calls == 2 {
                             refresh_auto_create = Some(req.body[req.body.len() - 3]);
                         }
-                        encode_single_partition_metadata_v8(corr, port, TOPIC, 1)
+                        encode_single_partition_metadata_v13(corr, port, TOPIC, 1)
                     }
                     2 => encode_list_offsets_v5(corr, TOPIC, 0, 0),
                     1 => {
@@ -1353,7 +1353,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1372,7 +1372,7 @@ mod tests {
                         metadata_calls += 1;
                         // Startup has leader 1; refresh during election returns leader -1.
                         let leader = if metadata_calls == 1 { 1 } else { -1 };
-                        encode_single_partition_metadata_v8(corr, port, TOPIC, leader)
+                        encode_single_partition_metadata_v13(corr, port, TOPIC, leader)
                     }
                     2 => encode_list_offsets_v5(corr, TOPIC, 0, 0),
                     1 => {

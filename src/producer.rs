@@ -1036,7 +1036,7 @@ mod default_partitioner_tests {
         use crate::codecs::ToByte;
         use crate::error::KafkaCode;
         use crate::test_support::{
-            encode_api_versions_v4, encode_single_partition_metadata_v8, read_frame, write_frame,
+            encode_api_versions_v4, encode_single_partition_metadata_v13, read_frame, write_frame,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1055,10 +1055,10 @@ mod default_partitioner_tests {
                     3 => {
                         metadata_calls += 1;
                         if metadata_calls == 2 {
-                            // Last 3 bytes: allow_auto_topic_creation, cluster_auth, topic_auth
+                            // Last 3 bytes: allow_auto_topic_creation, topic_auth, tags
                             refresh_auto_create = Some(req.body[req.body.len() - 3]);
                         }
-                        encode_single_partition_metadata_v8(corr, port, "t1", 1)
+                        encode_single_partition_metadata_v13(corr, port, "t1", 1)
                     }
                     0 => {
                         produce_calls += 1;
@@ -1111,7 +1111,7 @@ mod default_partitioner_tests {
         use crate::codecs::ToByte;
         use crate::error::Error;
         use crate::test_support::{
-            encode_api_versions_v4, encode_single_partition_metadata_v8, read_frame, write_frame,
+            encode_api_versions_v4, encode_single_partition_metadata_v13, read_frame, write_frame,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1124,7 +1124,7 @@ mod default_partitioner_tests {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
                     18 => encode_api_versions_v4(corr),
-                    3 => encode_single_partition_metadata_v8(corr, port, "t1", 1),
+                    3 => encode_single_partition_metadata_v13(corr, port, "t1", 1),
                     0 => {
                         let mut buf = Vec::new();
                         corr.encode(&mut buf).unwrap();
