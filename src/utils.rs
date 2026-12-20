@@ -2,6 +2,8 @@
 //!
 //! This module is _not_ exposed to the public directly.
 
+use std::fmt;
+
 /// A retrieved offset for a particular partition in the context of an
 /// already known topic.
 #[derive(Debug, Hash, PartialEq, Eq)]
@@ -17,4 +19,99 @@ pub struct TimestampedPartitionOffset {
     pub offset: i64,
     pub partition: i32,
     pub time: i64,
+}
+
+/// A 16-byte Kafka topic identifier (UUID, KIP-516).
+///
+/// The all-zero value (`TopicId::ZERO`) represents an absent or unknown topic ID.
+/// `Display` formats the ID using Apache Kafka's URL-safe base64 representation
+/// without padding, matching `kafka-topics.sh --describe`.
+#[derive(Copy, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TopicId([u8; 16]);
+
+impl TopicId {
+    /// The all-zero sentinel topic ID meaning "no ID".
+    pub const ZERO: Self = Self([0; 16]);
+
+    /// Constructs a `TopicId` from its raw 16-byte big-endian UUID bytes.
+    #[inline]
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the raw 16-byte big-endian UUID bytes.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// Returns `true` if this ID is the all-zero sentinel.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        let mut i = 0;
+        while i < 16 {
+            if self.0[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+impl fmt::Display for TopicId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = [0u8; 22];
+        let mut o = 0;
+        let b = &self.0;
+        for chunk in b[..15].chunks_exact(3) {
+            let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+            out[o] = BASE64URL[((n >> 18) & 0x3f) as usize];
+            out[o + 1] = BASE64URL[((n >> 12) & 0x3f) as usize];
+            out[o + 2] = BASE64URL[((n >> 6) & 0x3f) as usize];
+            out[o + 3] = BASE64URL[(n & 0x3f) as usize];
+            o += 4;
+        }
+        // Final byte (index 15): 6 high bits + 2 low bits shifted left by 4 (no padding).
+        let last = b[15];
+        out[20] = BASE64URL[(last >> 2) as usize];
+        out[21] = BASE64URL[((last & 0x03) << 4) as usize];
+        // SAFETY: `BASE64URL` contains only ASCII bytes.
+        let s = std::str::from_utf8(&out).expect("base64url alphabet is ASCII");
+        f.write_str(s)
+    }
+}
+
+impl fmt::Debug for TopicId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TopicId({self})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TopicId;
+
+    #[test]
+    fn topic_id_zero_and_base64url_display() {
+        assert!(TopicId::ZERO.is_zero());
+        assert_eq!(TopicId::ZERO.to_string(), "AAAAAAAAAAAAAAAAAAAAAA");
+
+        let id = TopicId::from_bytes([
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ]);
+        assert!(!id.is_zero());
+        // Standard RFC 4648 base64url(00..=0f) without trailing "==":
+        assert_eq!(id.to_string(), "AAECAwQFBgcICQoLDA0ODw");
+
+        // All 0xff exercises `-` (62) and `_` (63) in the URL-safe alphabet.
+        let all_ff = TopicId::from_bytes([0xff; 16]);
+        assert_eq!(all_ff.to_string(), "_____________________w");
+    }
 }

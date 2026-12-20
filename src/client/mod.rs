@@ -17,6 +17,7 @@ pub use crate::compression::Compression;
 use crate::protocol::list_offset::ListOffsetVersion;
 pub use crate::utils::PartitionOffset;
 use crate::utils::TimestampedPartitionOffset;
+pub use crate::utils::TopicId;
 
 #[cfg(feature = "producer_timestamp")]
 pub use crate::protocol::produce::ProducerTimestamp;
