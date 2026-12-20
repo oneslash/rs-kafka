@@ -174,26 +174,21 @@ impl FetchOffset {
 // --------------------------------------------------------------------
 
 /// Defines the available storage types to utilize when fetching or
-/// committing group offsets.  See also `KafkaClient::set_group_offset_storage`.
+/// committing group offsets. See also `KafkaClient::set_group_offset_storage`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum GroupOffsetStorage {
-    /// Zookeeper based storage (available as of kafka 0.8.1)
-    Zookeeper,
-    /// Kafka based storage (available as of Kafka 0.8.2). This is the
-    /// preferred method for groups to store their offsets at.
+    /// Kafka broker-managed offset storage (`__consumer_offsets`).
     Kafka,
 }
 
 impl GroupOffsetStorage {
     fn offset_fetch_version(self) -> protocol::OffsetFetchVersion {
         match self {
-            GroupOffsetStorage::Zookeeper => protocol::OffsetFetchVersion::V0,
             GroupOffsetStorage::Kafka => protocol::OffsetFetchVersion::V5,
         }
     }
     fn offset_commit_version(self) -> protocol::OffsetCommitVersion {
         match self {
-            GroupOffsetStorage::Zookeeper => protocol::OffsetCommitVersion::V0,
             GroupOffsetStorage::Kafka => protocol::OffsetCommitVersion::V7,
         }
     }
@@ -697,18 +692,12 @@ impl KafkaClient {
         self.config.max_decompressed_bytes
     }
 
-    /// Specifies the group offset storage to address when fetching or
+    /// Specifies whether group offset storage is enabled when fetching or
     /// committing group offsets.
     ///
-    /// In addition to Zookeeper, Kafka 0.8.2 brokers or later offer a
-    /// more performant (and scalable) way to manage group offset
-    /// directly by itself. Note that the remote storages are separate
-    /// and independent on each other. Hence, you typically want
-    /// consistently hard-code your choice in your program.
-    ///
-    /// Unless you have a 0.8.1 broker or want to participate in a
-    /// group which is already based on Zookeeper, you generally want
-    /// to choose `GroupOffsetStorage::Kafka` here.
+    /// Set to `Some(GroupOffsetStorage::Kafka)` to store and retrieve offsets
+    /// via Kafka brokers (`__consumer_offsets`), or `None` to disable group
+    /// offset operations.
     ///
     /// See also `KafkaClient::fetch_group_offsets` and
     /// `KafkaClient::commit_offsets`.

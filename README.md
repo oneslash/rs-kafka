@@ -150,15 +150,9 @@ In particular it will not try to retrieve messages from
 non-existing/unknown topics. (This behavior is very likely to change
 in future version of this library.)
 
-Given a local kafka server installation you can create topics with the
+Given a local Kafka server installation you can create topics with the
 following command (where `kafka-topics.sh` is part of the Kafka
 distribution):
-
-```
-kafka-topics.sh --topic my-topic --create --zookeeper localhost:2181 --partitions 1 --replication-factor 1
-```
-
-Zookeeper will be removed in the next major kafka release. Using `--bootstrap-server` to be more ready.
 
 ```
 kafka-topics.sh --topic my-topic --create --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1

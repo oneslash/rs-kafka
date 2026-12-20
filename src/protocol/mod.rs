@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use crate::codecs::{FromByte, ToByte};
 use crate::error::{Error, KafkaCode, Result};
-use crc::Crc;
 
 /// Macro to return Result<()> from multiple statements
 macro_rules! try_multi {
@@ -55,9 +54,6 @@ const API_KEY_GROUP_COORDINATOR: i16 = 10;
 const API_KEY_SASL_HANDSHAKE: i16 = 17;
 const API_KEY_API_VERSIONS: i16 = 18;
 const API_KEY_SASL_AUTHENTICATE: i16 = 36;
-
-// the default version of Kafka API we are requesting
-const API_VERSION: i16 = 0;
 
 // --------------------------------------------------------------------
 
@@ -240,12 +236,6 @@ impl FromByte for HeaderResponse {
     fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
         self.correlation.decode(buffer)
     }
-}
-
-// --------------------------------------------------------------------
-
-pub fn to_crc(data: &[u8]) -> u32 {
-    Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(data)
 }
 
 // --------------------------------------------------------------------

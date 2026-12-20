@@ -101,12 +101,7 @@ impl Config {
         opts.optopt("", "group", "Specify the consumer group", "NAME");
 
         opts.optflag("", "commit", "Commit group offsets");
-        opts.optopt(
-            "",
-            "storage",
-            "Specify the offset store [zookeeper, kafka]",
-            "STORE",
-        );
+        opts.optopt("", "storage", "Specify the offset store [kafka]", "STORE");
 
         opts.optflag(
             "",
@@ -161,9 +156,7 @@ impl Config {
         let topics = required_list!("topics");
 
         let offset_storage = if let Some(s) = m.opt_str("storage") {
-            if s.eq_ignore_ascii_case("zookeeper") {
-                Some(GroupOffsetStorage::Zookeeper)
-            } else if s.eq_ignore_ascii_case("kafka") {
+            if s.eq_ignore_ascii_case("kafka") {
                 Some(GroupOffsetStorage::Kafka)
             } else {
                 on_error!(format!("unknown offset store: {}", s));

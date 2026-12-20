@@ -1,7 +1,7 @@
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 
 use crate::codecs::{self, FromByte, ToByte};
-use crate::error::{self, Error, KafkaCode, Result};
+use crate::error::{self, Error, Result};
 use crate::utils::PartitionOffset;
 
 use super::{API_KEY_GROUP_COORDINATOR, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH};
@@ -93,8 +93,6 @@ impl FromByte for GroupCoordinatorResponse {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum OffsetFetchVersion {
-    /// causes the retrieval of the offsets from zookeeper
-    V0 = 0,
     /// supported on modern Kafka brokers.
     V5 = 5,
 }
@@ -231,15 +229,6 @@ pub struct PartitionOffsetFetchResponse {
 impl PartitionOffsetFetchResponse {
     pub fn get_offsets(&self) -> Result<PartitionOffset> {
         match Error::from_protocol(self.error) {
-            Some(Error::Kafka(KafkaCode::UnknownTopicOrPartition)) => {
-                // ~ occurs only on protocol v0 when no offset available
-                // for the group in question; we'll align the behavior
-                // with protocol v1.
-                Ok(PartitionOffset {
-                    partition: self.partition,
-                    offset: -1,
-                })
-            }
             Some(e) => Err(e),
             None => Ok(PartitionOffset {
                 partition: self.partition,
@@ -253,100 +242,11 @@ impl FromByte for OffsetFetchResponse {
     type R = OffsetFetchResponse;
 
     fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        self.header.decode(buffer)?;
-
-        let mut rest = Vec::new();
-        buffer.read_to_end(&mut rest)?;
-
-        // Prefer the modern (v5+) shape first, then fall back to the v0 shape.
-        let mut modern = Cursor::new(rest.as_slice());
-        let mut throttle_time_ms = 0i32;
-        let mut topic_partitions = Vec::<TopicPartitionOffsetFetchResponse>::new();
-        let mut error_code = 0i16;
-        if throttle_time_ms.decode(&mut modern).is_ok()
-            && topic_partitions.decode(&mut modern).is_ok()
-            && error_code.decode(&mut modern).is_ok()
-            && modern.position() as usize == rest.len()
-        {
-            self.throttle_time_ms = throttle_time_ms;
-            self.topic_partitions = topic_partitions;
-            self.error_code = error_code;
-            return Ok(());
-        }
-
-        let mut legacy = Cursor::new(rest.as_slice());
-        let mut legacy_topic_partitions = Vec::<TopicPartitionOffsetFetchResponseV0>::new();
-        legacy_topic_partitions.decode(&mut legacy)?;
-        if legacy.position() as usize != rest.len() {
-            return Err(Error::UnexpectedEOF);
-        }
-
-        self.throttle_time_ms = 0;
-        self.error_code = 0;
-        self.topic_partitions = legacy_topic_partitions
-            .into_iter()
-            .map(TopicPartitionOffsetFetchResponseV0::into_current)
-            .collect();
-        Ok(())
-    }
-}
-
-#[derive(Default, Debug)]
-struct TopicPartitionOffsetFetchResponseV0 {
-    topic: String,
-    partitions: Vec<PartitionOffsetFetchResponseV0>,
-}
-
-impl TopicPartitionOffsetFetchResponseV0 {
-    fn into_current(self) -> TopicPartitionOffsetFetchResponse {
-        TopicPartitionOffsetFetchResponse {
-            topic: self.topic,
-            partitions: self
-                .partitions
-                .into_iter()
-                .map(PartitionOffsetFetchResponseV0::into_current)
-                .collect(),
-        }
-    }
-}
-
-impl FromByte for TopicPartitionOffsetFetchResponseV0 {
-    type R = TopicPartitionOffsetFetchResponseV0;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(self.topic.decode(buffer), self.partitions.decode(buffer))
-    }
-}
-
-#[derive(Default, Debug)]
-struct PartitionOffsetFetchResponseV0 {
-    partition: i32,
-    offset: i64,
-    metadata: String,
-    error: i16,
-}
-
-impl PartitionOffsetFetchResponseV0 {
-    fn into_current(self) -> PartitionOffsetFetchResponse {
-        PartitionOffsetFetchResponse {
-            partition: self.partition,
-            offset: self.offset,
-            committed_leader_epoch: -1,
-            metadata: self.metadata,
-            error: self.error,
-        }
-    }
-}
-
-impl FromByte for PartitionOffsetFetchResponseV0 {
-    type R = PartitionOffsetFetchResponseV0;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
         try_multi!(
-            self.partition.decode(buffer),
-            self.offset.decode(buffer),
-            self.metadata.decode(buffer),
-            self.error.decode(buffer)
+            self.header.decode(buffer),
+            self.throttle_time_ms.decode(buffer),
+            self.topic_partitions.decode(buffer),
+            self.error_code.decode(buffer)
         )
     }
 }
@@ -377,35 +277,7 @@ impl FromByte for PartitionOffsetFetchResponse {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum OffsetCommitVersion {
-    /// causes offset to be stored in zookeeper
-    V0 = 0,
-    /// supported as of kafka 0.8.2, causes offsets to be stored
-    /// directly in kafka
-    V1 = 1,
-    /// supported as of kafka 0.9.0, causes offsets to be stored
-    /// directly in kafka
-    V2 = 2,
-    V3 = 3,
-    V4 = 4,
-    V5 = 5,
-    V6 = 6,
     V7 = 7,
-}
-
-impl OffsetCommitVersion {
-    fn from_protocol(n: i16) -> Self {
-        match n {
-            0 => Self::V0,
-            1 => Self::V1,
-            2 => Self::V2,
-            3 => Self::V3,
-            4 => Self::V4,
-            5 => Self::V5,
-            6 => Self::V6,
-            7 => Self::V7,
-            _ => panic!("Unknown offset commit version code: {n}"),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -495,54 +367,21 @@ impl<'a> PartitionOffsetCommitRequest<'a> {
 
 impl ToByte for OffsetCommitRequest<'_, '_> {
     fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        let v = OffsetCommitVersion::from_protocol(self.header.api_version);
         self.header.encode(buffer)?;
         self.group.encode(buffer)?;
-        match v {
-            OffsetCommitVersion::V1 => {
-                (-1i32).encode(buffer)?;
-                "".encode(buffer)?;
-            }
-            OffsetCommitVersion::V2 => {
-                (-1i32).encode(buffer)?;
-                "".encode(buffer)?;
-                (-1i64).encode(buffer)?;
-            }
-            OffsetCommitVersion::V3 | OffsetCommitVersion::V4 => {
-                self.generation_id_or_member_epoch.encode(buffer)?;
-                self.member_id.encode(buffer)?;
-                (-1i64).encode(buffer)?;
-            }
-            OffsetCommitVersion::V5 => {
-                self.generation_id_or_member_epoch.encode(buffer)?;
-                self.member_id.encode(buffer)?;
-            }
-            OffsetCommitVersion::V6 => {
-                self.generation_id_or_member_epoch.encode(buffer)?;
-                self.member_id.encode(buffer)?;
-            }
-            OffsetCommitVersion::V7 => {
-                self.generation_id_or_member_epoch.encode(buffer)?;
-                self.member_id.encode(buffer)?;
-                self.group_instance_id.encode(buffer)?;
-            }
-            OffsetCommitVersion::V0 => {
-                // nothing to do
-            }
-        }
+        self.generation_id_or_member_epoch.encode(buffer)?;
+        self.member_id.encode(buffer)?;
+        self.group_instance_id.encode(buffer)?;
         codecs::encode_as_array(buffer, &self.topic_partitions, |buffer, tp| {
             try_multi!(
                 tp.topic.encode(buffer),
                 codecs::encode_as_array(buffer, &tp.partitions, |buffer, p| {
-                    p.partition.encode(buffer)?;
-                    p.offset.encode(buffer)?;
-                    if v == OffsetCommitVersion::V1 {
-                        (-1i64).encode(buffer)?;
-                    }
-                    if v == OffsetCommitVersion::V6 || v == OffsetCommitVersion::V7 {
-                        p.committed_leader_epoch.encode(buffer)?;
-                    }
-                    p.metadata.encode(buffer)
+                    try_multi!(
+                        p.partition.encode(buffer),
+                        p.offset.encode(buffer),
+                        p.committed_leader_epoch.encode(buffer),
+                        p.metadata.encode(buffer)
+                    )
                 })
             )
         })
@@ -568,31 +407,11 @@ impl FromByte for OffsetCommitResponse {
     type R = OffsetCommitResponse;
 
     fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        self.header.decode(buffer)?;
-
-        let mut rest = Vec::new();
-        buffer.read_to_end(&mut rest)?;
-
-        // Prefer the modern (v3+) shape first, then fall back to v0-v2.
-        let mut modern = Cursor::new(rest.as_slice());
-        let mut throttle_time_ms = 0i32;
-        let mut topic_partitions = Vec::<TopicPartitionOffsetCommitResponse>::new();
-        if throttle_time_ms.decode(&mut modern).is_ok()
-            && topic_partitions.decode(&mut modern).is_ok()
-            && modern.position() as usize == rest.len()
-        {
-            self.throttle_time_ms = throttle_time_ms;
-            self.topic_partitions = topic_partitions;
-            return Ok(());
-        }
-
-        let mut legacy = Cursor::new(rest.as_slice());
-        self.topic_partitions.decode(&mut legacy)?;
-        if legacy.position() as usize != rest.len() {
-            return Err(Error::UnexpectedEOF);
-        }
-        self.throttle_time_ms = 0;
-        Ok(())
+        try_multi!(
+            self.header.decode(buffer),
+            self.throttle_time_ms.decode(buffer),
+            self.topic_partitions.decode(buffer)
+        )
     }
 }
 
@@ -691,31 +510,10 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_fetch_response_v0_decoding_compatibility() {
-        let mut buf = Vec::new();
-        (42i32).encode(&mut buf).unwrap(); // correlation
-        (1i32).encode(&mut buf).unwrap(); // topics len
-        "topic-a".encode(&mut buf).unwrap();
-        (1i32).encode(&mut buf).unwrap(); // partitions len
-        (1i32).encode(&mut buf).unwrap(); // partition
-        (100i64).encode(&mut buf).unwrap(); // committed_offset
-        "meta".encode(&mut buf).unwrap();
-        (0i16).encode(&mut buf).unwrap(); // partition error
-
-        let resp = OffsetFetchResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, 42);
-        assert_eq!(resp.throttle_time_ms, 0);
-        assert!(resp.group_error().is_none());
-        let p = &resp.topic_partitions[0].partitions[0];
-        assert_eq!(p.partition, 1);
-        assert_eq!(p.offset, 100);
-        assert_eq!(p.committed_leader_epoch, -1);
-    }
-
-    #[test]
-    fn test_offset_commit_response_v0_decoding_compatibility() {
+    fn test_offset_commit_response_v7_decoding() {
         let mut buf = Vec::new();
         (77i32).encode(&mut buf).unwrap(); // correlation
+        (15i32).encode(&mut buf).unwrap(); // throttle_time_ms
         (1i32).encode(&mut buf).unwrap(); // topics len
         "topic-a".encode(&mut buf).unwrap();
         (1i32).encode(&mut buf).unwrap(); // partitions len
@@ -724,7 +522,7 @@ mod tests {
 
         let resp = OffsetCommitResponse::decode_new(&mut Cursor::new(buf)).unwrap();
         assert_eq!(resp.header.correlation, 77);
-        assert_eq!(resp.throttle_time_ms, 0);
+        assert_eq!(resp.throttle_time_ms, 15);
         assert_eq!(resp.topic_partitions.len(), 1);
         assert_eq!(resp.topic_partitions[0].partitions[0].partition, 2);
     }
