@@ -6,8 +6,9 @@ This project is a fork of the original kafka-rust project; because it was not we
 
 This project has new features such as:
 
+- KIP-482 flexible wire protocol, KIP-516 Topic IDs, and dynamic per-broker API version negotiation
 - Configurable TLS backend: Rustls (default) or OpenSSL
-- Supports only maintained versions of Kafka
+- Supports modern KRaft-era Apache Kafka (3.1+ wire floor, CI tested on 4.1.2–4.4.0)
 - Rust 2024
 
 ## Documentation
@@ -24,7 +25,7 @@ expect the version number to grow quickly).
 
 ```toml
 [dependencies]
-kafkang = "0.4.0"
+kafkang = "0.5.0"
 ```
 
 To build **kafkang** the usual `cargo build` should suffice. The crate
@@ -42,11 +43,11 @@ TLS support is enabled by default via the `security` feature, which uses `rustls
 ```toml
 # Default: rustls (via `security`)
 [dependencies]
-kafkang = "0.4.0"
+kafkang = "0.5.0"
 
 # OpenSSL only (without compiling rustls)
 [dependencies]
-kafkang = { version = "0.4.0", default-features = false, features = ["snappy", "gzip", "openssl"] }
+kafkang = { version = "0.5.0", default-features = false, features = ["snappy", "gzip", "openssl"] }
 ```
 
 If you need a vendored OpenSSL build, add `openssl = { version = "0.10", features = ["vendored"] }` to your manifest so Cargo enables `openssl/vendored` via feature unification.
@@ -77,6 +78,8 @@ Security note: SASL/PLAIN does not encrypt credentials; combine it with TLS (`Ka
 in production. See `docs/sasl.md`.
 
 ## Supported Kafka versions
+
+`kafkang` 0.5+ speaks KIP-482 flexible protocol versions and negotiates per-broker API versions up to Kafka 4.4 (minimum broker wire floor: **Kafka 3.1+**). See `docs/migration-0.4-to-0.5.md` when upgrading from 0.4.x.
 
 `kafkang` is tested in CI against the following Kafka versions:
 

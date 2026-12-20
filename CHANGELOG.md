@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
 
+## [0.5.0] 2026-12-20
+
+### Added
+
+- **KIP-482 flexible wire protocol & dynamic per-broker API version negotiation**:
+  - Added compact varint/string/bytes/array, UUID, `TAG_BUFFER`, `RequestHeader v2`, and `ResponseHeader v1` wire codec primitives.
+  - Replaced fixed single-version RPC dispatch with per-broker highest-common-version negotiation driven by `ApiVersions` v3–v4 (with KIP-511 `UNSUPPORTED_VERSION` fallback to v3 on the same socket).
+  - Upgraded all client RPCs to flexible versions: `ApiVersions` v3–4, `SaslAuthenticate` v2, `Metadata` v12–13, `FindCoordinator` v4–6, `OffsetCommit` v8–10, `OffsetFetch` v8–10, `ListOffsets` v6–11, `Produce` v9–13, and `Fetch` v12–18 (`SaslHandshake` remains v1).
+- **KIP-516 Topic IDs & metadata enhancements**:
+  - Added `TopicId` (`kafkang::client::TopicId` / `kafkang::client::metadata::TopicId`) with base64url formatting.
+  - Enabled KIP-516 topic IDs in `Fetch` v13–18, `OffsetCommit` v10, `OffsetFetch` v10, and `Produce` v13, with automatic per-request fallback to name-based flexible versions (`Fetch` v12, `OffsetCommit`/`OffsetFetch` v9, `Produce` v12) when a topic ID is unavailable or unsupported by the broker.
+  - Added `Topic::id()`, `Topics::id(&str)`, `Partition::leader_epoch()`, `Broker::rack()`, and `KafkaClient::cluster_id()`.
+  - Guarded metadata updates against stale `leader_epoch` regressions and handled topic delete-and-recreate (`TopicId` changes): `Consumer::poll` refreshes metadata on `KafkaCode::invalidates_metadata()` errors (including `UNKNOWN_TOPIC_ID`) and resets affected partitions using `auto_offset_reset` when configured (or returns `Error::Kafka(KafkaCode::UnknownTopicId)` when disabled).
+- **Expanded Kafka 4.4 error table & helpers**:
+  - Expanded `KafkaCode` to all Apache Kafka 4.4 error codes (`-1..=136`) plus `KafkaCode::Other(i16)` for forward compatibility.
+  - Added `KafkaCode::from_code`, `KafkaCode::code`, `KafkaCode::is_retriable`, `KafkaCode::invalidates_metadata`, and `Error::UnsupportedApiVersion { api_key, broker_min, broker_max }`.
+
+### Breaking Changes
+
+- **Minimum Kafka wire floor is now Kafka 3.1+** (flexible versions only; CI tested against Kafka 4.1.2, 4.2.2, 4.3.2, and 4.4.0).
+- Removed `GroupOffsetStorage::Zookeeper` and legacy KIP-896-deleted protocol paths (pre-v2 `RecordBatch` magic-0 `ProtocolMessage` support). Use `GroupOffsetStorage::Kafka`.
+- Marked `KafkaCode` and `Error` as `#[non_exhaustive]` and replaced `KafkaCode` `#[repr(i16)]` numeric casts with `KafkaCode::code()`.
+- Changed `kafkang::client::fetch::Topic::topic(&self) -> &str` so the returned slice borrows `&self` (backing topic name resolved from `TopicId` on `Fetch` v13+).
+- See `docs/migration-0.4-to-0.5.md` for full upgrade instructions.
+
+
 ## [0.4.0] 2026-12-19
 
 - Allow switching between `rustls` (default, via `security`) and `openssl` TLS backends using Cargo features (`rustls` and `openssl`).
