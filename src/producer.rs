@@ -381,16 +381,53 @@ impl<P: Partitioner> Producer<P> {
             );
             let stale_topics = unique_topics(stale_partitions.iter().map(|(t, _)| t.as_str()));
             self.refresh_topics_metadata(&stale_topics)?;
-            let retry_msgs: Vec<&client::ProduceMessage<'_, '_>> = resolved
+            let mut repartitioned: HashSet<(String, i32)> = HashSet::new();
+            let retry_msgs: Vec<client::ProduceMessage<'_, '_>> = recs
                 .iter()
-                .filter(|m| stale_partitions.contains(&(m.topic.to_owned(), m.partition)))
+                .zip(resolved.iter())
+                .filter(|(_, m)| stale_partitions.contains(&(m.topic.to_owned(), m.partition)))
+                .map(|(r, m)| {
+                    if r.partition < 0
+                        && self
+                            .client
+                            .topics()
+                            .partitions(m.topic)
+                            .is_none_or(|ps| ps.partition(m.partition).is_none())
+                    {
+                        repartitioned.insert((m.topic.to_owned(), m.partition));
+                        let mut re_resolved = client::ProduceMessage {
+                            key: r.key.as_optional_bytes(),
+                            value: r.value.as_optional_bytes(),
+                            topic: r.topic,
+                            partition: r.partition,
+                        };
+                        self.state
+                            .partitioner
+                            .partition(Topics::new(&self.state.partitions), &mut re_resolved);
+                        re_resolved
+                    } else {
+                        client::ProduceMessage {
+                            key: m.key,
+                            value: m.value,
+                            topic: m.topic,
+                            partition: m.partition,
+                        }
+                    }
+                })
                 .collect();
             if !retry_msgs.is_empty() {
                 let retry_confirms = self.client.internal_produce_messages(
                     self.config.required_acks,
                     self.config.ack_timeout,
-                    retry_msgs,
+                    &retry_msgs,
                 )?;
+                if !repartitioned.is_empty() {
+                    for confirm in &mut confirms {
+                        confirm.partition_confirms.retain(|pc| {
+                            !repartitioned.contains(&(confirm.topic.clone(), pc.partition))
+                        });
+                    }
+                }
                 merge_produce_confirms(&mut confirms, retry_confirms);
             }
         }
@@ -1305,5 +1342,139 @@ mod default_partitioner_tests {
         drop(producer);
 
         assert_eq!(server.join().unwrap(), Some(12));
+    }
+
+    #[test]
+    fn producer_send_repartitions_unpinned_record_when_recreated_topic_shrinks_partitions() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::Writer;
+        use crate::error::KafkaCode;
+        use crate::test_support::{
+            encode_api_versions_v4, encode_single_partition_metadata_v13_with_id, read_frame,
+            write_frame,
+        };
+        use crate::utils::TopicId;
+
+        // Deterministic partitioner that picks the last available partition:
+        // round 1 -> partition 1 (which vanishes after recreate), round 2 -> partition 0.
+        #[derive(Clone)]
+        struct LastPartitioner;
+        impl super::Partitioner for LastPartitioner {
+            fn partition(
+                &mut self,
+                topic_partitions: super::Topics<'_>,
+                msg: &mut crate::client::ProduceMessage<'_, '_>,
+            ) {
+                let ps = topic_partitions.partitions.get(msg.topic).unwrap();
+                msg.partition = *ps.available_ids.last().unwrap();
+            }
+        }
+
+        let old_id = TopicId::from_bytes([0x11; 16]);
+        let new_id = TopicId::from_bytes([0x22; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut produce_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        if metadata_calls == 1 {
+                            // Initial metadata: 2 partitions (0 and 1)
+                            let mut buf = Vec::new();
+                            let mut w = Writer::new(&mut buf, true);
+                            w.i32(corr);
+                            w.tags();
+                            w.i32(0);
+                            w.array_len(1).unwrap();
+                            w.i32(1);
+                            w.string("127.0.0.1").unwrap();
+                            w.i32(port);
+                            w.nullable_string(None).unwrap();
+                            w.tags();
+                            w.nullable_string(Some("cluster")).unwrap();
+                            w.i32(1);
+                            w.array_len(1).unwrap();
+                            w.i16(0);
+                            w.nullable_string(Some("t1")).unwrap();
+                            w.uuid(old_id);
+                            w.bool(false);
+                            w.array_len(2).unwrap();
+                            for pid in [0i32, 1i32] {
+                                w.i16(0);
+                                w.i32(pid);
+                                w.i32(1);
+                                w.i32(0);
+                                w.array_len(0).unwrap();
+                                w.array_len(0).unwrap();
+                                w.array_len(0).unwrap();
+                                w.tags();
+                            }
+                            w.i32(0);
+                            w.tags();
+                            w.i16(0);
+                            w.tags();
+                            buf
+                        } else {
+                            // Recreated topic: only partition 0!
+                            encode_single_partition_metadata_v13_with_id(
+                                corr, port, "t1", new_id, 1,
+                            )
+                        }
+                    }
+                    0 => {
+                        produce_calls += 1;
+                        let (tid, pid, err_code) = if produce_calls == 1 {
+                            (old_id, 1, KafkaCode::UnknownTopicId.code())
+                        } else {
+                            (new_id, 0, 0)
+                        };
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.array_len(1).unwrap();
+                        w.uuid(tid);
+                        w.array_len(1).unwrap();
+                        w.i32(pid);
+                        w.i16(err_code);
+                        w.i64(0);
+                        w.i64(-1);
+                        w.i64(0);
+                        w.array_len(0).unwrap();
+                        w.nullable_string(None).unwrap();
+                        w.tags();
+                        w.tags();
+                        w.i32(0);
+                        w.tags();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            (metadata_calls, produce_calls)
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
+            .with_partitioner(LastPartitioner)
+            .create()
+            .unwrap();
+        producer
+            .send(&super::Record::from_value("t1", b"payload".as_slice()))
+            .unwrap();
+        drop(producer);
+
+        assert_eq!(server.join().unwrap(), (2, 2));
     }
 }
