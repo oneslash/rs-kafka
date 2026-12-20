@@ -969,6 +969,11 @@ impl KafkaClient {
 
         let state = &self.state;
 
+        let timeout_ms = self
+            .conn_pool
+            .rw_timeout()
+            .map_or(30_000, |d| i32::try_from(d.as_millis()).unwrap_or(i32::MAX));
+
         // Map topic and partition to the corresponding broker
         let mut reqs: HashMap<&str, protocol::ListOffsetsRequest<'_>> =
             HashMap::with_capacity(n_topics);
@@ -981,7 +986,7 @@ impl KafkaClient {
                 {
                     let entry = reqs
                         .entry(host)
-                        .or_insert_with(protocol::ListOffsetsRequest::new);
+                        .or_insert_with(|| protocol::ListOffsetsRequest::new(timeout_ms));
                     entry.add(topic, id, time);
                 }
             }
