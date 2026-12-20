@@ -1,6 +1,6 @@
 use crate::codecs::Writer;
 use crate::error::{self, Error, Result};
-use crate::utils::PartitionOffset;
+use crate::utils::{PartitionOffset, TopicId};
 
 use super::zreader::Reader;
 use super::{API_KEY_GROUP_COORDINATOR, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH, Request};
@@ -102,6 +102,7 @@ pub struct OffsetFetchRequest<'b, 'c> {
 #[derive(Debug)]
 pub struct TopicPartitionOffsetFetchRequest<'a> {
     pub topic: &'a str,
+    pub topic_id: Option<TopicId>,
     pub partitions: Vec<PartitionOffsetFetchRequest>,
 }
 
@@ -118,23 +119,31 @@ impl<'b, 'c> OffsetFetchRequest<'b, 'c> {
         }
     }
 
-    pub fn add(&mut self, topic: &'c str, partition: i32) {
+    pub fn add(&mut self, topic: &'c str, topic_id: Option<TopicId>, partition: i32) {
         for tp in &mut self.topic_partitions {
             if tp.topic == topic {
                 tp.add(partition);
                 return;
             }
         }
-        let mut tp = TopicPartitionOffsetFetchRequest::new(topic);
+        let mut tp = TopicPartitionOffsetFetchRequest::new(topic, topic_id);
         tp.add(partition);
         self.topic_partitions.push(tp);
+    }
+
+    fn topic_name_for_id(&self, topic_id: TopicId) -> Option<&str> {
+        self.topic_partitions
+            .iter()
+            .find(|tp| tp.topic_id == Some(topic_id))
+            .map(|tp| tp.topic)
     }
 }
 
 impl<'a> TopicPartitionOffsetFetchRequest<'a> {
-    pub fn new(topic: &'a str) -> TopicPartitionOffsetFetchRequest<'a> {
+    pub fn new(topic: &'a str, topic_id: Option<TopicId>) -> TopicPartitionOffsetFetchRequest<'a> {
         TopicPartitionOffsetFetchRequest {
             topic,
+            topic_id,
             partitions: vec![],
         }
     }
@@ -154,10 +163,22 @@ impl PartitionOffsetFetchRequest {
 impl Request for OffsetFetchRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_OFFSET_FETCH;
     const MIN_VERSION: i16 = 8;
-    const MAX_VERSION: i16 = 9;
+    const MAX_VERSION: i16 = 10;
     const FIRST_FLEXIBLE: i16 = 6;
 
     type Response = OffsetFetchResponse;
+
+    fn max_version(&self) -> i16 {
+        if self
+            .topic_partitions
+            .iter()
+            .all(|tp| tp.topic_id.is_some_and(|id| !id.is_zero()))
+        {
+            Self::MAX_VERSION
+        } else {
+            9
+        }
+    }
 
     fn encode_body(&self, version: i16, w: &mut Writer<'_>) -> Result<()> {
         // Groups array with a single group entry.
@@ -168,7 +189,15 @@ impl Request for OffsetFetchRequest<'_, '_> {
             w.i32(-1); // MemberEpoch
         }
         w.array(&self.topic_partitions, |w, tp| {
-            w.string(tp.topic)?;
+            if version >= 10 {
+                let topic_id = tp
+                    .topic_id
+                    .filter(|id| !id.is_zero())
+                    .ok_or(Error::CodecError)?;
+                w.uuid(topic_id);
+            } else {
+                w.string(tp.topic)?;
+            }
             w.array(&tp.partitions, |w, p| {
                 w.i32(p.partition);
                 Ok(())
@@ -182,14 +211,25 @@ impl Request for OffsetFetchRequest<'_, '_> {
         Ok(())
     }
 
-    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+    fn decode(&self, version: i16, frame: Vec<u8>) -> Result<Self::Response> {
         let mut r = Reader::new(&frame, true);
         let correlation = r.response_header(true)?;
         let throttle_time_ms = r.i32()?;
         let groups = r.array(|r| {
             let group_id = r.string()?.to_owned();
             let topics = r.array(|r| {
-                let topic = r.string()?.to_owned();
+                let topic = if version >= 10 {
+                    let topic_id = r.uuid()?;
+                    if group_id == self.group {
+                        self.topic_name_for_id(topic_id)
+                            .ok_or(Error::CodecError)?
+                            .to_owned()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    r.string()?.to_owned()
+                };
                 let partitions = r.array(|r| {
                     let partition = r.i32()?;
                     let offset = r.i64()?;
@@ -287,6 +327,7 @@ pub struct OffsetCommitRequest<'a, 'b> {
 #[derive(Debug)]
 pub struct TopicPartitionOffsetCommitRequest<'a> {
     pub topic: &'a str,
+    pub topic_id: Option<TopicId>,
     pub partitions: Vec<PartitionOffsetCommitRequest<'a>>,
 }
 
@@ -309,23 +350,38 @@ impl<'b> OffsetCommitRequest<'_, 'b> {
         }
     }
 
-    pub fn add(&mut self, topic: &'b str, partition: i32, offset: i64, metadata: &'b str) {
+    pub fn add(
+        &mut self,
+        topic: &'b str,
+        topic_id: Option<TopicId>,
+        partition: i32,
+        offset: i64,
+        metadata: &'b str,
+    ) {
         for tp in &mut self.topic_partitions {
             if tp.topic == topic {
                 tp.add(partition, offset, metadata);
                 return;
             }
         }
-        let mut tp = TopicPartitionOffsetCommitRequest::new(topic);
+        let mut tp = TopicPartitionOffsetCommitRequest::new(topic, topic_id);
         tp.add(partition, offset, metadata);
         self.topic_partitions.push(tp);
+    }
+
+    fn topic_name_for_id(&self, topic_id: TopicId) -> Option<&str> {
+        self.topic_partitions
+            .iter()
+            .find(|tp| tp.topic_id == Some(topic_id))
+            .map(|tp| tp.topic)
     }
 }
 
 impl<'a> TopicPartitionOffsetCommitRequest<'a> {
-    pub fn new(topic: &'a str) -> TopicPartitionOffsetCommitRequest<'a> {
+    pub fn new(topic: &'a str, topic_id: Option<TopicId>) -> TopicPartitionOffsetCommitRequest<'a> {
         TopicPartitionOffsetCommitRequest {
             topic,
+            topic_id,
             partitions: vec![],
         }
     }
@@ -351,18 +407,38 @@ impl<'a> PartitionOffsetCommitRequest<'a> {
 impl Request for OffsetCommitRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_OFFSET_COMMIT;
     const MIN_VERSION: i16 = 8;
-    const MAX_VERSION: i16 = 9;
+    const MAX_VERSION: i16 = 10;
     const FIRST_FLEXIBLE: i16 = 8;
 
     type Response = OffsetCommitResponse;
 
-    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+    fn max_version(&self) -> i16 {
+        if self
+            .topic_partitions
+            .iter()
+            .all(|tp| tp.topic_id.is_some_and(|id| !id.is_zero()))
+        {
+            Self::MAX_VERSION
+        } else {
+            9
+        }
+    }
+
+    fn encode_body(&self, version: i16, w: &mut Writer<'_>) -> Result<()> {
         w.string(self.group)?;
         w.i32(self.generation_id_or_member_epoch);
         w.string(self.member_id)?;
         w.nullable_string(self.group_instance_id)?;
         w.array(&self.topic_partitions, |w, tp| {
-            w.string(tp.topic)?;
+            if version >= 10 {
+                let topic_id = tp
+                    .topic_id
+                    .filter(|id| !id.is_zero())
+                    .ok_or(Error::CodecError)?;
+                w.uuid(topic_id);
+            } else {
+                w.string(tp.topic)?;
+            }
             w.array(&tp.partitions, |w, p| {
                 w.i32(p.partition);
                 w.i64(p.offset);
@@ -378,12 +454,19 @@ impl Request for OffsetCommitRequest<'_, '_> {
         Ok(())
     }
 
-    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+    fn decode(&self, version: i16, frame: Vec<u8>) -> Result<Self::Response> {
         let mut r = Reader::new(&frame, true);
         let correlation = r.response_header(true)?;
         let throttle_time_ms = r.i32()?;
         let topic_partitions = r.array(|r| {
-            let topic = r.string()?.to_owned();
+            let topic = if version >= 10 {
+                let topic_id = r.uuid()?;
+                self.topic_name_for_id(topic_id)
+                    .ok_or(Error::CodecError)?
+                    .to_owned()
+            } else {
+                r.string()?.to_owned()
+            };
             let partitions = r.array(|r| {
                 let partition = r.i32()?;
                 let error = r.i16()?;
@@ -437,6 +520,7 @@ mod tests {
     use crate::codecs::Writer;
     use crate::error::{Error, KafkaCode};
     use crate::protocol::{Request, encode_request};
+    use crate::utils::TopicId;
 
     use super::{GroupCoordinatorRequest, OffsetCommitRequest, OffsetFetchRequest};
 
@@ -504,7 +588,8 @@ mod tests {
     #[test]
     fn test_offset_commit_request_v8_v9_encoding_and_decoding() {
         let mut req = OffsetCommitRequest::new("group-a");
-        req.add("topic-a", 1, 100, "m");
+        req.add("topic-a", None, 1, 100, "m");
+        assert_eq!(req.max_version(), 9);
 
         let frame = encode_request(&req, 9, 42, "client-a").unwrap();
         let mut expected = Vec::new();
@@ -554,7 +639,8 @@ mod tests {
     #[test]
     fn test_offset_fetch_request_v8_vs_v9_encoding() {
         let mut req = OffsetFetchRequest::new("group-a");
-        req.add("topic-a", 1);
+        req.add("topic-a", None, 1);
+        assert_eq!(req.max_version(), 9);
 
         let frame_v8 = encode_request(&req, 8, 10, "c").unwrap();
         let mut expected_v8 = Vec::new();
@@ -638,5 +724,110 @@ mod tests {
             .decode(9, buf)
             .unwrap_err();
         assert!(matches!(err, Error::CodecError));
+    }
+
+    #[test]
+    fn test_offset_commit_and_fetch_v10_topic_id_roundtrip() {
+        let tid = TopicId::from_bytes([0x5a; 16]);
+
+        // OffsetCommit v10
+        let mut commit_req = OffsetCommitRequest::new("group-a");
+        commit_req.add("topic-a", Some(tid), 1, 100, "m");
+        assert_eq!(commit_req.max_version(), 10);
+
+        let frame = encode_request(&commit_req, 10, 42, "c").unwrap();
+        let mut expected = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected, true);
+            w.request_header(8, 10, 42, "c").unwrap();
+            w.string("group-a").unwrap();
+            w.i32(-1);
+            w.string("").unwrap();
+            w.nullable_string(None).unwrap();
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.i64(100);
+            w.i32(-1);
+            w.nullable_string(Some("m")).unwrap();
+            w.tags();
+            w.tags();
+            w.tags();
+        }
+        assert_eq!(&frame[4..], expected.as_slice());
+
+        let mut commit_resp = Vec::new();
+        {
+            let mut w = Writer::new(&mut commit_resp, true);
+            w.i32(42);
+            w.tags();
+            w.i32(0);
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.i16(0);
+            w.tags();
+            w.tags();
+            w.tags();
+        }
+        let decoded_commit = commit_req.decode(10, commit_resp).unwrap();
+        assert_eq!(decoded_commit.topic_partitions[0].topic, "topic-a");
+        assert_eq!(
+            decoded_commit.topic_partitions[0].partitions[0].partition,
+            1
+        );
+
+        // OffsetFetch v10
+        let mut fetch_req = OffsetFetchRequest::new("group-a");
+        fetch_req.add("topic-a", Some(tid), 1);
+        assert_eq!(fetch_req.max_version(), 10);
+
+        let fetch_frame = encode_request(&fetch_req, 10, 43, "c").unwrap();
+        let mut expected_fetch = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_fetch, true);
+            w.request_header(9, 10, 43, "c").unwrap();
+            w.array_len(1).unwrap();
+            w.string("group-a").unwrap();
+            w.nullable_string(None).unwrap();
+            w.i32(-1);
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.tags();
+            w.tags();
+            w.bool(false);
+            w.tags();
+        }
+        assert_eq!(&fetch_frame[4..], expected_fetch.as_slice());
+
+        let mut fetch_resp = Vec::new();
+        {
+            let mut w = Writer::new(&mut fetch_resp, true);
+            w.i32(43);
+            w.tags();
+            w.i32(0);
+            w.array_len(1).unwrap();
+            w.string("group-a").unwrap();
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.i64(250);
+            w.i32(2);
+            w.nullable_string(None).unwrap();
+            w.i16(0);
+            w.tags();
+            w.tags();
+            w.i16(0);
+            w.tags();
+            w.tags();
+        }
+        let decoded_fetch = fetch_req.decode(10, fetch_resp).unwrap();
+        assert_eq!(decoded_fetch.topic_partitions[0].topic, "topic-a");
+        assert_eq!(decoded_fetch.topic_partitions[0].partitions[0].offset, 250);
     }
 }
