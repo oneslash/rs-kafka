@@ -51,7 +51,6 @@ rustls = [
 openssl = ["dep:openssl", "dep:rustls-pki-types"]
 chrono = []
 producer_timestamp = []
-nightly = []
 integration_tests = ["snappy", "gzip", "lz4", "zstd"]
 
 [package.metadata.docs.rs]

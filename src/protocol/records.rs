@@ -621,6 +621,48 @@ pub(crate) fn decode_uncompressed_record_set(
     .messages)
 }
 
+/// Decodes a record header key as UTF-8, borrowing zero-copy when valid and
+/// lossily replacing invalid UTF-8 sequences (matching Apache Kafka's Java
+/// client) while charging any owned string allocation against
+/// `remaining_header_bytes` using exact fallible reservation.
+fn decode_header_key_limited<'a>(
+    raw: &'a [u8],
+    remaining_header_bytes: &mut usize,
+    limit: usize,
+) -> Result<Cow<'a, str>> {
+    if let Ok(valid) = std::str::from_utf8(raw) {
+        return Ok(Cow::Borrowed(valid));
+    }
+
+    let mut exact_len: usize = 0;
+    for chunk in raw.utf8_chunks() {
+        exact_len = exact_len
+            .checked_add(chunk.valid().len())
+            .ok_or(Error::DecompressionLimitExceeded { limit })?;
+        if !chunk.invalid().is_empty() {
+            exact_len = exact_len
+                .checked_add('\u{FFFD}'.len_utf8())
+                .ok_or(Error::DecompressionLimitExceeded { limit })?;
+        }
+    }
+    if exact_len > *remaining_header_bytes {
+        return Err(Error::DecompressionLimitExceeded { limit });
+    }
+    *remaining_header_bytes -= exact_len;
+
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(exact_len)
+        .map_err(|_| Error::DecompressionLimitExceeded { limit })?;
+    for chunk in raw.utf8_chunks() {
+        owned.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            owned.push('\u{FFFD}');
+        }
+    }
+    Ok(Cow::Owned(owned))
+}
+
 pub(crate) fn decode_uncompressed_record_set_with_next_offset(
     record_set: &[u8],
     req_offset: i64,
@@ -870,7 +912,11 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                         return Err(Error::UnexpectedEOF);
                     }
                     rec_r.set_position(key_end as u64);
-                    let header_key = String::from_utf8_lossy(&rec[key_start..key_end]);
+                    let header_key = decode_header_key_limited(
+                        &rec[key_start..key_end],
+                        &mut remaining_header_bytes,
+                        max_decompressed_bytes,
+                    )?;
 
                     let header_val_len = read_varint_i32(&mut rec_r)?;
                     let header_val = if header_val_len < 0 {
@@ -1956,15 +2002,15 @@ mod tests {
     fn test_decode_enforces_header_materialization_budget_and_skips_filtered_offsets() {
         // 30,000 empty-key/null-value headers occupy only ~60 KiB on the wire
         // (2 bytes each: 0x00 key_len, 0x01 zigzag(-1) value_len), but would
-        // materialize ~1.44 MiB of `Header` structs on 64-bit platforms.
-        let header_count = 30_000i32;
+        // materialize 30,000 `Header` structs in memory.
+        let header_count = 30_000usize;
         let mut body = Vec::new();
         body.push(0);
         write_varlong_i64(0, &mut body);
         write_varint_i32(0, &mut body);
         write_varint_i32(-1, &mut body);
         write_varint_i32(-1, &mut body);
-        write_varint_i32(header_count, &mut body);
+        write_varint_i32(i32::try_from(header_count).unwrap(), &mut body);
         for _ in 0..header_count {
             write_varint_i32(0, &mut body);
             write_varint_i32(-1, &mut body);
@@ -1972,17 +2018,92 @@ mod tests {
         let rec = encode_raw_record(&body);
         let batch = wrap_raw_record_batch(0, 1_000, 1_000, 1, &rec);
 
-        // With a 1 MiB budget, materializing this kept record is rejected before allocation.
-        let limit = 1024 * 1024;
+        // Derive the threshold from `size_of::<Header>()` so the test is portable
+        // across 32-bit and 64-bit targets.
+        let exact_bytes = header_count * std::mem::size_of::<Header<'_>>();
+        let too_small = exact_bytes - 1;
         assert!(matches!(
-            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, limit),
-            Err(Error::DecompressionLimitExceeded { limit: 1_048_576 })
+            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, too_small),
+            Err(Error::DecompressionLimitExceeded { limit }) if limit == too_small
         ));
 
+        // Exact budget succeeds.
+        let decoded =
+            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, exact_bytes).unwrap();
+        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages[0].headers.len(), header_count);
+
         // When req_offset filters out offset 0, headers are validated on the wire
-        // without materializing them, so the tiny budget succeeds.
+        // without materializing them, so a tiny budget succeeds.
         let decoded = decode_uncompressed_record_set_with_next_offset(&batch, 1, true, 64).unwrap();
         assert!(decoded.messages.is_empty());
         assert_eq!(decoded.next_offset, 1);
+    }
+
+    #[test]
+    fn test_decode_charges_invalid_utf8_header_keys_against_budget_and_skips_filtered_offsets() {
+        // One 4,096-byte invalid UTF-8 key expands to 4,096 * 3 = 12,288 UTF-8 bytes
+        // of U+FFFD replacement characters plus one `Header` struct.
+        let invalid_key = vec![0xffu8; 4096];
+        let mut body = Vec::new();
+        body.push(0);
+        write_varlong_i64(0, &mut body);
+        write_varint_i32(0, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(1, &mut body);
+        write_varint_i32(i32::try_from(invalid_key.len()).unwrap(), &mut body);
+        body.extend_from_slice(&invalid_key);
+        write_varint_i32(-1, &mut body);
+        let rec = encode_raw_record(&body);
+        let batch = wrap_raw_record_batch(0, 1_000, 1_000, 1, &rec);
+
+        // Under an 8 KiB budget, the 12,288-byte lossy string is rejected before allocation.
+        assert!(matches!(
+            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, 8 * 1024),
+            Err(Error::DecompressionLimitExceeded { limit: 8192 })
+        ));
+
+        // Exact budget (1 Header struct + 12,288 UTF-8 bytes) succeeds without over-allocation;
+        // 1 byte less fails.
+        let single_cost = std::mem::size_of::<Header<'_>>() + 4096 * 3;
+        assert!(matches!(
+            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, single_cost - 1),
+            Err(Error::DecompressionLimitExceeded { limit }) if limit == single_cost - 1
+        ));
+        let decoded =
+            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, single_cost).unwrap();
+        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages[0].headers[0].key.len(), 4096 * 3);
+
+        // Cumulative across two records: budget enough for 1 record fails on the 2nd.
+        let mut body2 = Vec::new();
+        body2.push(0);
+        write_varlong_i64(0, &mut body2);
+        write_varint_i32(1, &mut body2);
+        write_varint_i32(-1, &mut body2);
+        write_varint_i32(-1, &mut body2);
+        write_varint_i32(1, &mut body2);
+        write_varint_i32(i32::try_from(invalid_key.len()).unwrap(), &mut body2);
+        body2.extend_from_slice(&invalid_key);
+        write_varint_i32(-1, &mut body2);
+        let mut two_recs = rec;
+        two_recs.extend_from_slice(&encode_raw_record(&body2));
+        let two_batch = wrap_raw_record_batch(0, 1_000, 1_000, 2, &two_recs);
+
+        let two_cost = single_cost * 2;
+        assert!(matches!(
+            decode_uncompressed_record_set_with_next_offset(&two_batch, 0, true, two_cost - 1),
+            Err(Error::DecompressionLimitExceeded { limit }) if limit == two_cost - 1
+        ));
+
+        // When req_offset=1 skips record 0, only record 1's invalid UTF-8 key is charged,
+        // so `single_cost` suffices.
+        let filtered =
+            decode_uncompressed_record_set_with_next_offset(&two_batch, 1, true, single_cost)
+                .unwrap();
+        assert_eq!(filtered.messages.len(), 1);
+        assert_eq!(filtered.messages[0].offset, 1);
+        assert_eq!(filtered.messages[0].headers[0].key.len(), 4096 * 3);
     }
 }

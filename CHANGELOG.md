@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Changed
 
-- Removed the `rust-version` MSRV pin from `Cargo.toml` and switched CI/release workflows to `stable` on Rust 2024 edition; modernized the codebase to Rust 2024 idioms (`let`-chains, `as_chunks`, `io::Error::other`, `rustls` `builder_with_provider`, explicit `tracing` imports, removing legacy `extern crate`, `lazy_static`, and `unsafe { buf.set_len(0) }`).
+- Removed the `rust-version` MSRV pin, unused `build.rs`, and unused `nightly` feature from `Cargo.toml`, and switched CI/release workflows to `stable` on Rust 2024 edition; modernized the codebase to Rust 2024 idioms (`let`-chains, `as_chunks`, `utf8_chunks`, `io::Error::other`, `rustls` `builder_with_provider`, explicit `tracing` imports, removing legacy `extern crate`, `lazy_static`, and `unsafe { buf.set_len(0) }`).
 - Enforced batch-level trailing-byte validation after the declared `records_count` in `RecordBatch` decoding (matching Apache Kafka's `DefaultRecordBatch`).
 - Deprecated the legacy `producer_timestamp` API (`ProducerTimestamp`, `KafkaClient::set_producer_timestamp`, `KafkaClient::producer_timestamp`, `producer::Builder::with_timestamp`); outgoing v2 batches are always encoded as `CreateTime` so brokers never reject batches with `InvalidTimestamp` on `LogAppendTime` topics.
 - Derived `Copy`, `Clone` on `ProduceMessage`, `Clone` on `fetch::Message`, and `PartialEq`, `Eq` on `Compression`.

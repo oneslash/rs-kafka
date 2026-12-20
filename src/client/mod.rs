@@ -679,13 +679,21 @@ impl KafkaClient {
         self.config.fetch_crc_validation
     }
 
-    /// Sets the maximum number of bytes this client will allow a
-    /// fetched compressed payload to expand to after decompression.
+    /// Sets the per-partition client-side expansion limit (in bytes) enforced
+    /// when decoding fetched record batches.
     ///
-    /// This is a client-side safety limit applied after the broker
-    /// has already returned the compressed bytes. It does not affect
-    /// Kafka fetch request sizing; see
-    /// `KafkaClient::set_fetch_max_bytes_per_partition` for that.
+    /// This limit is enforced independently per fetched partition against:
+    /// 1. Cumulative decompressed bytes across compressed record batches in the
+    ///    partition response (note that `libzstd` additionally maintains its own
+    ///    default `2^27`-byte / 128 MiB decoder window cap).
+    /// 2. Cumulative materialized record header memory (`Header` structs plus
+    ///    any owned lossy-UTF-8 header keys) across kept records in both
+    ///    compressed and uncompressed batches.
+    ///
+    /// Exceeding either limit returns [`Error::DecompressionLimitExceeded`].
+    /// This is a client-side safety limit applied after the broker has returned
+    /// the partition bytes; it does not affect Kafka fetch request sizing (see
+    /// [`KafkaClient::set_fetch_max_bytes_per_partition`] for that).
     #[inline]
     pub fn set_max_decompressed_bytes(&mut self, max_decompressed_bytes: usize) {
         self.config.max_decompressed_bytes = max_decompressed_bytes;

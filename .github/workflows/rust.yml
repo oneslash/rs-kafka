@@ -330,7 +330,7 @@ jobs:
               --formatter-property print.headers=true \
               --formatter-property print.key=true)"
             echo "$OUT"
-            MATCHES="$(printf '%s\n' "$OUT" | grep -cE $'^LogAppendTime:[0-9]+\tmode:log-append\tk\tv$')"
+            MATCHES="$(printf '%s\n' "$OUT" | grep -cE $'^LogAppendTime:[0-9]+\tmode:log-append\tk\tv$' || true)"
             if [[ "$MATCHES" -ne 5 ]]; then
               echo >&2 "Expected 5 cross-client messages matching LogAppendTime + header + kv, got $MATCHES"
               exit 1
