@@ -2,52 +2,92 @@
 
 ## Project Status
 
-This project is a fork of the original kafka-rust project; because it was not well maintained and still in alpha, I forked it and created **kafkang**, now hosted at https://github.com/oneslash/rs-kafka.
+**kafkang** is an actively maintained fork of the original `kafka-rust` crate, modernized for current Rust and Apache Kafka 3.x–4.x clusters, hosted at https://github.com/oneslash/rs-kafka.
 
-This project has new features such as:
+Key capabilities:
 
-- KIP-482 flexible wire protocol, KIP-516 Topic IDs, and dynamic per-broker API version negotiation
-- Configurable TLS backend: Rustls (default) or OpenSSL
-- Supports modern Apache Kafka (3.1+ wire floor, CI tested on 4.1.2–4.4.0)
-- Rust 2024
+- **Modern Kafka wire protocol:** KIP-482 flexible encodings, KIP-516 Topic IDs, dynamic per-broker `ApiVersions` (v3–v4) negotiation, topic delete-and-recreate recovery, and the full Apache Kafka 4.4 error table.
+- **Full compression codec support (all enabled by default):** `NONE`, `GZIP`, `SNAPPY` (Xerial), `LZ4`, and `ZSTD`, with configurable per-partition decompression size limits to protect consumers against decompression bombs.
+- **Complete RecordBatch v2 data-plane interoperability:**
+  - Record headers (KIP-82) on produce and consume, preserving wire order, duplicate keys, and `null` vs empty values.
+  - Per-record timestamps on produce and consume (`CreateTime` and broker-assigned `LogAppendTime`), plus `ListOffsets` timestamp queries (`FetchOffset::ByTime`).
+  - Explicit `Option<&[u8]>` keys and values on consumed messages, cleanly distinguishing Kafka `null` tombstones from empty (`&[]`) payloads.
+- **Flexible TLS & SASL security:** `rustls` by default (no OpenSSL build requirement) or `openssl` via Cargo features, with custom CA bundles, mTLS, hostname verification, and `SASL/PLAIN` authentication.
+- **Modern Apache Kafka support:** Kafka 3.1+ wire floor, tested in CI against Apache Kafka **4.1.2, 4.2.2, 4.3.2, and 4.4.0** (KRaft mode).
+- **Modern Rust ecosystem:** Rust 2024 edition (MSRV **1.85.0**), `thiserror` error handling, and `tracing` diagnostics.
 
 ## Documentation
 
-- This library is primarily documented through examples in its [API documentation](https://docs.rs/kafkang/).
-- Documentation about Kafka itself can be found at [its project home page](http://kafka.apache.org/).
+- API reference and usage examples are published on [docs.rs](https://docs.rs/kafkang/).
+- Upgrade notes for recent breaking releases are in [`docs/`](docs/).
+- Documentation about Apache Kafka itself is available at [kafka.apache.org](https://kafka.apache.org/).
 
 ## Installation
 
-This crate works with Cargo and is on
-[crates.io](https://crates.io/crates/kafkang). The API is currently
-under active development although we do follow semantic versioning (but
-expect the version number to grow quickly).
+Add `kafkang` to your `Cargo.toml` (published on [crates.io](https://crates.io/crates/kafkang)):
 
 ```toml
 [dependencies]
 kafkang = "0.5.0"
 ```
 
-To build **kafkang** the usual `cargo build` should suffice. The crate
-supports various features which can be turned off at compile time.
-See kafkang's `Cargo.toml` and [cargo's documentation](http://doc.crates.io/manifest.html#the-features-section).
+### Cargo Features
 
-## Rust version
+| Feature | Default | Description |
+| --- | :---: | --- |
+| `gzip` | Yes | GZIP compression and decompression (`flate2`) |
+| `snappy` | Yes | Snappy (Xerial) compression and decompression (`snap`) |
+| `lz4` | Yes | LZ4 frame compression and decompression (`lz4_flex`) |
+| `zstd` | Yes | Zstandard compression and decompression (`zstd`) |
+| `security` | Yes | Alias for `rustls` TLS support |
+| `rustls` | via `security` | Pure-Rust TLS backend (`rustls`, native OS roots + `webpki-roots` fallback) |
+| `openssl` | No | OpenSSL TLS backend (`openssl`), additive with `rustls` |
 
-This crate targets the Rust 2024 edition and requires Rust **1.85.0 or newer** (our MSRV). CI is pinned to that toolchain to keep builds reproducible.
+## Rust Version
+
+This crate targets the **Rust 2024** edition and requires **Rust 1.85.0 or newer** (MSRV). CI is pinned to `1.85.0` to keep builds reproducible.
+
+## Compression, Headers, Timestamps & Tombstones
+
+All standard Kafka compression codecs (`Compression::NONE`, `GZIP`, `SNAPPY`, `LZ4`, `ZSTD`) are enabled by default and can be configured on `Producer`, `KafkaClient`, or `Consumer` (decode is automatic based on each batch's attributes).
+
+```rust,no_run
+use std::time::Duration;
+use kafkang::producer::{Compression, Header, Producer, Record, RequiredAcks};
+
+let mut producer = Producer::from_hosts(vec!["localhost:9092".to_owned()])
+    .with_ack_timeout(Duration::from_secs(5))
+    .with_required_acks(RequiredAcks::One)
+    .with_compression(Compression::ZSTD)
+    .create()
+    .unwrap();
+
+// Record with key, value, custom CreateTime timestamp, and headers
+let record = Record::from_key_value("my-topic", "user-42", b"payload".as_slice())
+    .with_timestamp(1_700_000_000_000)
+    .with_header(Header::new("content-type", b"application/octet-stream".as_slice()))
+    .with_header(Header::null("optional-trace"));
+producer.send(&record).unwrap();
+
+// Keyed compaction tombstone (Kafka null value, distinct from empty &[])
+let tombstone = Record::from_key_value("my-topic", "user-42", None::<&[u8]>);
+producer.send(&tombstone).unwrap();
+```
+
+On the consume side, `fetch::Message` exposes `offset`, `key: Option<&[u8]>`, `value: Option<&[u8]>`, `timestamp: i64`, `timestamp_type: TimestampType` (`CreateTime` or `LogAppendTime`), and `headers: Vec<Header<'_>>`.
 
 ## TLS (SSL)
 
 TLS support is enabled by default via the `security` feature, which uses `rustls` (no OpenSSL dependency in default builds). You can switch between `rustls` and `openssl` using Cargo features while keeping the same client code:
 
 ```toml
-# Default: rustls (via `security`)
+# Default: rustls (via `security`) + all compression codecs
 [dependencies]
 kafkang = "0.5.0"
 
 # OpenSSL only (without compiling rustls)
 [dependencies]
-kafkang = { version = "0.5.0", default-features = false, features = ["snappy", "gzip", "openssl"] }
+kafkang = { version = "0.5.0", default-features = false, features = ["snappy", "gzip", "lz4", "zstd", "openssl"] }
 ```
 
 If you need a vendored OpenSSL build, add `openssl = { version = "0.10", features = ["vendored"] }` to your manifest so Cargo enables `openssl/vendored` via feature unification.
@@ -60,13 +100,13 @@ At a high level:
 - **Root store differences**:
   - `rustls` loads native OS root CAs (`rustls-native-certs`) and falls back to `webpki-roots` if none are available.
   - `openssl` uses OpenSSL's default verify paths (`OPENSSLDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and does not read the macOS Keychain or Windows Certificate Store automatically (`with_webpki_roots_fallback` applies only to `rustls`).
-- Migration guide for older OpenSSL-based code: `docs/migration-openssl-to-rustls.md`.
+- Migration guide for older OpenSSL-based code: [`docs/migration-openssl-to-rustls.md`](docs/migration-openssl-to-rustls.md).
 
-## SASL authentication
+## SASL Authentication
 
 SASL authentication is configured per broker connection via `KafkaClient::set_sasl_config(..)`.
 
-```rust
+```rust,no_run
 use kafkang::client::{KafkaClient, SaslConfig};
 
 let mut client = KafkaClient::new(vec!["localhost:9096".to_owned()]);
@@ -74,98 +114,49 @@ client.set_sasl_config(Some(SaslConfig::plain("kafkang", "kafkang-secret")));
 client.load_metadata_all().unwrap();
 ```
 
-Security note: SASL/PLAIN does not encrypt credentials; combine it with TLS (`KafkaClient::new_secure`)
-in production. See `docs/sasl.md`.
+Security note: SASL/PLAIN does not encrypt credentials; combine it with TLS (`KafkaClient::new_secure`) in production. See [`docs/sasl.md`](docs/sasl.md).
 
-## Supported Kafka versions
+## Supported Kafka Versions
 
-`kafkang` 0.5+ speaks KIP-482 flexible protocol versions and negotiates per-broker API versions up to Kafka 4.4 (minimum broker wire floor: **Kafka 3.1+**). See `docs/migration-0.4-to-0.5.md` when upgrading from 0.4.x.
+`kafkang` 0.5+ speaks KIP-482 flexible protocol versions and negotiates per-broker API versions up to Kafka 4.4 (minimum broker wire floor: **Kafka 3.1+**). See [`docs/migration-0.4-to-0.5.md`](docs/migration-0.4-to-0.5.md) when upgrading from 0.4.x.
 
-`kafkang` is tested in CI against the following Kafka versions:
+`kafkang` is tested in CI against the following Apache Kafka releases:
 
-- 4.4.0
+- 4.4.0 (full matrix: `NONE`, `GZIP`, `SNAPPY`, `LZ4`, `ZSTD`, TLS via `rustls` & `openssl`, `SASL/PLAIN`)
 - 4.3.2
 - 4.2.2
 - 4.1.2
 
-## Examples
+## API Overview
 
-As mentioned, the [cargo generated documentation](https://docs.rs/kafkang/) contains some examples.
-Further, standalone, compilable example programs are provided in the
-[examples directory of the repository](https://github.com/oneslash/rs-kafka/tree/master/examples).
+### Consumer (`kafkang::consumer`)
 
-## Consumer
+Higher-level consumer API providing partition offset tracking, configurable `FetchOffset` fallbacks, automatic topic delete-and-recreate handling, and Kafka-backed consumer group offset commits (`GroupOffsetStorage::Kafka`).
 
-This is a higher-level consumer API for Kafka and is provided by the
-module `kafkang::consumer`. It provides convenient offset management
-support on behalf of a specified group. This is the API a client
-application of this library wants to use for receiving messages from
-Kafka.
+### Producer (`kafkang::producer`)
 
-## Producer
+Higher-level synchronous producer API supporting single and batched sends (`send` / `send_all`), pluggable `Partitioner`s (defaulting to Murmur2/hash partitioning), headers, per-record timestamps, compression, and automatic metadata refresh and retry on stale leader or `TopicId` errors.
 
-This is a higher-level producer API for Kafka and is provided by the
-module `kafkang::producer`. It provides convenient automatic partition
-assignment capabilities through partitioners. This is the API a
-client application of this library wants to use for sending messages
-to Kafka.
+### KafkaClient (`kafkang::client`)
 
-## KafkaClient
+Mid-level client providing direct control over:
 
-`KafkaClient` in the `kafkang::client` module is the central point of
-this API. However, this is a mid-level abstraction for Kafka rather
-suitable for building higher-level APIs. Applications typically want
-to use the already mentioned `Consumer` and `Producer`.
-Nevertheless, the main features or `KafkaClient` are:
+- Loading cluster and topic metadata (including `TopicId`, `cluster_id`, broker `rack`, and `leader_epoch`)
+- Listing and fetching partition offsets (`Earliest`, `Latest`, `ByTime`)
+- Producing and fetching message batches
+- Committing and fetching consumer group offsets
 
-- Loading metadata
-- Fetching topic offsets
-- Sending messages
-- Fetching messages
-- Committing a consumer group's offsets
-- Fetching a consumer group's offsets
+### Examples
 
-## Bugs / Features / Contributing
+Standalone, compilable example programs are provided in the [`examples/`](examples/) directory (`example-produce`, `example-consume`, `example-fetch`, `console-producer`, `console-consumer`).
 
-There's still a lot of room for improvement on `kafkang`.
-Not everything works right at the moment, and testing coverage could be better.
-**Use it in production at your own risk.** Have a look at the
-[issue tracker](https://github.com/oneslash/rs-kafka/issues) and feel free
-to contribute by reporting new problems or contributing to existing
-ones. Any constructive feedback is warmly welcome!
+## Testing & Contributing
 
-As usually with open source, don't hesitate to fork the repo and
-submit a pull request if you see something to be changed. We'll be
-happy to see `kafkang` improving over time.
+Issues and pull requests are welcome at https://github.com/oneslash/rs-kafka.
 
-### Integration tests
+To run the local integration test suite against containerized Apache Kafka releases, see [`tests/run-all-tests`](tests/run-all-tests) (requires Docker and `docker compose`).
 
-When working locally, the integration tests require that you must have
-Docker (1.10.0+) and docker-compose (1.6.0+) installed and run the tests via the
-included `run-all-tests` script in the `tests` directory. See the `run-all-tests`
-script itself for details on its usage.
+## Alternative / Related Projects
 
-## Creating a topic
-
-Note unless otherwise explicitly stated in the documentation, this
-library will ignore requests to topics which it doesn't know about.
-In particular it will not try to retrieve messages from
-non-existing/unknown topics. (This behavior is very likely to change
-in future version of this library.)
-
-Given a local Kafka server installation you can create topics with the
-following command (where `kafka-topics.sh` is part of the Kafka
-distribution):
-
-```
-kafka-topics.sh --topic my-topic --create --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
-```
-
-See also [Kafka's quickstart guide](https://kafka.apache.org/documentation.html#quickstart)
-for more information.
-
-## Alternative/Related projects
-
-- [rust-rdkafka](https://github.com/fede1024/rust-rdkafka) is an emerging alternative Kafka client library for Rust based on
-  `librdkafka`. rust-rdkafka provides a safe Rust interface to librdkafka.
-- [kafka-rust](https://github.com/kafka-rust/kafka-rust) - This fork’s repository (original code based on kafka-rust).
+- [rust-rdkafka](https://github.com/fede1024/rust-rdkafka) — Rust bindings to `librdkafka`.
+- [kafka-rust](https://github.com/kafka-rust/kafka-rust) — Original upstream project this fork is based on.
