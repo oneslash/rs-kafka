@@ -51,7 +51,7 @@ Both `KafkaCode` and `Error` are now `#[non_exhaustive]`, and `KafkaCode` includ
 - Add a wildcard arm (`_ => ...`) to any `match` over `KafkaCode` or `Error`.
 - Replace `kafka_code as i16` with `kafka_code.code()`.
 - Compare numeric/future error codes via `.code()` rather than matching `KafkaCode::Other(n)`: a future minor release that names code `n` will decode it into the new named variant instead of `Other(n)`, and `KafkaCode::Other(3) != KafkaCode::UnknownTopicOrPartition`.
-- Use `KafkaCode::from_code(i16)` (or `KafkaCode::from_protocol(i16)`), `KafkaCode::is_retriable()`, and `KafkaCode::invalidates_metadata()` instead of custom match tables.
+- Use `KafkaCode::from_code(i16)`, `KafkaCode::is_retriable()`, and `KafkaCode::invalidates_metadata()` instead of custom match tables.
 
 ```rust
 match err {

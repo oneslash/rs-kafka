@@ -1,6 +1,6 @@
 # Migrating TLS from OpenSSL to rustls
 
-This crate’s TLS support (`feature = "security"`) used to be implemented exclusively with OpenSSL (`openssl` / `openssl-sys`) and exposed `openssl::ssl::SslConnector` directly. It now uses `rustls` by default through a backend-agnostic `TlsConnector` API. If you still want to use OpenSSL as the TLS backend, you can opt in with `default-features = false, features = ["snappy", "gzip", "openssl"]` while using the same `TlsConnector` API shown below.
+This crate’s TLS support (`feature = "security"`) used to be implemented exclusively with OpenSSL (`openssl` / `openssl-sys`) and exposed `openssl::ssl::SslConnector` directly. It now uses `rustls` by default through a backend-agnostic `TlsConnector` API. If you still want to use OpenSSL as the TLS backend, you can opt in with `default-features = false, features = ["snappy", "gzip", "lz4", "zstd", "openssl"]` while using the same `TlsConnector` API shown below.
 
 This guide shows how to migrate existing OpenSSL-based client setup code to the new rustls-based API while keeping the rest of your Kafka usage the same.
 
@@ -25,12 +25,12 @@ If you only depended on OpenSSL for this crate’s TLS support, you can remove i
 You generally do not need to change crate features, because `security` remains enabled by default:
 
     [dependencies]
-    kafkang = "0.1.0"
+    kafkang = "0.6.0"
 
 If you previously disabled default features, ensure `security` is enabled if you want TLS:
 
     [dependencies]
-    kafkang = { version = "0.1.0", default-features = false, features = ["security"] }
+    kafkang = { version = "0.6.0", default-features = false, features = ["security"] }
 
 
 ## Code migration

@@ -42,17 +42,32 @@ fn test_producer_send_all() {
         Record::from_value(TEST_TOPIC_NAME, "bar".as_bytes()),
     ];
     let confirms = producer.send_all(records).unwrap();
+    assert_eq!(
+        confirms.len(),
+        1,
+        "expected exactly one topic confirm for {TEST_TOPIC_NAME}"
+    );
 
+    let mut confirmed_partitions = 0usize;
     for confirm in confirms {
         assert_eq!(TEST_TOPIC_NAME.to_owned(), confirm.topic);
+        assert!(
+            !confirm.partition_confirms.is_empty(),
+            "expected at least one partition confirm"
+        );
 
         for partition_confirm in confirm.partition_confirms {
+            confirmed_partitions += 1;
             assert!(
                 partition_confirm.offset.is_ok(),
                 "should have sent successfully."
             );
         }
     }
+    assert!(
+        confirmed_partitions >= 1,
+        "expected confirmed partitions for sent records"
+    );
 }
 
 /// calling send_all for a non-existent topic should fail

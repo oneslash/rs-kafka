@@ -86,7 +86,7 @@ fn test_mtls_missing_client_cert_fails() {
         return;
     }
 
-    let hosts = vec![LOCAL_KAFKA_BOOTSTRAP_HOST_TLS.to_owned()];
+    let hosts = vec![bootstrap_host().to_owned()];
     let connector = tls_connector_builder()
         .add_ca_certs_pem_file(ca_cert_path())
         .unwrap()

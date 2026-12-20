@@ -201,21 +201,19 @@ fn test_list_offsets_by_time_on_dedicated_topic() {
         .unwrap()
         .offset;
     let prev_max_ts = if latest > 0 {
-        client
+        let resps = client
             .fetch_messages(&[FetchPartition::new(TEST_TOPIC_NAME_BYTIME, 0, latest - 1)])
-            .ok()
-            .into_iter()
-            .flatten()
-            .flat_map(|r| {
-                r.topics()
+            .unwrap();
+        resps
+            .iter()
+            .flat_map(|r| r.topics().iter())
+            .flat_map(|t| t.partitions().iter())
+            .flat_map(|p| {
+                p.data()
+                    .unwrap()
+                    .messages()
                     .iter()
-                    .flat_map(|t| {
-                        t.partitions()
-                            .iter()
-                            .filter_map(|p| p.data().ok())
-                            .flat_map(|d| d.messages().iter().map(|m| m.timestamp))
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|m| m.timestamp)
                     .collect::<Vec<_>>()
             })
             .max()
@@ -224,8 +222,8 @@ fn test_list_offsets_by_time_on_dedicated_topic() {
     };
 
     let floor = now_millis() - 60_000;
-    let t1 = prev_max_ts.map_or(floor, |prev| (prev + 2_000).max(floor));
-    let t2 = t1 + 2_000;
+    let t1 = prev_max_ts.map_or(floor, |prev| (prev + 10).max(floor));
+    let t2 = t1 + 10;
 
     let c1 = client
         .produce_messages(

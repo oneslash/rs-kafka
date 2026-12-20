@@ -45,14 +45,14 @@ jobs:
 
       - name: Clippy
         run: |
-          cargo clippy --all-targets --all-features
-          cargo clippy --all-targets
-          cargo clippy --all-targets --no-default-features --features openssl
-          cargo clippy --all-targets --no-default-features
-          cargo clippy --all-targets --no-default-features --features lz4
-          cargo clippy --all-targets --no-default-features --features zstd
-          cargo clippy --all-targets --no-default-features --features integration_tests
-          cargo clippy --all-targets --no-default-features --features integration_tests,openssl
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --no-default-features --features openssl -- -D warnings
+          cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets --no-default-features --features lz4 -- -D warnings
+          cargo clippy --all-targets --no-default-features --features zstd -- -D warnings
+          cargo clippy --all-targets --no-default-features --features integration_tests -- -D warnings
+          cargo clippy --all-targets --no-default-features --features integration_tests,openssl -- -D warnings
 
       - name: Unit tests
         run: |
@@ -182,9 +182,9 @@ jobs:
           node.id=1
           controller.quorum.voters=1@127.0.0.1:9093
           controller.listener.names=CONTROLLER
-          listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SSL:SSL,SASL:SASL_PLAINTEXT
-          listeners=PLAINTEXT://127.0.0.1:9092,SSL://127.0.0.1:9094,SASL://127.0.0.1:9096,CONTROLLER://127.0.0.1:9093
-          advertised.listeners=PLAINTEXT://127.0.0.1:9092,SSL://localhost:9094,SASL://localhost:9096
+          listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SSL:SSL,MTLS:SSL,SASL:SASL_PLAINTEXT
+          listeners=PLAINTEXT://127.0.0.1:9092,SSL://127.0.0.1:9094,MTLS://127.0.0.1:9095,SASL://127.0.0.1:9096,CONTROLLER://127.0.0.1:9093
+          advertised.listeners=PLAINTEXT://127.0.0.1:9092,SSL://localhost:9094,MTLS://localhost:9095,SASL://localhost:9096
           inter.broker.listener.name=PLAINTEXT
 
           log.dirs=$BROKER_DATA_DIR
@@ -202,6 +202,7 @@ jobs:
           ssl.truststore.password=$TLS_PASS
           ssl.truststore.type=PKCS12
           ssl.client.auth=none
+          listener.name.mtls.ssl.client.auth=required
 
           num.network.threads=2
           num.io.threads=2
@@ -339,6 +340,8 @@ jobs:
 
             run_suite NONE tls rustls
             run_suite NONE tls openssl
+            run_suite NONE mtls rustls
+            run_suite NONE mtls openssl
             run_suite NONE sasl_plaintext
           fi
 

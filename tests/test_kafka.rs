@@ -21,6 +21,8 @@ mod integration {
     pub const LOCAL_KAFKA_BOOTSTRAP_HOST_TLS: &str = "localhost:9094";
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     pub const LOCAL_KAFKA_BOOTSTRAP_HOST_TLS_IP: &str = "127.0.0.1:9094";
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    pub const LOCAL_KAFKA_BOOTSTRAP_HOST_MTLS: &str = "localhost:9095";
     pub const LOCAL_KAFKA_BOOTSTRAP_HOST_SASL_PLAINTEXT: &str = "localhost:9096";
 
     pub const TEST_TOPIC_NAME: &str = "kafka-rust-test";
@@ -56,7 +58,9 @@ mod integration {
         match secure_mode().as_str() {
             "" => LOCAL_KAFKA_BOOTSTRAP_HOST_PLAINTEXT,
             #[cfg(any(feature = "rustls", feature = "openssl"))]
-            "tls" | "mtls" => LOCAL_KAFKA_BOOTSTRAP_HOST_TLS,
+            "tls" => LOCAL_KAFKA_BOOTSTRAP_HOST_TLS,
+            #[cfg(any(feature = "rustls", feature = "openssl"))]
+            "mtls" => LOCAL_KAFKA_BOOTSTRAP_HOST_MTLS,
             "sasl_plaintext" => LOCAL_KAFKA_BOOTSTRAP_HOST_SASL_PLAINTEXT,
             other => panic!("Unsupported KAFKA_CLIENT_SECURE={other:?}"),
         }
