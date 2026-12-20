@@ -166,7 +166,39 @@ impl Consumer {
         let mut reset_offsets = false;
 
         loop {
+            self.reconcile_topic_ids();
+
             let retry_tp = self.state.retry_partitions.pop_front();
+
+            let pending_recreated = self.pending_reset_partitions();
+            if !pending_recreated.is_empty() {
+                if let Some(tp) = retry_tp {
+                    self.state.retry_partitions.push_front(tp);
+                }
+                let Some(reset_offset) = self.config.auto_offset_reset else {
+                    return Err(Error::Kafka(KafkaCode::UnknownTopicId));
+                };
+                if self.has_missing_leader_for(&pending_recreated) {
+                    if !refreshed_metadata {
+                        refreshed_metadata = true;
+                        debug!("poll: refreshing metadata before resetting recreated partition(s)");
+                        self.refresh_assigned_metadata()?;
+                        continue;
+                    }
+                    return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+                }
+                if !reset_offsets {
+                    reset_offsets = true;
+                    debug!(
+                        "poll: resetting {} recreated partition(s) using {:?}",
+                        pending_recreated.len(),
+                        reset_offset
+                    );
+                    self.reset_partition_offsets(&pending_recreated, reset_offset)?;
+                    continue;
+                }
+                return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+            }
 
             if self.has_missing_leader(retry_tp.as_ref()) {
                 if let Some(tp) = retry_tp {
@@ -263,55 +295,73 @@ impl Consumer {
         }
     }
 
-    fn refresh_assigned_metadata(&mut self) -> Result<()> {
-        let topics_before: Vec<(String, Option<crate::utils::TopicId>)> = {
-            let md_topics = self.client.topics();
-            self.state
-                .assignments
-                .as_slice()
-                .iter()
-                .map(|a| {
-                    let name = a.topic();
-                    (name.to_owned(), md_topics.id(name))
-                })
-                .collect()
-        };
-        let topic_names: Vec<String> = topics_before.iter().map(|(t, _)| t.clone()).collect();
-        self.client.load_metadata_no_auto_create(&topic_names)?;
+    fn has_missing_leader_for(&self, tps: &[TopicPartition]) -> bool {
+        let topics = self.client.topics();
+        tps.iter().any(|tp| {
+            let topic = self.state.topic_name(tp.topic_ref);
+            !topics
+                .partitions(topic)
+                .and_then(|ps| ps.partition(tp.partition))
+                .is_some_and(|p| p.is_available())
+        })
+    }
 
-        let mut recreated_tps = Vec::new();
-        {
-            let md_topics = self.client.topics();
-            for (name, old_id) in &topics_before {
-                let new_id = md_topics.id(name);
-                if let (Some(old_id), Some(new_id)) = (*old_id, new_id) {
-                    if old_id != new_id {
-                        warn!(
-                            "refresh_assigned_metadata: topic '{}' recreated ({} -> {})",
-                            name, old_id, new_id
-                        );
-                        if let Some(topic_ref) = self.state.assignments.topic_ref(name) {
-                            for tp in self.state.fetch_offsets.keys() {
-                                if tp.topic_ref == topic_ref {
-                                    recreated_tps.push(TopicPartition {
-                                        topic_ref,
-                                        partition: tp.partition,
-                                    });
-                                }
-                            }
+    fn pending_reset_partitions(&self) -> Vec<TopicPartition> {
+        self.state
+            .fetch_offsets
+            .iter()
+            .filter(|(_, fs)| fs.needs_reset)
+            .map(|(tp, _)| TopicPartition {
+                topic_ref: tp.topic_ref,
+                partition: tp.partition,
+            })
+            .collect()
+    }
+
+    fn reconcile_topic_ids(&mut self) {
+        let md_topics = self.client.topics();
+        for a in self.state.assignments.as_slice() {
+            let name = a.topic();
+            let Some(topic_ref) = self.state.assignments.topic_ref(name) else {
+                continue;
+            };
+            let Some(current_id) = md_topics.id(name) else {
+                // Keep the last known TopicId intact while the topic is absent
+                // (e.g. deleted) so a later recreation with a new TopicId is
+                // still detected.
+                continue;
+            };
+            match self.state.known_topic_ids.get(&topic_ref).copied() {
+                Some(old_id) if old_id != current_id => {
+                    warn!(
+                        "consumer: topic '{}' recreated ({} -> {}), marking partitions for offset reset",
+                        name, old_id, current_id
+                    );
+                    self.state.known_topic_ids.insert(topic_ref, current_id);
+                    for (tp, fs) in &mut self.state.fetch_offsets {
+                        if tp.topic_ref == topic_ref {
+                            fs.needs_reset = true;
                         }
                     }
                 }
+                None => {
+                    self.state.known_topic_ids.insert(topic_ref, current_id);
+                }
+                Some(_) => {}
             }
         }
+    }
 
-        if !recreated_tps.is_empty() {
-            if let Some(reset_offset) = self.config.auto_offset_reset {
-                self.reset_partition_offsets(&recreated_tps, reset_offset)?;
-            } else {
-                return Err(Error::Kafka(KafkaCode::UnknownTopicId));
-            }
-        }
+    fn refresh_assigned_metadata(&mut self) -> Result<()> {
+        let topics: Vec<String> = self
+            .state
+            .assignments
+            .as_slice()
+            .iter()
+            .map(|a| a.topic().to_owned())
+            .collect();
+        self.client.load_metadata_no_auto_create(&topics)?;
+        self.reconcile_topic_ids();
         Ok(())
     }
 
@@ -332,6 +382,7 @@ impl Consumer {
         let mut latest_cache = None;
         let default_max_bytes = self.client.fetch_max_bytes_per_partition();
 
+        let mut resolved = Vec::with_capacity(tps.len());
         for tp in tps {
             let topic = self.state.topic_name(tp.topic_ref);
             let Some(&raw_offset) = offsets.get(topic).and_then(|ps| ps.get(&tp.partition)) else {
@@ -357,10 +408,16 @@ impl Consumer {
             } else {
                 raw_offset
             };
+            resolved.push((tp, new_offset));
+        }
 
+        // Apply all resolved resets atomically so a partial ListOffsets failure
+        // leaves `needs_reset` intact for retry on the next poll.
+        for (tp, new_offset) in resolved {
             if let Some(fetch_state) = self.state.fetch_offsets.get_mut(tp) {
                 fetch_state.offset = new_offset;
                 fetch_state.max_bytes = default_max_bytes;
+                fetch_state.needs_reset = false;
             }
             // Clear stale consumed_offsets so lower offsets after a backward
             // reset (e.g. topic recreation/truncation) can be consumed and
@@ -434,6 +491,7 @@ impl Consumer {
                         let fs = e.get_mut();
                         fs.offset = offset;
                         fs.max_bytes = self.client.fetch_max_bytes_per_partition();
+                        fs.needs_reset = false;
                         Ok(())
                     }
                     Entry::Vacant(_) => Err(Error::TopicPartitionError {
@@ -1047,6 +1105,7 @@ mod tests {
                 state::FetchState {
                     offset: INITIAL_FETCH_OFFSET,
                     max_bytes: 1024,
+                    needs_reset: false,
                 },
             );
         }
@@ -1056,6 +1115,7 @@ mod tests {
             fetch_offsets,
             retry_partitions: VecDeque::new(),
             consumed_offsets: HashMap::with_hasher(state::PartitionHasher::default()),
+            known_topic_ids: HashMap::new(),
         };
         let config = config::Config {
             group: String::new(),
@@ -1533,6 +1593,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut metadata_calls = 0usize;
+            let mut fetch_calls = 0usize;
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
@@ -1543,11 +1604,23 @@ mod tests {
                         encode_single_partition_metadata_v13_with_id(corr, port, TOPIC, tid, 1)
                     }
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 10),
-                    1 => encode_fetch_response_v18(
-                        corr,
-                        old_id,
-                        &[(0, KafkaCode::UnknownTopicId.code(), 0, &[])],
-                    ),
+                    1 => {
+                        fetch_calls += 1;
+                        if fetch_calls == 1 {
+                            encode_fetch_response_v18(
+                                corr,
+                                old_id,
+                                &[(0, KafkaCode::UnknownTopicId.code(), 0, &[])],
+                            )
+                        } else {
+                            let batch = encode_record_batch(
+                                &[(None, Some(b"after-seek".as_slice()))],
+                                Compression::NONE,
+                            )
+                            .unwrap();
+                            encode_fetch_response_v18(corr, new_id, &[(0, 0, 1, &batch)])
+                        }
+                    }
                     _ => panic!("unexpected api_key"),
                 };
                 write_frame(&mut stream, &resp);
@@ -1563,11 +1636,284 @@ mod tests {
             .unwrap();
 
         let err = consumer.poll().unwrap_err();
+        assert!(matches!(err, Error::Kafka(KafkaCode::UnknownTopicId)));
+
+        // A second poll without `seek` must continue returning UnknownTopicId
+        // rather than silently fetching the recreated topic from the old offset.
+        let err2 = consumer.poll().unwrap_err();
+        assert!(matches!(err2, Error::Kafka(KafkaCode::UnknownTopicId)));
+
+        // Calling `seek` explicitly acknowledges the new topic and clears the
+        // sticky reset state.
+        consumer.seek(TOPIC, 0, 0).unwrap();
+        let mss = consumer.poll().unwrap();
+        let fetched: Vec<_> = mss
+            .iter()
+            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .collect();
         drop(consumer);
         let metadata_calls = server.join().unwrap();
 
         assert_eq!(metadata_calls, 2);
-        assert!(matches!(err, Error::Kafka(KafkaCode::UnknownTopicId)));
+        assert_eq!(fetched, vec![(0, b"after-seek".to_vec())]);
+    }
+
+    #[test]
+    fn poll_resets_offsets_when_delete_is_observed_before_recreate() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::test_support::{
+            encode_api_versions_v4, encode_list_offsets_v10,
+            encode_single_partition_metadata_v13_with_id, read_frame, write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let old_id = TopicId::from_bytes([0x11; 16]);
+        let new_id = TopicId::from_bytes([0x22; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut fetch_calls = 0usize;
+            let mut second_fetch_offset = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        if metadata_calls == 1 {
+                            encode_single_partition_metadata_v13_with_id(
+                                corr, port, TOPIC, old_id, 1,
+                            )
+                        } else if metadata_calls == 2 {
+                            // Topic deleted: Metadata returns UnknownTopicOrPartition
+                            let mut buf = Vec::new();
+                            let mut w = Writer::new(&mut buf, true);
+                            w.i32(corr);
+                            w.tags();
+                            w.i32(0);
+                            w.array_len(1).unwrap();
+                            w.i32(1);
+                            w.string("127.0.0.1").unwrap();
+                            w.i32(port);
+                            w.nullable_string(None).unwrap();
+                            w.tags();
+                            w.nullable_string(Some("cluster")).unwrap();
+                            w.i32(1);
+                            w.array_len(1).unwrap();
+                            w.i16(KafkaCode::UnknownTopicOrPartition.code());
+                            w.nullable_string(Some(TOPIC)).unwrap();
+                            w.uuid(TopicId::ZERO);
+                            w.bool(false);
+                            w.array_len(0).unwrap();
+                            w.i32(0);
+                            w.tags();
+                            w.i16(0);
+                            w.tags();
+                            buf
+                        } else {
+                            // Topic recreated with a brand new TopicId
+                            encode_single_partition_metadata_v13_with_id(
+                                corr, port, TOPIC, new_id, 1,
+                            )
+                        }
+                    }
+                    2 => {
+                        let off = if metadata_calls == 1 { 50 } else { 0 };
+                        encode_list_offsets_v10(corr, TOPIC, 0, off)
+                    }
+                    1 => {
+                        fetch_calls += 1;
+                        if fetch_calls == 1 {
+                            encode_fetch_response_v18(
+                                corr,
+                                old_id,
+                                &[(0, KafkaCode::UnknownTopicId.code(), 0, &[])],
+                            )
+                        } else {
+                            // Verify Fetch uses new_id and reset offset 0 (not old offset 50).
+                            let pos = req
+                                .body
+                                .windows(16)
+                                .position(|w| w == new_id.as_bytes())
+                                .expect("new TopicId in Fetch v18");
+                            // After TopicId(16): partitions_len(1) + pid(4) + epoch(4) + offset(8)
+                            let off_start = pos + 16 + 1 + 4 + 4;
+                            second_fetch_offset = Some(i64::from_be_bytes(
+                                req.body[off_start..off_start + 8].try_into().unwrap(),
+                            ));
+                            let batch = encode_record_batch(
+                                &[(None, Some(b"recreated-after-delete".as_slice()))],
+                                Compression::NONE,
+                            )
+                            .unwrap();
+                            encode_fetch_response_v18(corr, new_id, &[(0, 0, 1, &batch)])
+                        }
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            (metadata_calls, fetch_calls, second_fetch_offset)
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        consumer.consume_message(TOPIC, 0, 49).unwrap();
+
+        // Poll 1 observes deletion (`UnknownTopicOrPartition` removes topic from ClientState).
+        assert!(consumer.poll().is_err());
+
+        // Poll 2 observes recreation (`None -> Some(new_id)` vs consumer's sticky `old_id`)
+        // and MUST reset offset to 0 instead of reusing offset 50.
+        let mss = consumer.poll().unwrap();
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
+        let fetched: Vec<_> = mss
+            .iter()
+            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .collect();
+        drop(consumer);
+        let (metadata_calls, fetch_calls, second_fetch_offset) = server.join().unwrap();
+
+        assert_eq!(metadata_calls, 3);
+        assert_eq!(fetch_calls, 2);
+        assert_eq!(second_fetch_offset, Some(0));
+        assert_eq!(fetched, vec![(0, b"recreated-after-delete".to_vec())]);
+    }
+
+    #[test]
+    fn poll_retries_recreation_reset_after_transient_list_offsets_failure() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::test_support::{
+            encode_api_versions_v4, encode_list_offsets_v10,
+            encode_single_partition_metadata_v13_with_id, read_frame, write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let old_id = TopicId::from_bytes([0x11; 16]);
+        let new_id = TopicId::from_bytes([0x22; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut list_offsets_calls = 0usize;
+            let mut fetch_calls = 0usize;
+            let mut second_fetch_offset = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        let tid = if metadata_calls == 1 { old_id } else { new_id };
+                        encode_single_partition_metadata_v13_with_id(corr, port, TOPIC, tid, 1)
+                    }
+                    2 => {
+                        list_offsets_calls += 1;
+                        if list_offsets_calls == 1 {
+                            encode_list_offsets_v10(corr, TOPIC, 0, 50)
+                        } else if list_offsets_calls == 2 {
+                            // First reset attempt fails with LeaderNotAvailable on fresh topic
+                            let mut buf = Vec::new();
+                            let mut w = Writer::new(&mut buf, true);
+                            w.i32(corr);
+                            w.tags();
+                            w.i32(0);
+                            w.array_len(1).unwrap();
+                            w.string(TOPIC).unwrap();
+                            w.array_len(1).unwrap();
+                            w.i32(0);
+                            w.i16(KafkaCode::LeaderNotAvailable.code());
+                            w.i64(-1);
+                            w.i64(-1);
+                            w.i32(-1);
+                            w.tags();
+                            w.tags();
+                            w.tags();
+                            buf
+                        } else {
+                            encode_list_offsets_v10(corr, TOPIC, 0, 0)
+                        }
+                    }
+                    1 => {
+                        fetch_calls += 1;
+                        if fetch_calls == 1 {
+                            encode_fetch_response_v18(
+                                corr,
+                                old_id,
+                                &[(0, KafkaCode::UnknownTopicId.code(), 0, &[])],
+                            )
+                        } else {
+                            let pos = req
+                                .body
+                                .windows(16)
+                                .position(|w| w == new_id.as_bytes())
+                                .expect("new TopicId in Fetch v18");
+                            let off_start = pos + 16 + 1 + 4 + 4;
+                            second_fetch_offset = Some(i64::from_be_bytes(
+                                req.body[off_start..off_start + 8].try_into().unwrap(),
+                            ));
+                            let batch = encode_record_batch(
+                                &[(None, Some(b"reset-retried".as_slice()))],
+                                Compression::NONE,
+                            )
+                            .unwrap();
+                            encode_fetch_response_v18(corr, new_id, &[(0, 0, 1, &batch)])
+                        }
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            (list_offsets_calls, fetch_calls, second_fetch_offset)
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        consumer.consume_message(TOPIC, 0, 49).unwrap();
+
+        // Poll 1 detects recreation, attempts reset, hits transient LeaderNotAvailable.
+        let err = consumer.poll().unwrap_err();
+        assert!(matches!(
+            err,
+            Error::TopicPartitionError {
+                error_code: KafkaCode::LeaderNotAvailable,
+                ..
+            }
+        ));
+
+        // Poll 2 MUST retry the offset reset before fetching (never reuse offset 50).
+        let mss = consumer.poll().unwrap();
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
+        let fetched: Vec<_> = mss
+            .iter()
+            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .collect();
+        drop(consumer);
+        let (list_offsets_calls, fetch_calls, second_fetch_offset) = server.join().unwrap();
+
+        assert_eq!(list_offsets_calls, 3);
+        assert_eq!(fetch_calls, 2);
+        assert_eq!(second_fetch_offset, Some(0));
+        assert_eq!(fetched, vec![(0, b"reset-retried".to_vec())]);
     }
 
     #[test]
