@@ -2077,7 +2077,7 @@ mod tests {
                             w.tags();
                             buf
                         }
-                        other => panic!("unexpected api_key {other}"),
+                        _ => panic!("unexpected api_key"),
                     };
                     write_frame(&mut stream, &resp);
                 }
@@ -2188,7 +2188,7 @@ mod tests {
                         w.tags();
                         buf
                     }
-                    other => panic!("unexpected api_key {other}"),
+                    _ => panic!("unexpected api_key"),
                 };
                 write_frame(&mut stream, &resp);
             }
