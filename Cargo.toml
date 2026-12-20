@@ -19,6 +19,7 @@ fnv = "1.0.7"
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash32"] }
 
 flate2 = { version = "1.0", optional = true }
+lz4_flex = { version = "0.14", optional = true }
 openssl = { version = "0.10.72", optional = true }
 rustls = { version = "0.23", optional = true }
 rustls-native-certs = { version = "0.8.2", optional = true }
@@ -36,9 +37,10 @@ lazy_static = "1.5"
 anyhow = "1.0"
 
 [features]
-default = ["snappy", "gzip", "security"]
+default = ["snappy", "gzip", "lz4", "security"]
 snappy = ["snap"]
 gzip = ["flate2"]
+lz4 = ["dep:lz4_flex"]
 security = ["rustls"]
 rustls = [
     "dep:rustls",
@@ -50,7 +52,7 @@ openssl = ["dep:openssl", "dep:rustls-pki-types"]
 chrono = []
 producer_timestamp = []
 nightly = []
-integration_tests = ["snappy", "gzip"]
+integration_tests = ["snappy", "gzip", "lz4"]
 
 [package.metadata.docs.rs]
-features = ["openssl"]
+features = ["openssl", "lz4"]

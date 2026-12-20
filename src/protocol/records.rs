@@ -8,6 +8,8 @@ use super::fetch::Message;
 use crate::compression::Compression;
 #[cfg(feature = "gzip")]
 use crate::compression::gzip;
+#[cfg(feature = "lz4")]
+use crate::compression::lz4;
 #[cfg(feature = "snappy")]
 use crate::compression::snappy;
 use crate::error::{Error, KafkaCode, Result};
@@ -218,6 +220,8 @@ pub(crate) fn encode_record_batch_with_timestamp_attr(
             Compression::SNAPPY as i16,
             snappy::compress_xerial(&records)?,
         ),
+        #[cfg(feature = "lz4")]
+        Compression::LZ4 => (Compression::LZ4 as i16, lz4::compress(&records)?),
     };
     let attributes = compression_attr | (timestamp_attr & 0x08);
 
@@ -335,7 +339,7 @@ pub(crate) fn record_set_has_compressed_batches(record_set: &[u8]) -> Result<boo
     Ok(false)
 }
 
-#[cfg(all(test, any(feature = "gzip", feature = "snappy")))]
+#[cfg(all(test, any(feature = "gzip", feature = "snappy", feature = "lz4")))]
 pub(crate) fn decompress_record_set(
     record_set: &[u8],
     validate_crc: bool,
@@ -356,7 +360,7 @@ pub(crate) fn decompress_record_set_with_budget(
     max_decompressed_bytes: usize,
     remaining_budget: &mut usize,
 ) -> Result<Vec<u8>> {
-    #[cfg(not(any(feature = "gzip", feature = "snappy")))]
+    #[cfg(not(any(feature = "gzip", feature = "snappy", feature = "lz4")))]
     let _ = (max_decompressed_bytes, remaining_budget);
 
     let mut r = Cursor::new(record_set);
@@ -437,9 +441,9 @@ pub(crate) fn decompress_record_set_with_budget(
             .read_i32::<BigEndian>()
             .map_err(|_| Error::UnexpectedEOF)?; // records_count
 
-        #[cfg(any(feature = "gzip", feature = "snappy"))]
+        #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
         let records_start = br.position() as usize;
-        #[cfg(any(feature = "gzip", feature = "snappy"))]
+        #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
         let records_bytes = &batch_bytes[records_start..];
 
         if validate_crc {
@@ -456,7 +460,7 @@ pub(crate) fn decompress_record_set_with_budget(
             continue;
         }
 
-        #[cfg(any(feature = "gzip", feature = "snappy"))]
+        #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
         {
             let batch_budget = *remaining_budget;
             let map_limit = |err| match err {
@@ -471,6 +475,9 @@ pub(crate) fn decompress_record_set_with_budget(
                     .map_err(map_limit)?,
                 #[cfg(feature = "snappy")]
                 2 => snappy::uncompress_xerial_limited(records_bytes, batch_budget)
+                    .map_err(map_limit)?,
+                #[cfg(feature = "lz4")]
+                3 => lz4::uncompress_limited(Cursor::new(records_bytes), batch_budget)
                     .map_err(map_limit)?,
                 _ => return Err(Error::UnsupportedCompression),
             };
@@ -502,7 +509,7 @@ pub(crate) fn decompress_record_set_with_budget(
             continue;
         }
 
-        #[cfg(not(any(feature = "gzip", feature = "snappy")))]
+        #[cfg(not(any(feature = "gzip", feature = "snappy", feature = "lz4")))]
         return Err(Error::UnsupportedCompression);
     }
 
@@ -749,9 +756,9 @@ mod tests {
         decode_uncompressed_record_set_with_next_offset,
         encode_kv_record_batch as encode_record_batch,
     };
-    #[cfg(any(feature = "gzip", feature = "snappy"))]
+    #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
     use super::{decompress_record_set, record_set_has_compressed_batches};
-    #[cfg(any(feature = "gzip", feature = "snappy"))]
+    #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
     use crate::Error;
     use crate::compression::Compression;
 
@@ -824,7 +831,7 @@ mod tests {
         assert_eq!(msgs[0].value, b"first");
     }
 
-    #[cfg(any(feature = "gzip", feature = "snappy"))]
+    #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
     #[test]
     fn test_has_compressed_batches_tolerates_truncated_trailing_batch() {
         let first =
@@ -1055,12 +1062,111 @@ mod tests {
         assert_eq!(msgs[0].value, b"hello");
     }
 
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_decompress_record_set_tolerates_truncation_lz4() {
+        let first =
+            encode_record_batch(&[(None, Some(b"first".as_slice()))], Compression::LZ4).unwrap();
+        let second =
+            encode_record_batch(&[(None, Some(b"second".as_slice()))], Compression::LZ4).unwrap();
+        let mut full = first;
+        full.extend_from_slice(&second);
+
+        let cut = &full[..full.len() - 3];
+        let decompressed = decompress_record_set(cut, true, usize::MAX).unwrap();
+        let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, b"first");
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_record_batch_roundtrip_lz4() {
+        let batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::LZ4).unwrap();
+        assert!(record_set_has_compressed_batches(&batch).unwrap());
+        let decompressed = decompress_record_set(&batch, true, usize::MAX).unwrap();
+        assert!(!record_set_has_compressed_batches(&decompressed).unwrap());
+        let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, b"hello");
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_record_batch_lz4_respects_max_decompressed_bytes() {
+        let batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::LZ4).unwrap();
+
+        assert!(matches!(
+            decompress_record_set(&batch, true, 1),
+            Err(Error::DecompressionLimitExceeded { limit: 1 })
+        ));
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_record_batch_lz4_ignores_passthrough_batches_in_limit() {
+        let compressed =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::LZ4).unwrap();
+        let uncompressed =
+            encode_record_batch(&[(None, Some(b"world".as_slice()))], Compression::NONE).unwrap();
+        let compressed_only = decompress_record_set(&compressed, true, usize::MAX).unwrap();
+        let limit = (0..=compressed_only.len())
+            .find(|&limit| decompress_record_set(&compressed, true, limit).is_ok())
+            .unwrap();
+        let mut record_set = uncompressed;
+        record_set.extend_from_slice(&compressed);
+
+        let decompressed = decompress_record_set(&record_set, true, limit).unwrap();
+        let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].value, b"world");
+        assert_eq!(msgs[1].value, b"hello");
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_compressed_record_batch_crc_mismatch_lz4() {
+        let mut batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::LZ4).unwrap();
+        batch[17] ^= 0x01;
+
+        assert!(matches!(
+            decompress_record_set(&batch, true, usize::MAX),
+            Err(crate::Error::Kafka(crate::error::KafkaCode::CorruptMessage))
+        ));
+
+        let decompressed = decompress_record_set(&batch, false, usize::MAX).unwrap();
+        let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, b"hello");
+    }
+
+    #[cfg(all(feature = "gzip", feature = "lz4"))]
+    #[test]
+    fn test_decompress_record_set_enforces_budget_across_mixed_codecs() {
+        let payload = vec![b'x'; 200];
+        let b1 =
+            encode_record_batch(&[(None, Some(payload.as_slice()))], Compression::GZIP).unwrap();
+        let b2 =
+            encode_record_batch(&[(None, Some(payload.as_slice()))], Compression::LZ4).unwrap();
+        let mut combined = b1;
+        combined.extend_from_slice(&b2);
+
+        let err = decompress_record_set(&combined, true, 250).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::DecompressionLimitExceeded { limit: 250 }
+        ));
+    }
+
     #[test]
     fn test_record_batch_unknown_compression_returns_unsupported_compression() {
         let mut batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::NONE).unwrap();
-        // Set compression codec bits (0..3) to 4 (ZSTD, unsupported).
-        let attributes = (i16::from_be_bytes(batch[21..23].try_into().unwrap()) & !0x07) | 4;
+        // Set compression codec bits (0..3) to 7 (reserved / unsupported).
+        let attributes = (i16::from_be_bytes(batch[21..23].try_into().unwrap()) & !0x07) | 7;
         batch[21..23].copy_from_slice(&attributes.to_be_bytes());
         let crc = crc32c(&batch[21..]);
         batch[17..21].copy_from_slice(&crc.to_be_bytes());
