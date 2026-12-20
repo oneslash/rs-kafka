@@ -1033,7 +1033,7 @@ mod default_partitioner_tests {
         use std::net::TcpListener;
         use std::thread;
 
-        use crate::codecs::ToByte;
+        use crate::codecs::Writer;
         use crate::error::KafkaCode;
         use crate::test_support::{
             encode_api_versions_v4, encode_single_partition_metadata_v13, read_frame, write_frame,
@@ -1068,18 +1068,23 @@ mod default_partitioner_tests {
                             0
                         };
                         let mut buf = Vec::new();
-                        corr.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap(); // topics
-                        "t1".encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap(); // partitions
-                        (0i32).encode(&mut buf).unwrap(); // partition 0
-                        err_code.encode(&mut buf).unwrap();
-                        (42i64).encode(&mut buf).unwrap(); // base_offset
-                        (-1i64).encode(&mut buf).unwrap(); // log_append_time
-                        (0i64).encode(&mut buf).unwrap(); // log_start_offset
-                        (0i32).encode(&mut buf).unwrap(); // record_errors
-                        (-1i16).encode(&mut buf).unwrap(); // error_message null
-                        (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags(); // ResponseHeader v1
+                        w.array_len(1).unwrap(); // topics
+                        w.string("t1").unwrap();
+                        w.array_len(1).unwrap(); // partitions
+                        w.i32(0); // partition 0
+                        w.i16(err_code);
+                        w.i64(42); // base_offset
+                        w.i64(-1); // log_append_time
+                        w.i64(0); // log_start_offset
+                        w.array_len(0).unwrap(); // record_errors
+                        w.nullable_string(None).unwrap(); // error_message
+                        w.tags(); // partition tags
+                        w.tags(); // topic tags
+                        w.i32(0); // throttle_time_ms
+                        w.tags(); // top-level tags
                         buf
                     }
                     _ => panic!("unexpected api_key"),
@@ -1108,7 +1113,7 @@ mod default_partitioner_tests {
         use std::net::TcpListener;
         use std::thread;
 
-        use crate::codecs::ToByte;
+        use crate::codecs::Writer;
         use crate::error::Error;
         use crate::test_support::{
             encode_api_versions_v4, encode_single_partition_metadata_v13, read_frame, write_frame,
@@ -1127,9 +1132,12 @@ mod default_partitioner_tests {
                     3 => encode_single_partition_metadata_v13(corr, port, "t1", 1),
                     0 => {
                         let mut buf = Vec::new();
-                        corr.encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags(); // ResponseHeader v1
+                        w.array_len(0).unwrap(); // topics
+                        w.i32(0); // throttle_time_ms
+                        w.tags();
                         buf
                     }
                     _ => panic!("unexpected api_key"),

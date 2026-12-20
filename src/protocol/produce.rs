@@ -163,8 +163,8 @@ impl MessageProduceRequest<'_> {
 
 impl Request for ProduceRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_PRODUCE;
-    const MIN_VERSION: i16 = 8;
-    const MAX_VERSION: i16 = 8;
+    const MIN_VERSION: i16 = 9;
+    const MAX_VERSION: i16 = 12;
     const FIRST_FLEXIBLE: i16 = 9;
 
     type Response = ProduceResponse;
@@ -182,14 +182,20 @@ impl Request for ProduceRequest<'_, '_> {
                     #[cfg(feature = "producer_timestamp")]
                     tp.timestamp,
                 )?;
-                w.nullable_bytes(Some(&batch))
-            })
-        })
+                w.nullable_bytes(Some(&batch))?;
+                w.tags();
+                Ok(())
+            })?;
+            w.tags();
+            Ok(())
+        })?;
+        w.tags();
+        Ok(())
     }
 
     fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
-        let mut r = Reader::new(&frame, false);
-        let correlation = r.response_header(false)?;
+        let mut r = Reader::new(&frame, true);
+        let correlation = r.response_header(true)?;
         let topic_partitions = r.array(|r| {
             let topic = r.string()?.to_owned();
             let partitions = r.array(|r| {
@@ -199,15 +205,17 @@ impl Request for ProduceRequest<'_, '_> {
                 let log_append_time = r.i64()?;
                 let log_start_offset = r.i64()?;
                 let record_errors = r.array(|r| {
+                    let batch_index = r.i32()?;
+                    let batch_index_error_message =
+                        r.nullable_string()?.unwrap_or_default().to_owned();
+                    r.skip_tags()?;
                     Ok(RecordError {
-                        batch_index: r.i32()?,
-                        batch_index_error_message: r
-                            .nullable_string()?
-                            .unwrap_or_default()
-                            .to_owned(),
+                        batch_index,
+                        batch_index_error_message,
                     })
                 })?;
                 let error_message = r.nullable_string()?.unwrap_or_default().to_owned();
+                r.skip_tags()?;
                 Ok(PartitionProduceResponse {
                     partition,
                     error,
@@ -218,9 +226,11 @@ impl Request for ProduceRequest<'_, '_> {
                     error_message,
                 })
             })?;
+            r.skip_tags()?;
             Ok(TopicPartitionProduceResponse { topic, partitions })
         })?;
         let throttle_time_ms = r.i32()?;
+        r.skip_tags()?;
         Ok(ProduceResponse {
             correlation,
             topic_partitions,
@@ -309,7 +319,7 @@ mod tests {
     use super::ProduceRequest;
 
     #[test]
-    fn test_produce_request_uses_v8_header() {
+    fn test_produce_request_v9_to_v12_flexible_encoding() {
         let mut req = ProduceRequest::new(
             1,
             1_000,
@@ -319,31 +329,51 @@ mod tests {
         );
         req.add("topic-a", 0, None, Some(b"v"));
 
-        let frame = encode_request(&req, 8, 123, "client-a").unwrap();
+        let frame = encode_request(&req, 12, 123, "client-a").unwrap();
 
-        // api_key=0, api_version=8
-        assert_eq!(&frame[4..8], &[0, 0, 0, 8]);
+        // api_key=0, api_version=12
+        assert_eq!(&frame[4..8], &[0, 0, 0, 12]);
+        // RequestHeader v2 ends with tag byte 0x00, followed by null transactional_id (0x00),
+        // acks (0, 1), timeout (0, 0, 3, 0xe8), compact topics len 1+1=2.
+        let header_len = 2 + 2 + 4 + 2 + "client-a".len() + 1;
+        assert_eq!(
+            &frame[4 + header_len..4 + header_len + 8],
+            &[0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0xe8, 0x02]
+        );
+        // Trailing tags for partition, topic, and top-level
+        assert_eq!(&frame[frame.len() - 3..], &[0x00, 0x00, 0x00]);
     }
 
     #[test]
-    fn test_decode_v8_produce_response_partition_fields() {
+    fn test_decode_v12_produce_response_with_tagged_fields() {
         let mut buf = Vec::new();
         {
-            let mut w = Writer::new(&mut buf, false);
+            let mut w = Writer::new(&mut buf, true);
             w.i32(7); // correlation
-            w.i32(1); // topics
+            w.tags(); // ResponseHeader v1
+            w.array_len(1).unwrap(); // topics
             w.string("topic-a").unwrap();
-            w.i32(1); // partitions
+            w.array_len(1).unwrap(); // partitions
             w.i32(0); // partition
             w.i16(0); // error_code
             w.i64(42); // base_offset
             w.i64(-1); // log_append_time_ms
             w.i64(7); // log_start_offset
-            w.i32(1); // record_errors len
+            w.array_len(1).unwrap(); // record_errors
             w.i32(3); // batch_index
             w.nullable_string(Some("bad record")).unwrap();
+            w.tags(); // record_error tags
             w.nullable_string(Some("global error")).unwrap();
-            w.i32(0); // throttle_time_ms
+            // Include a tagged field (tag 0: CurrentLeader) on partition to verify skip_tags
+            w.uvarint(1); // 1 tagged field
+            w.uvarint(0); // tag 0
+            w.uvarint(9); // len: leader_id(4) + leader_epoch(4) + tags(1)
+            w.i32(1);
+            w.i32(2);
+            w.tags();
+            w.tags(); // topic tags
+            w.i32(5); // throttle_time_ms
+            w.tags(); // top-level tags
         }
 
         let req = ProduceRequest::new(
@@ -353,8 +383,9 @@ mod tests {
             #[cfg(feature = "producer_timestamp")]
             None,
         );
-        let resp = req.decode(8, buf).unwrap();
+        let resp = req.decode(12, buf).unwrap();
         assert_eq!(resp.correlation, 7);
+        assert_eq!(resp.throttle_time_ms, 5);
         assert_eq!(resp.topic_partitions.len(), 1);
         let p = &resp.topic_partitions[0].partitions[0];
         assert_eq!(p.partition, 0);
