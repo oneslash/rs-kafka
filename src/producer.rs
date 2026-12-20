@@ -1054,6 +1054,7 @@ mod default_partitioner_tests {
                         encode_single_partition_metadata_v13(corr, port, "t1", 1)
                     }
                     0 => {
+                        assert_eq!(req.api_version, 13);
                         produce_calls += 1;
                         let err_code = if produce_calls == 1 {
                             KafkaCode::NotLeaderForPartition.code()
@@ -1065,7 +1066,7 @@ mod default_partitioner_tests {
                         w.i32(corr);
                         w.tags(); // ResponseHeader v1
                         w.array_len(1).unwrap(); // topics
-                        w.string("t1").unwrap();
+                        w.uuid(crate::utils::TopicId::from_bytes([1; 16]));
                         w.array_len(1).unwrap(); // partitions
                         w.i32(0); // partition 0
                         w.i16(err_code);
@@ -1149,5 +1150,160 @@ mod default_partitioner_tests {
         server.join().unwrap();
 
         assert!(matches!(err, Error::CodecError));
+    }
+
+    #[test]
+    fn producer_send_refreshes_metadata_and_retries_on_unknown_topic_id() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::Writer;
+        use crate::error::KafkaCode;
+        use crate::test_support::{
+            encode_api_versions_v4, encode_single_partition_metadata_v13_with_id, read_frame,
+            write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let old_id = TopicId::from_bytes([0x11; 16]);
+        let new_id = TopicId::from_bytes([0x22; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut produce_calls = 0usize;
+            let mut saw_new_id = false;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        let tid = if metadata_calls == 1 { old_id } else { new_id };
+                        encode_single_partition_metadata_v13_with_id(corr, port, "t1", tid, 1)
+                    }
+                    0 => {
+                        assert_eq!(req.api_version, 13);
+                        produce_calls += 1;
+                        let (tid, err_code) = if produce_calls == 1 {
+                            assert!(req.body.windows(16).any(|w| w == old_id.as_bytes()));
+                            (old_id, KafkaCode::UnknownTopicId.code())
+                        } else {
+                            saw_new_id = req.body.windows(16).any(|w| w == new_id.as_bytes());
+                            (new_id, 0)
+                        };
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.array_len(1).unwrap();
+                        w.uuid(tid);
+                        w.array_len(1).unwrap();
+                        w.i32(0);
+                        w.i16(err_code);
+                        w.i64(5);
+                        w.i64(-1);
+                        w.i64(0);
+                        w.array_len(0).unwrap();
+                        w.nullable_string(None).unwrap();
+                        w.tags();
+                        w.tags();
+                        w.i32(0);
+                        w.tags();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            (metadata_calls, produce_calls, saw_new_id)
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
+            .create()
+            .unwrap();
+        producer
+            .send(&super::Record::from_value("t1", b"payload".as_slice()))
+            .unwrap();
+        drop(producer);
+
+        let (metadata_calls, produce_calls, saw_new_id) = server.join().unwrap();
+        assert_eq!(metadata_calls, 2);
+        assert_eq!(produce_calls, 2);
+        assert!(saw_new_id);
+    }
+
+    #[test]
+    fn producer_send_caps_to_v12_when_topic_id_is_missing() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::Writer;
+        use crate::test_support::{
+            encode_api_versions_v4, encode_single_partition_metadata_v13_with_id, read_frame,
+            write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut produce_version = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => encode_single_partition_metadata_v13_with_id(
+                        corr,
+                        port,
+                        "t1",
+                        TopicId::ZERO,
+                        1,
+                    ),
+                    0 => {
+                        produce_version = Some(req.api_version);
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.array_len(1).unwrap();
+                        w.string("t1").unwrap();
+                        w.array_len(1).unwrap();
+                        w.i32(0);
+                        w.i16(0);
+                        w.i64(7);
+                        w.i64(-1);
+                        w.i64(0);
+                        w.array_len(0).unwrap();
+                        w.nullable_string(None).unwrap();
+                        w.tags();
+                        w.tags();
+                        w.i32(0);
+                        w.tags();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            produce_version
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
+            .create()
+            .unwrap();
+        producer
+            .send(&super::Record::from_value("t1", b"payload".as_slice()))
+            .unwrap();
+        drop(producer);
+
+        assert_eq!(server.join().unwrap(), Some(12));
     }
 }

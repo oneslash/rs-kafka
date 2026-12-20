@@ -1,7 +1,8 @@
 use crate::codecs::Writer;
 use crate::compression::Compression;
-use crate::error::{KafkaCode, Result};
+use crate::error::{Error, KafkaCode, Result};
 use crate::producer::{ProduceConfirm, ProducePartitionConfirm};
+use crate::utils::TopicId;
 
 use super::records::encode_record_batch;
 #[cfg(feature = "producer_timestamp")]
@@ -22,6 +23,7 @@ pub struct ProduceRequest<'a, 'b> {
 #[derive(Debug)]
 pub struct TopicPartitionProduceRequest<'a> {
     pub topic: &'a str,
+    pub topic_id: Option<TopicId>,
     pub partitions: Vec<PartitionProduceRequest<'a>>,
     pub compression: Compression,
     #[allow(unused)]
@@ -71,6 +73,7 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
     pub fn add(
         &mut self,
         topic: &'b str,
+        topic_id: Option<TopicId>,
         partition: i32,
         key: Option<&'b [u8]>,
         value: Option<&'b [u8]>,
@@ -81,20 +84,30 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
                 return;
             }
         }
-        let mut tp = TopicPartitionProduceRequest::new(topic, self.compression, self.timestamp);
+        let mut tp =
+            TopicPartitionProduceRequest::new(topic, topic_id, self.compression, self.timestamp);
         tp.add(partition, key, value);
         self.topic_partitions.push(tp);
+    }
+
+    fn topic_name_for_id(&self, topic_id: TopicId) -> Option<&str> {
+        self.topic_partitions
+            .iter()
+            .find(|tp| tp.topic_id == Some(topic_id))
+            .map(|tp| tp.topic)
     }
 }
 
 impl<'a> TopicPartitionProduceRequest<'a> {
     pub fn new(
         topic: &'a str,
+        topic_id: Option<TopicId>,
         compression: Compression,
         timestamp: Option<ProducerTimestamp>,
     ) -> TopicPartitionProduceRequest<'a> {
         TopicPartitionProduceRequest {
             topic,
+            topic_id,
             partitions: vec![],
             compression,
             timestamp,
@@ -164,17 +177,37 @@ impl MessageProduceRequest<'_> {
 impl Request for ProduceRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_PRODUCE;
     const MIN_VERSION: i16 = 9;
-    const MAX_VERSION: i16 = 12;
+    const MAX_VERSION: i16 = 13;
     const FIRST_FLEXIBLE: i16 = 9;
 
     type Response = ProduceResponse;
 
-    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+    fn max_version(&self) -> i16 {
+        if self
+            .topic_partitions
+            .iter()
+            .all(|tp| tp.topic_id.is_some_and(|id| !id.is_zero()))
+        {
+            Self::MAX_VERSION
+        } else {
+            12
+        }
+    }
+
+    fn encode_body(&self, version: i16, w: &mut Writer<'_>) -> Result<()> {
         w.nullable_string(self.transactional_id)?;
         w.i16(self.required_acks);
         w.i32(self.timeout);
         w.array(&self.topic_partitions, |w, tp| {
-            w.string(tp.topic)?;
+            if version >= 13 {
+                let topic_id = tp
+                    .topic_id
+                    .filter(|id| !id.is_zero())
+                    .ok_or(Error::CodecError)?;
+                w.uuid(topic_id);
+            } else {
+                w.string(tp.topic)?;
+            }
             w.array(&tp.partitions, |w, p| {
                 w.i32(p.partition);
                 let batch = p.encode_batch(
@@ -193,11 +226,18 @@ impl Request for ProduceRequest<'_, '_> {
         Ok(())
     }
 
-    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+    fn decode(&self, version: i16, frame: Vec<u8>) -> Result<Self::Response> {
         let mut r = Reader::new(&frame, true);
         let correlation = r.response_header(true)?;
         let topic_partitions = r.array(|r| {
-            let topic = r.string()?.to_owned();
+            let topic = if version >= 13 {
+                let topic_id = r.uuid()?;
+                self.topic_name_for_id(topic_id)
+                    .ok_or(Error::CodecError)?
+                    .to_owned()
+            } else {
+                r.string()?.to_owned()
+            };
             let partitions = r.array(|r| {
                 let partition = r.i32()?;
                 let error = r.i16()?;
@@ -314,7 +354,9 @@ impl PartitionProduceResponse {
 mod tests {
     use crate::codecs::Writer;
     use crate::compression::Compression;
+    use crate::error::Error;
     use crate::protocol::{Request, encode_request};
+    use crate::utils::TopicId;
 
     use super::ProduceRequest;
 
@@ -327,7 +369,8 @@ mod tests {
             #[cfg(feature = "producer_timestamp")]
             None,
         );
-        req.add("topic-a", 0, None, Some(b"v"));
+        req.add("topic-a", None, 0, None, Some(b"v"));
+        assert_eq!(req.max_version(), 12);
 
         let frame = encode_request(&req, 12, 123, "client-a").unwrap();
 
@@ -395,5 +438,62 @@ mod tests {
         assert_eq!(p.record_errors[0].batch_index, 3);
         assert_eq!(p.record_errors[0].batch_index_error_message, "bad record");
         assert_eq!(p.error_message, "global error");
+    }
+
+    #[test]
+    fn test_produce_v13_topic_id_roundtrip() {
+        let tid = TopicId::from_bytes([0x99; 16]);
+        let mut req = ProduceRequest::new(
+            1,
+            1_000,
+            Compression::NONE,
+            #[cfg(feature = "producer_timestamp")]
+            None,
+        );
+        req.add("topic-a", Some(tid), 0, None, Some(b"v"));
+        assert_eq!(req.max_version(), 13);
+
+        let frame = encode_request(&req, 13, 123, "client-a").unwrap();
+        assert_eq!(&frame[4..8], &[0, 0, 0, 13]);
+        assert!(frame.windows(16).any(|w| w == tid.as_bytes()));
+
+        let mut resp_buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut resp_buf, true);
+            w.i32(123);
+            w.tags();
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(0);
+            w.i16(0);
+            w.i64(99);
+            w.i64(-1);
+            w.i64(0);
+            w.array_len(0).unwrap();
+            w.nullable_string(None).unwrap();
+            w.tags();
+            w.tags();
+            w.i32(0);
+            w.tags();
+        }
+        let resp = req.decode(13, resp_buf).unwrap();
+        assert_eq!(resp.topic_partitions[0].topic, "topic-a");
+        assert_eq!(resp.topic_partitions[0].partitions[0].offset, 99);
+
+        // Unknown TopicId in v13 response fails with CodecError
+        let mut bad_buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut bad_buf, true);
+            w.i32(123);
+            w.tags();
+            w.array_len(1).unwrap();
+            w.uuid(TopicId::from_bytes([0xee; 16]));
+            w.array_len(0).unwrap();
+            w.tags();
+            w.i32(0);
+            w.tags();
+        }
+        assert!(matches!(req.decode(13, bad_buf), Err(Error::CodecError)));
     }
 }
