@@ -396,22 +396,15 @@ impl<P: Partitioner> Producer<P> {
                     {
                         repartitioned.insert((m.topic, m.partition));
                         let mut re_resolved = client::ProduceMessage {
-                            key: r.key.as_optional_bytes(),
-                            value: r.value.as_optional_bytes(),
-                            topic: r.topic,
                             partition: r.partition,
+                            ..*m
                         };
                         self.state
                             .partitioner
                             .partition(Topics::new(&self.state.partitions), &mut re_resolved);
                         re_resolved
                     } else {
-                        client::ProduceMessage {
-                            key: m.key,
-                            value: m.value,
-                            topic: m.topic,
-                            partition: m.partition,
-                        }
+                        *m
                     }
                 })
                 .collect();

@@ -253,7 +253,7 @@ pub enum RequiredAcks {
 
 /// Message data to be sent/produced to a particular topic partition.
 /// See `KafkaClient::produce_messages` and `Producer::send`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ProduceMessage<'a, 'b> {
     /// The "key" data of this message.
     pub key: Option<&'b [u8]>,
@@ -1421,13 +1421,7 @@ impl KafkaClientInternals for KafkaClient {
                             config.producer_timestamp,
                         )
                     })
-                    .add(
-                        msg.topic,
-                        state.topic_id(msg.topic),
-                        msg.partition,
-                        msg.key,
-                        msg.value,
-                    ),
+                    .add(state.topic_id(msg.topic), msg),
             }
         }
         __produce_messages(&mut self.conn_pool, reqs, required_acks == 0)

@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use byteorder::{BigEndian, ReadBytesExt};
 use crc::Crc;
 
+use super::fetch::Message;
 use crate::compression::Compression;
 #[cfg(feature = "gzip")]
 use crate::compression::gzip;
@@ -26,15 +27,8 @@ const RECORD_BATCH_CONTROL_FLAG: i16 = 1 << 5;
 /// batch length runs past the buffer.
 const RECORD_BATCH_OVERHEAD: usize = 12;
 
-#[derive(Debug)]
-pub struct RecordMessage<'a> {
-    pub offset: i64,
-    pub key: &'a [u8],
-    pub value: &'a [u8],
-}
-
 pub(crate) struct DecodedRecordSet<'a> {
-    pub messages: Vec<RecordMessage<'a>>,
+    pub messages: Vec<Message<'a>>,
     pub next_offset: i64,
 }
 
@@ -170,31 +164,49 @@ fn encode_record(
     Ok(())
 }
 
-type RecordKeyValue<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecordInput<'a> {
+    pub key: Option<&'a [u8]>,
+    pub value: Option<&'a [u8]>,
+}
 
-/// Encodes a RecordBatch (magic=2) containing one record per provided key/value
-/// pair.
+/// Encodes a RecordBatch (magic=2) containing one record per provided input.
 ///
 /// The returned bytes are the raw RecordBatch bytes (i.e., without the
 /// surrounding Kafka `BYTES` length prefix used in requests).
-pub fn encode_record_batch(
-    messages: &[RecordKeyValue<'_>],
+pub(crate) fn encode_record_batch(
+    messages: &[RecordInput<'_>],
     compression: Compression,
 ) -> Result<Vec<u8>> {
     encode_record_batch_with_timestamp_attr(messages, compression, 0)
 }
 
+#[cfg(test)]
+pub(crate) type TestRecordKv<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
+#[cfg(test)]
+pub(crate) fn encode_kv_record_batch(
+    messages: &[TestRecordKv<'_>],
+    compression: Compression,
+) -> Result<Vec<u8>> {
+    let inputs: Vec<RecordInput<'_>> = messages
+        .iter()
+        .map(|&(key, value)| RecordInput { key, value })
+        .collect();
+    encode_record_batch(&inputs, compression)
+}
+
 #[cfg_attr(not(any(test, feature = "producer_timestamp")), allow(dead_code))]
 pub(crate) fn encode_record_batch_with_timestamp_attr(
-    messages: &[RecordKeyValue<'_>],
+    messages: &[RecordInput<'_>],
     compression: Compression,
     timestamp_attr: i16,
 ) -> Result<Vec<u8>> {
     let ts = now_millis()?;
     let mut records = Vec::new();
-    for (idx, (k, v)) in messages.iter().enumerate() {
+    for (idx, rec) in messages.iter().enumerate() {
         let offset_delta = i32::try_from(idx).map_err(|_| Error::CodecError)?;
-        encode_record(*k, *v, offset_delta, 0, &mut records)?;
+        encode_record(rec.key, rec.value, offset_delta, 0, &mut records)?;
     }
 
     let (compression_attr, records) = match compression {
@@ -504,7 +516,7 @@ fn decode_uncompressed_record_set(
     record_set: &[u8],
     req_offset: i64,
     validate_crc: bool,
-) -> Result<Vec<RecordMessage<'_>>> {
+) -> Result<Vec<Message<'_>>> {
     Ok(
         decode_uncompressed_record_set_with_next_offset(record_set, req_offset, validate_crc)?
             .messages,
@@ -715,7 +727,7 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
             let record_next_offset = abs_offset.checked_add(1).ok_or(Error::CodecError)?;
             next_offset = next_offset.max(record_next_offset);
             if abs_offset >= req_offset {
-                out.push(RecordMessage {
+                out.push(Message {
                     offset: abs_offset,
                     key,
                     value,
@@ -733,8 +745,9 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
 #[cfg(test)]
 mod tests {
     use super::{
-        crc32c, decode_uncompressed_record_set, decode_uncompressed_record_set_with_next_offset,
-        encode_record_batch,
+        RecordInput, crc32c, decode_uncompressed_record_set,
+        decode_uncompressed_record_set_with_next_offset,
+        encode_kv_record_batch as encode_record_batch,
     };
     #[cfg(any(feature = "gzip", feature = "snappy"))]
     use super::{decompress_record_set, record_set_has_compressed_batches};
@@ -958,7 +971,10 @@ mod tests {
     #[test]
     fn test_encode_record_batch_sets_log_append_time_attribute_bit() {
         let batch = super::encode_record_batch_with_timestamp_attr(
-            &[(None, Some(b"hello".as_slice()))],
+            &[RecordInput {
+                key: None,
+                value: Some(b"hello".as_slice()),
+            }],
             Compression::NONE,
             8,
         )

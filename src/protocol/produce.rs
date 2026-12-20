@@ -1,12 +1,13 @@
+use crate::client::ProduceMessage;
 use crate::codecs::Writer;
 use crate::compression::Compression;
 use crate::error::{Error, KafkaCode, Result};
 use crate::producer::{ProduceConfirm, ProducePartitionConfirm};
 use crate::utils::TopicId;
 
-use super::records::encode_record_batch;
 #[cfg(feature = "producer_timestamp")]
 use super::records::encode_record_batch_with_timestamp_attr;
+use super::records::{RecordInput, encode_record_batch};
 use super::zreader::Reader;
 use super::{API_KEY_PRODUCE, Request};
 
@@ -15,31 +16,25 @@ pub struct ProduceRequest<'a, 'b> {
     pub transactional_id: Option<&'a str>,
     pub required_acks: i16,
     pub timeout: i32,
-    pub topic_partitions: Vec<TopicPartitionProduceRequest<'b>>,
+    pub topic_partitions: Vec<TopicPartitionProduceRequest<'a, 'b>>,
     pub compression: Compression,
     pub timestamp: Option<ProducerTimestamp>,
 }
 
 #[derive(Debug)]
-pub struct TopicPartitionProduceRequest<'a> {
+pub struct TopicPartitionProduceRequest<'a, 'b> {
     pub topic: &'a str,
     pub topic_id: Option<TopicId>,
-    pub partitions: Vec<PartitionProduceRequest<'a>>,
+    pub partitions: Vec<PartitionProduceRequest<'b>>,
     pub compression: Compression,
     #[allow(unused)]
     pub timestamp: Option<ProducerTimestamp>,
 }
 
 #[derive(Debug)]
-pub struct PartitionProduceRequest<'a> {
+pub struct PartitionProduceRequest<'b> {
     pub partition: i32,
-    pub messages: Vec<MessageProduceRequest<'a>>,
-}
-
-#[derive(Debug)]
-pub struct MessageProduceRequest<'a> {
-    key: Option<&'a [u8]>,
-    value: Option<&'a [u8]>,
+    pub messages: Vec<RecordInput<'b>>,
 }
 
 #[allow(unused)]
@@ -70,23 +65,24 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
         }
     }
 
-    pub fn add(
-        &mut self,
-        topic: &'b str,
-        topic_id: Option<TopicId>,
-        partition: i32,
-        key: Option<&'b [u8]>,
-        value: Option<&'b [u8]>,
-    ) {
+    pub fn add(&mut self, topic_id: Option<TopicId>, msg: &ProduceMessage<'a, 'b>) {
+        let input = RecordInput {
+            key: msg.key,
+            value: msg.value,
+        };
         for tp in &mut self.topic_partitions {
-            if tp.topic == topic {
-                tp.add(partition, key, value);
+            if tp.topic == msg.topic {
+                tp.add(msg.partition, input);
                 return;
             }
         }
-        let mut tp =
-            TopicPartitionProduceRequest::new(topic, topic_id, self.compression, self.timestamp);
-        tp.add(partition, key, value);
+        let mut tp = TopicPartitionProduceRequest::new(
+            msg.topic,
+            topic_id,
+            self.compression,
+            self.timestamp,
+        );
+        tp.add(msg.partition, input);
         self.topic_partitions.push(tp);
     }
 
@@ -98,13 +94,13 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
     }
 }
 
-impl<'a> TopicPartitionProduceRequest<'a> {
+impl<'a, 'b> TopicPartitionProduceRequest<'a, 'b> {
     pub fn new(
         topic: &'a str,
         topic_id: Option<TopicId>,
         compression: Compression,
         timestamp: Option<ProducerTimestamp>,
-    ) -> TopicPartitionProduceRequest<'a> {
+    ) -> TopicPartitionProduceRequest<'a, 'b> {
         TopicPartitionProduceRequest {
             topic,
             topic_id,
@@ -114,37 +110,31 @@ impl<'a> TopicPartitionProduceRequest<'a> {
         }
     }
 
-    pub fn add(&mut self, partition: i32, key: Option<&'a [u8]>, value: Option<&'a [u8]>) {
+    pub fn add(&mut self, partition: i32, input: RecordInput<'b>) {
         if let Some(pp) = self
             .partitions
             .iter_mut()
             .find(|pp| pp.partition == partition)
         {
-            pp.add(key, value);
+            pp.add(input);
             return;
         }
 
         self.partitions
-            .push(PartitionProduceRequest::new(partition, key, value));
+            .push(PartitionProduceRequest::new(partition, input));
     }
 }
 
-impl<'a> PartitionProduceRequest<'a> {
-    pub fn new<'b>(
-        partition: i32,
-        key: Option<&'b [u8]>,
-        value: Option<&'b [u8]>,
-    ) -> PartitionProduceRequest<'b> {
-        let mut r = PartitionProduceRequest {
+impl<'b> PartitionProduceRequest<'b> {
+    pub fn new(partition: i32, input: RecordInput<'b>) -> PartitionProduceRequest<'b> {
+        PartitionProduceRequest {
             partition,
-            messages: Vec::new(),
-        };
-        r.add(key, value);
-        r
+            messages: vec![input],
+        }
     }
 
-    pub fn add(&mut self, key: Option<&'a [u8]>, value: Option<&'a [u8]>) {
-        self.messages.push(MessageProduceRequest::new(key, value));
+    pub fn add(&mut self, input: RecordInput<'b>) {
+        self.messages.push(input);
     }
 
     fn encode_batch(
@@ -152,25 +142,15 @@ impl<'a> PartitionProduceRequest<'a> {
         compression: Compression,
         #[cfg(feature = "producer_timestamp")] timestamp: Option<ProducerTimestamp>,
     ) -> Result<Vec<u8>> {
-        let mut msgs = Vec::with_capacity(self.messages.len());
-        for msg in &self.messages {
-            msgs.push((msg.key, msg.value));
-        }
         #[cfg(feature = "producer_timestamp")]
         if let Some(ts) = timestamp {
             return encode_record_batch_with_timestamp_attr(
-                &msgs,
+                &self.messages,
                 compression,
                 i16::from(ts as u8),
             );
         }
-        encode_record_batch(&msgs, compression)
-    }
-}
-
-impl MessageProduceRequest<'_> {
-    fn new<'b>(key: Option<&'b [u8]>, value: Option<&'b [u8]>) -> MessageProduceRequest<'b> {
-        MessageProduceRequest { key, value }
+        encode_record_batch(&self.messages, compression)
     }
 }
 
@@ -352,6 +332,7 @@ impl PartitionProduceResponse {
 
 #[cfg(test)]
 mod tests {
+    use crate::client::ProduceMessage;
     use crate::codecs::Writer;
     use crate::compression::Compression;
     use crate::error::Error;
@@ -369,7 +350,7 @@ mod tests {
             #[cfg(feature = "producer_timestamp")]
             None,
         );
-        req.add("topic-a", None, 0, None, Some(b"v"));
+        req.add(None, &ProduceMessage::new("topic-a", 0, None, Some(b"v")));
         assert_eq!(req.max_version(), 12);
 
         let frame = encode_request(&req, 12, 123, "client-a").unwrap();
@@ -450,7 +431,10 @@ mod tests {
             #[cfg(feature = "producer_timestamp")]
             None,
         );
-        req.add("topic-a", Some(tid), 0, None, Some(b"v"));
+        req.add(
+            Some(tid),
+            &ProduceMessage::new("topic-a", 0, None, Some(b"v")),
+        );
         assert_eq!(req.max_version(), 13);
 
         let frame = encode_request(&req, 13, 123, "client-a").unwrap();

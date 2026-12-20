@@ -515,18 +515,9 @@ impl<'a> MessageSet<'a> {
 
         let decoded =
             decode_uncompressed_record_set_with_next_offset(records, req_offset, validate_crc)?;
-        let next_offset = decoded.next_offset;
-        let mut msgs = Vec::with_capacity(decoded.messages.len());
-        for rm in decoded.messages {
-            msgs.push(Message {
-                offset: rm.offset,
-                key: rm.key,
-                value: rm.value,
-            });
-        }
         Ok(MessageSet {
-            messages: msgs,
-            next_offset,
+            messages: decoded.messages,
+            next_offset: decoded.next_offset,
             raw_data: raw_data_cow,
         })
     }
@@ -549,7 +540,7 @@ mod tests {
     use crate::compression::Compression;
     use crate::error::{Error, KafkaCode};
     #[cfg(any(feature = "gzip", feature = "snappy"))]
-    use crate::protocol::records::encode_record_batch;
+    use crate::protocol::records::encode_kv_record_batch as encode_record_batch;
     use crate::protocol::{Request, encode_request};
     use crate::utils::TopicId;
 

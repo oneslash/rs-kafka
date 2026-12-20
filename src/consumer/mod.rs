@@ -978,7 +978,7 @@ mod tests {
     use crate::codecs::Writer;
     use crate::compression::Compression;
     use crate::protocol::Request as _;
-    use crate::protocol::records::encode_record_batch;
+    use crate::protocol::records::encode_kv_record_batch as encode_record_batch;
 
     const TOPIC: &str = "partial-fetch-error";
     const INITIAL_FETCH_OFFSET: i64 = 0;
