@@ -381,7 +381,7 @@ impl<P: Partitioner> Producer<P> {
             );
             let stale_topics = unique_topics(stale_partitions.iter().map(|(t, _)| t.as_str()));
             self.refresh_topics_metadata(&stale_topics)?;
-            let mut repartitioned: HashSet<(String, i32)> = HashSet::new();
+            let mut repartitioned: HashSet<(&str, i32)> = HashSet::new();
             let retry_msgs: Vec<client::ProduceMessage<'_, '_>> = recs
                 .iter()
                 .zip(resolved.iter())
@@ -394,7 +394,7 @@ impl<P: Partitioner> Producer<P> {
                             .partitions(m.topic)
                             .is_none_or(|ps| ps.partition(m.partition).is_none())
                     {
-                        repartitioned.insert((m.topic.to_owned(), m.partition));
+                        repartitioned.insert((m.topic, m.partition));
                         let mut re_resolved = client::ProduceMessage {
                             key: r.key.as_optional_bytes(),
                             value: r.value.as_optional_bytes(),
@@ -424,7 +424,7 @@ impl<P: Partitioner> Producer<P> {
                 if !repartitioned.is_empty() {
                     for confirm in &mut confirms {
                         confirm.partition_confirms.retain(|pc| {
-                            !repartitioned.contains(&(confirm.topic.clone(), pc.partition))
+                            !repartitioned.contains(&(confirm.topic.as_str(), pc.partition))
                         });
                     }
                 }
