@@ -530,16 +530,31 @@ mod tests {
     use super::FetchRequest;
     #[cfg(feature = "gzip")]
     use super::Message;
-    #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
+    #[cfg(any(
+        feature = "gzip",
+        feature = "snappy",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
     use super::MessageSet;
     #[cfg(feature = "gzip")]
     use super::Response;
     use crate::client::DEFAULT_MAX_DECOMPRESSED_BYTES;
     use crate::codecs::Writer;
-    #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
+    #[cfg(any(
+        feature = "gzip",
+        feature = "snappy",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
     use crate::compression::Compression;
     use crate::error::{Error, KafkaCode};
-    #[cfg(any(feature = "gzip", feature = "snappy", feature = "lz4"))]
+    #[cfg(any(
+        feature = "gzip",
+        feature = "snappy",
+        feature = "lz4",
+        feature = "zstd"
+    ))]
     use crate::protocol::records::encode_kv_record_batch as encode_record_batch;
     use crate::protocol::{Request, encode_request};
     use crate::utils::TopicId;
@@ -804,6 +819,31 @@ mod tests {
     fn test_from_record_set_slice_lz4_respects_max_decompressed_bytes() {
         let batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::LZ4).unwrap();
+
+        let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
+        let msg_set = MessageSet::from_record_set_slice(
+            &batch,
+            0,
+            true,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+            &mut remaining,
+        )
+        .unwrap();
+        assert_eq!(msg_set.messages.len(), 1);
+        assert_eq!(msg_set.messages[0].value, b"hello");
+
+        let mut remaining = 1;
+        assert!(matches!(
+            MessageSet::from_record_set_slice(&batch, 0, true, 1, &mut remaining),
+            Err(Error::DecompressionLimitExceeded { limit: 1 })
+        ));
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_from_record_set_slice_zstd_respects_max_decompressed_bytes() {
+        let batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::ZSTD).unwrap();
 
         let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
         let msg_set = MessageSet::from_record_set_slice(

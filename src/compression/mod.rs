@@ -1,7 +1,7 @@
-#[cfg(any(feature = "gzip", feature = "lz4"))]
+#[cfg(any(feature = "gzip", feature = "lz4", feature = "zstd"))]
 use std::io::{ErrorKind, Read};
 
-#[cfg(any(feature = "gzip", feature = "lz4"))]
+#[cfg(any(feature = "gzip", feature = "lz4", feature = "zstd"))]
 use crate::error::{Error, Result};
 
 #[cfg(feature = "gzip")]
@@ -12,6 +12,9 @@ pub mod snappy;
 
 #[cfg(feature = "lz4")]
 pub mod lz4;
+
+#[cfg(feature = "zstd")]
+pub mod zstd;
 
 /// Compression types supported by kafka. The numeral values of this
 /// enumeration correspond to the compression encoding in the
@@ -27,9 +30,11 @@ pub enum Compression {
     SNAPPY = 2,
     #[cfg(feature = "lz4")]
     LZ4 = 3,
+    #[cfg(feature = "zstd")]
+    ZSTD = 4,
 }
 
-#[cfg(any(feature = "gzip", feature = "lz4"))]
+#[cfg(any(feature = "gzip", feature = "lz4", feature = "zstd"))]
 pub(crate) fn read_limited<R: Read>(mut reader: R, max_output_size: usize) -> Result<Vec<u8>> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8 * 1024];

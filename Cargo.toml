@@ -28,6 +28,7 @@ snap = { version = "1.1", optional = true }
 thiserror = "2.0.17"
 tracing = "0.1"
 webpki-roots = { version = "1.0.4", optional = true }
+zstd = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 getopts = "0.2.24"
@@ -37,10 +38,11 @@ lazy_static = "1.5"
 anyhow = "1.0"
 
 [features]
-default = ["snappy", "gzip", "lz4", "security"]
+default = ["snappy", "gzip", "lz4", "zstd", "security"]
 snappy = ["snap"]
 gzip = ["flate2"]
 lz4 = ["dep:lz4_flex"]
+zstd = ["dep:zstd"]
 security = ["rustls"]
 rustls = [
     "dep:rustls",
@@ -52,7 +54,7 @@ openssl = ["dep:openssl", "dep:rustls-pki-types"]
 chrono = []
 producer_timestamp = []
 nightly = []
-integration_tests = ["snappy", "gzip", "lz4"]
+integration_tests = ["snappy", "gzip", "lz4", "zstd"]
 
 [package.metadata.docs.rs]
-features = ["openssl", "lz4"]
+features = ["openssl", "lz4", "zstd"]

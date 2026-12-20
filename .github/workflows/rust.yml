@@ -49,6 +49,8 @@ jobs:
           cargo clippy --all-targets
           cargo clippy --all-targets --no-default-features --features openssl
           cargo clippy --all-targets --no-default-features
+          cargo clippy --all-targets --no-default-features --features lz4
+          cargo clippy --all-targets --no-default-features --features zstd
           cargo clippy --all-targets --no-default-features --features integration_tests
           cargo clippy --all-targets --no-default-features --features integration_tests,openssl
 
