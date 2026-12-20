@@ -9,6 +9,7 @@ use std::{mem, result};
 use fnv::FnvHasher;
 
 use crate::codecs::Writer;
+use crate::utils::TopicId;
 use crate::{Error, Result};
 
 use super::records::{
@@ -39,6 +40,7 @@ pub struct FetchRequest<'a, 'b> {
 
 #[derive(Debug)]
 pub struct TopicPartitionFetchRequest {
+    pub topic_id: Option<TopicId>,
     // partition-id -> partition-data
     pub partitions: HashMap<i32, PartitionFetchRequest, PartitionHasher>,
 }
@@ -76,21 +78,36 @@ impl<'a, 'b> FetchRequest<'a, 'b> {
         }
     }
 
-    pub fn add(&mut self, topic: &'b str, partition: i32, offset: i64, max_bytes: i32) {
+    pub fn add(
+        &mut self,
+        topic: &'b str,
+        topic_id: Option<TopicId>,
+        partition: i32,
+        offset: i64,
+        max_bytes: i32,
+    ) {
         self.topic_partitions
             .entry(topic)
-            .or_insert_with(TopicPartitionFetchRequest::new)
+            .or_insert_with(|| TopicPartitionFetchRequest::new(topic_id))
             .add(partition, offset, max_bytes);
     }
 
     pub fn get(&self, topic: &str) -> Option<&TopicPartitionFetchRequest> {
         self.topic_partitions.get(topic)
     }
+
+    fn get_by_id(&self, topic_id: TopicId) -> Option<(&str, &TopicPartitionFetchRequest)> {
+        self.topic_partitions
+            .iter()
+            .find(|(_, tp)| tp.topic_id == Some(topic_id))
+            .map(|(&name, tp)| (name, tp))
+    }
 }
 
 impl TopicPartitionFetchRequest {
-    pub fn new() -> TopicPartitionFetchRequest {
+    pub fn new(topic_id: Option<TopicId>) -> TopicPartitionFetchRequest {
         TopicPartitionFetchRequest {
+            topic_id,
             partitions: HashMap::default(),
         }
     }
@@ -120,13 +137,27 @@ impl PartitionFetchRequest {
 impl Request for FetchRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_FETCH;
     const MIN_VERSION: i16 = 12;
-    const MAX_VERSION: i16 = 12;
+    const MAX_VERSION: i16 = 18;
     const FIRST_FLEXIBLE: i16 = 12;
 
     type Response = Response;
 
-    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
-        w.i32(self.replica);
+    fn max_version(&self) -> i16 {
+        if self
+            .topic_partitions
+            .values()
+            .all(|tp| tp.topic_id.is_some_and(|id| !id.is_zero()))
+        {
+            Self::MAX_VERSION
+        } else {
+            12
+        }
+    }
+
+    fn encode_body(&self, version: i16, w: &mut Writer<'_>) -> Result<()> {
+        if version < 15 {
+            w.i32(self.replica);
+        }
         w.i32(self.max_wait_time);
         w.i32(self.min_bytes);
         w.i32(self.max_bytes);
@@ -135,7 +166,15 @@ impl Request for FetchRequest<'_, '_> {
         w.i32(self.session_epoch);
         w.array_len(self.topic_partitions.len())?;
         for (name, tp) in &self.topic_partitions {
-            w.string(name)?;
+            if version >= 13 {
+                let topic_id = tp
+                    .topic_id
+                    .filter(|id| !id.is_zero())
+                    .ok_or(Error::CodecError)?;
+                w.uuid(topic_id);
+            } else {
+                w.string(name)?;
+            }
             w.array_len(tp.partitions.len())?;
             for (&pid, p) in &tp.partitions {
                 w.i32(pid);
@@ -155,8 +194,9 @@ impl Request for FetchRequest<'_, '_> {
         Ok(())
     }
 
-    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+    fn decode(&self, version: i16, frame: Vec<u8>) -> Result<Self::Response> {
         Response::from_vec(
+            version,
             frame,
             Some(self),
             self.validate_crc,
@@ -193,6 +233,7 @@ impl Response {
     /// Parses a Response from binary data as defined by the
     /// Kafka Protocol.
     fn from_vec(
+        version: i16,
         response: Vec<u8>,
         reqs: Option<&FetchRequest<'_, '_>>,
         validate_crc: bool,
@@ -209,7 +250,8 @@ impl Response {
         if let Some(err) = Error::from_protocol(error_code) {
             return Err(err);
         }
-        let topics = r.array(|r| Topic::read(r, reqs, validate_crc, max_decompressed_bytes))?;
+        let topics =
+            r.array(|r| Topic::read(version, r, reqs, validate_crc, max_decompressed_bytes))?;
         r.skip_tags()?;
         Ok(Response {
             correlation_id,
@@ -247,13 +289,23 @@ pub struct Topic<'a> {
 
 impl<'a> Topic<'a> {
     fn read(
+        version: i16,
         r: &mut Reader<'a>,
         reqs: Option<&FetchRequest<'_, '_>>,
         validate_crc: bool,
         max_decompressed_bytes: usize,
     ) -> Result<Topic<'a>> {
-        let name = r.string()?.to_owned();
-        let preqs = reqs.and_then(|reqs| reqs.get(&name));
+        let (name, preqs) = if version >= 13 {
+            let topic_id = r.uuid()?;
+            let (resolved_name, preqs) = reqs
+                .and_then(|reqs| reqs.get_by_id(topic_id))
+                .ok_or(Error::CodecError)?;
+            (resolved_name.to_owned(), Some(preqs))
+        } else {
+            let name = r.string()?.to_owned();
+            let preqs = reqs.and_then(|reqs| reqs.get(&name));
+            (name, preqs)
+        };
         let partitions =
             r.array(|r| Partition::read(r, preqs, validate_crc, max_decompressed_bytes))?;
         r.skip_tags()?;
@@ -494,6 +546,7 @@ mod tests {
     #[cfg(any(feature = "gzip", feature = "snappy"))]
     use crate::protocol::records::encode_record_batch;
     use crate::protocol::{Request, encode_request};
+    use crate::utils::TopicId;
 
     #[cfg(feature = "gzip")]
     fn into_messages(r: &Response) -> Vec<&Message<'_>> {
@@ -517,7 +570,8 @@ mod tests {
             true,
             DEFAULT_MAX_DECOMPRESSED_BYTES,
         );
-        req.add("topic-a", 2, 42, 65536);
+        req.add("topic-a", None, 2, 42, 65536);
+        assert_eq!(req.max_version(), 12);
         let frame = encode_request(&req, 12, 1, "client-a").unwrap();
 
         let mut expected = Vec::new();
@@ -547,6 +601,129 @@ mod tests {
             w.tags(); // top-level tags
         }
         assert_eq!(&frame[4..], expected.as_slice());
+    }
+
+    #[test]
+    fn test_fetch_request_v13_and_v18_topic_id_and_replica_id_omission() {
+        let tid = TopicId::from_bytes([0xab; 16]);
+        let mut req = FetchRequest::new(
+            100,
+            1,
+            1024 * 1024,
+            "rack-a",
+            true,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+        );
+        req.add("topic-a", Some(tid), 2, 42, 65536);
+        assert_eq!(req.max_version(), 18);
+
+        // v14 keeps ReplicaId and uses TopicId
+        let frame_v14 = encode_request(&req, 14, 1, "c").unwrap();
+        let mut expected_v14 = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_v14, true);
+            w.request_header(1, 14, 1, "c").unwrap();
+            w.i32(-1); // replica present in v13-14
+            w.i32(100);
+            w.i32(1);
+            w.i32(1024 * 1024);
+            w.i8(0);
+            w.i32(0);
+            w.i32(-1);
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(2);
+            w.i32(-1);
+            w.i64(42);
+            w.i32(-1);
+            w.i64(-1);
+            w.i32(65536);
+            w.tags();
+            w.tags();
+            w.array_len(0).unwrap();
+            w.string("rack-a").unwrap();
+            w.tags();
+        }
+        assert_eq!(&frame_v14[4..], expected_v14.as_slice());
+
+        // v18 omits top-level ReplicaId and uses TopicId
+        let frame_v18 = encode_request(&req, 18, 1, "c").unwrap();
+        let mut expected_v18 = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_v18, true);
+            w.request_header(1, 18, 1, "c").unwrap();
+            w.i32(100); // starts directly at max_wait_ms
+            w.i32(1);
+            w.i32(1024 * 1024);
+            w.i8(0);
+            w.i32(0);
+            w.i32(-1);
+            w.array_len(1).unwrap();
+            w.uuid(tid);
+            w.array_len(1).unwrap();
+            w.i32(2);
+            w.i32(-1);
+            w.i64(42);
+            w.i32(-1);
+            w.i64(-1);
+            w.i32(65536);
+            w.tags();
+            w.tags();
+            w.array_len(0).unwrap();
+            w.string("rack-a").unwrap();
+            w.tags();
+        }
+        assert_eq!(&frame_v18[4..], expected_v18.as_slice());
+
+        // Decode v18 response with TopicId back to topic name
+        let mut resp_buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut resp_buf, true);
+            w.i32(1);
+            w.tags();
+            w.i32(0); // throttle_time_ms
+            w.i16(0); // error_code
+            w.i32(0); // session_id
+            w.array_len(1).unwrap(); // topics
+            w.uuid(tid);
+            w.array_len(1).unwrap(); // partitions
+            w.i32(2);
+            w.i16(0);
+            w.i64(42);
+            w.i64(42);
+            w.i64(0);
+            w.array_len(0).unwrap();
+            w.i32(-1);
+            w.nullable_bytes(Some(&[])).unwrap();
+            w.tags();
+            w.tags();
+            w.tags();
+        }
+        let parsed = req.decode(18, resp_buf).unwrap();
+        assert_eq!(parsed.topics().len(), 1);
+        assert_eq!(parsed.topics()[0].topic(), "topic-a");
+        assert_eq!(parsed.topics()[0].partitions()[0].partition(), 2);
+
+        // Unknown TopicId in v18 response fails with CodecError
+        let mut unknown_buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut unknown_buf, true);
+            w.i32(1);
+            w.tags();
+            w.i32(0);
+            w.i16(0);
+            w.i32(0);
+            w.array_len(1).unwrap();
+            w.uuid(TopicId::from_bytes([0xff; 16]));
+            w.array_len(0).unwrap();
+            w.tags();
+            w.tags();
+        }
+        assert!(matches!(
+            req.decode(18, unknown_buf),
+            Err(Error::CodecError)
+        ));
     }
 
     #[test]
@@ -651,7 +828,7 @@ mod tests {
     #[test]
     fn test_errored_partition_skips_parsing_corrupt_record_set_bytes() {
         let mut req = FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
-        req.add("t1", 0, 0, 1024);
+        req.add("t1", None, 0, 0, 1024);
 
         let mut response = Vec::new();
         {
@@ -719,8 +896,8 @@ mod tests {
     #[test]
     fn test_fetch_response_applies_decompression_limit_per_partition() {
         let mut req = FetchRequest::new(100, 1, 1024, "", true, 150);
-        req.add("t1", 0, 0, 1024);
-        req.add("t1", 1, 0, 1024);
+        req.add("t1", None, 0, 0, 1024);
+        req.add("t1", None, 1, 0, 1024);
 
         let payload = vec![b'a'; 100];
         let batch =

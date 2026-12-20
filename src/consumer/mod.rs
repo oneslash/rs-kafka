@@ -203,11 +203,7 @@ impl Consumer {
                     for p in t.partitions() {
                         if let Err(err) = p.data() {
                             match unwrap_kafka_code(&err) {
-                                Some(
-                                    KafkaCode::NotLeaderForPartition
-                                    | KafkaCode::LeaderNotAvailable
-                                    | KafkaCode::UnknownTopicOrPartition,
-                                ) => stale_metadata = true,
+                                Some(code) if code.invalidates_metadata() => stale_metadata = true,
                                 Some(KafkaCode::OffsetOutOfRange) => {
                                     out_of_range.push(TopicPartition {
                                         topic_ref,
@@ -268,14 +264,55 @@ impl Consumer {
     }
 
     fn refresh_assigned_metadata(&mut self) -> Result<()> {
-        let topics: Vec<String> = self
-            .state
-            .assignments
-            .as_slice()
-            .iter()
-            .map(|a| a.topic().to_owned())
-            .collect();
-        self.client.load_metadata_no_auto_create(&topics)
+        let topics_before: Vec<(String, Option<crate::utils::TopicId>)> = {
+            let md_topics = self.client.topics();
+            self.state
+                .assignments
+                .as_slice()
+                .iter()
+                .map(|a| {
+                    let name = a.topic();
+                    (name.to_owned(), md_topics.id(name))
+                })
+                .collect()
+        };
+        let topic_names: Vec<String> = topics_before.iter().map(|(t, _)| t.clone()).collect();
+        self.client.load_metadata_no_auto_create(&topic_names)?;
+
+        let mut recreated_tps = Vec::new();
+        {
+            let md_topics = self.client.topics();
+            for (name, old_id) in &topics_before {
+                let new_id = md_topics.id(name);
+                if let (Some(old_id), Some(new_id)) = (*old_id, new_id) {
+                    if old_id != new_id {
+                        warn!(
+                            "refresh_assigned_metadata: topic '{}' recreated ({} -> {})",
+                            name, old_id, new_id
+                        );
+                        if let Some(topic_ref) = self.state.assignments.topic_ref(name) {
+                            for tp in self.state.fetch_offsets.keys() {
+                                if tp.topic_ref == topic_ref {
+                                    recreated_tps.push(TopicPartition {
+                                        topic_ref,
+                                        partition: tp.partition,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !recreated_tps.is_empty() {
+            if let Some(reset_offset) = self.config.auto_offset_reset {
+                self.reset_partition_offsets(&recreated_tps, reset_offset)?;
+            } else {
+                return Err(Error::Kafka(KafkaCode::UnknownTopicId));
+            }
+        }
+        Ok(())
     }
 
     fn reset_partition_offsets(
@@ -932,11 +969,34 @@ mod tests {
         response
     }
 
+    fn encode_fetch_response_v18(
+        corr: i32,
+        topic_id: crate::utils::TopicId,
+        partitions: &[(i32, i16, i64, &[u8])],
+    ) -> Vec<u8> {
+        let mut response = Vec::new();
+        let mut w = Writer::new(&mut response, true);
+        w.i32(corr);
+        w.tags(); // ResponseHeader v1
+        w.i32(0); // throttle_time_ms
+        w.i16(0); // top-level error_code
+        w.i32(0); // session_id
+        w.array_len(1).unwrap(); // topics
+        w.uuid(topic_id);
+        w.array_len(partitions.len()).unwrap();
+        for &(pid, err, hwm, records) in partitions {
+            encode_fetch_partition(&mut w, pid, err, hwm, records);
+        }
+        w.tags(); // topic tags
+        w.tags(); // top-level tags
+        response
+    }
+
     fn mixed_success_and_error_response() -> fetch::Response {
         let mut request =
             protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
-        request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
-        request.add(TOPIC, 1, INITIAL_FETCH_OFFSET, 1024);
+        request.add(TOPIC, None, 0, INITIAL_FETCH_OFFSET, 1024);
+        request.add(TOPIC, None, 1, INITIAL_FETCH_OFFSET, 1024);
 
         let record_set =
             encode_record_batch(&[(None, Some(b"must not be skipped"))], Compression::NONE)
@@ -957,7 +1017,7 @@ mod tests {
     fn control_batch_response() -> fetch::Response {
         let mut request =
             protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
-        request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
+        request.add(TOPIC, None, 0, INITIAL_FETCH_OFFSET, 1024);
 
         let control_key = [0, 0, 0, 1]; // version 0, COMMIT marker
         let mut record_set = encode_record_batch(
@@ -1073,7 +1133,7 @@ mod tests {
 
         let mut request =
             protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
-        request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
+        request.add(TOPIC, None, 0, INITIAL_FETCH_OFFSET, 1024);
 
         // Empty records while highwatermark > offset triggers max_bytes doubling.
         let response = encode_fetch_response_v12(1, TOPIC, &[(0, 0, 5, &[])]);
@@ -1088,7 +1148,7 @@ mod tests {
         let (mut consumer, _) = consumer_for_fetch_test(&[0]);
         let mut request =
             protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
-        request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
+        request.add(TOPIC, None, 0, INITIAL_FETCH_OFFSET, 1024);
 
         let response = encode_fetch_response_v12(1, TOPIC, &[(7, 0, 0, &[])]);
         let parsed = request.decode(12, response).unwrap();
@@ -1123,11 +1183,13 @@ mod tests {
                     3 => encode_single_partition_metadata_v13(corr, port, TOPIC, 1),
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 5),
                     1 => {
+                        assert_eq!(req.api_version, 18);
+                        let tid = crate::utils::TopicId::from_bytes([1; 16]);
                         fetch_calls += 1;
                         if fetch_calls == 1 {
-                            encode_fetch_response_v12(
+                            encode_fetch_response_v18(
                                 corr,
-                                TOPIC,
+                                tid,
                                 &[(0, KafkaCode::OffsetOutOfRange.code(), 6, &[])],
                             )
                         } else {
@@ -1137,7 +1199,7 @@ mod tests {
                             )
                             .unwrap();
                             batch[0..8].copy_from_slice(&5i64.to_be_bytes());
-                            encode_fetch_response_v12(corr, TOPIC, &[(0, 0, 6, &batch)])
+                            encode_fetch_response_v18(corr, tid, &[(0, 0, 6, &batch)])
                         }
                     }
                     _ => panic!("unexpected api_key"),
@@ -1200,10 +1262,11 @@ mod tests {
                     3 => encode_single_partition_metadata_v13(corr, port, TOPIC, 1),
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 50),
                     1 => {
+                        assert_eq!(req.api_version, 18);
                         fetch_calls += 1;
-                        encode_fetch_response_v12(
+                        encode_fetch_response_v18(
                             corr,
-                            TOPIC,
+                            crate::utils::TopicId::from_bytes([1; 16]),
                             &[(0, KafkaCode::OffsetOutOfRange.code(), 51, &[])],
                         )
                     }
@@ -1261,11 +1324,13 @@ mod tests {
                     }
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 0),
                     1 => {
+                        assert_eq!(req.api_version, 18);
+                        let tid = crate::utils::TopicId::from_bytes([1; 16]);
                         fetch_calls += 1;
                         if fetch_calls == 1 {
-                            encode_fetch_response_v12(
+                            encode_fetch_response_v18(
                                 corr,
-                                TOPIC,
+                                tid,
                                 &[(0, KafkaCode::NotLeaderForPartition.code(), 1, &[])],
                             )
                         } else {
@@ -1274,7 +1339,7 @@ mod tests {
                                 Compression::NONE,
                             )
                             .unwrap();
-                            encode_fetch_response_v12(corr, TOPIC, &[(0, 0, 1, &batch)])
+                            encode_fetch_response_v18(corr, tid, &[(0, 0, 1, &batch)])
                         }
                     }
                     _ => panic!("unexpected api_key"),
@@ -1332,11 +1397,14 @@ mod tests {
                         encode_single_partition_metadata_v13(corr, port, TOPIC, leader)
                     }
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 0),
-                    1 => encode_fetch_response_v12(
-                        corr,
-                        TOPIC,
-                        &[(0, KafkaCode::NotLeaderForPartition.code(), 1, &[])],
-                    ),
+                    1 => {
+                        assert_eq!(req.api_version, 18);
+                        encode_fetch_response_v18(
+                            corr,
+                            crate::utils::TopicId::from_bytes([1; 16]),
+                            &[(0, KafkaCode::NotLeaderForPartition.code(), 1, &[])],
+                        )
+                    }
                     _ => panic!("unexpected api_key"),
                 };
                 write_frame(&mut stream, &resp);
@@ -1356,5 +1424,213 @@ mod tests {
 
         assert_eq!(metadata_calls, 2);
         assert!(matches!(err, Error::Kafka(KafkaCode::LeaderNotAvailable)));
+    }
+
+    #[test]
+    fn poll_recovers_on_unknown_topic_id_topic_recreation() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::test_support::{
+            encode_api_versions_v4, encode_list_offsets_v10,
+            encode_single_partition_metadata_v13_with_id, read_frame, write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let old_id = TopicId::from_bytes([0x11; 16]);
+        let new_id = TopicId::from_bytes([0x22; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut fetch_calls = 0usize;
+            let mut saw_new_id = false;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        let tid = if metadata_calls == 1 { old_id } else { new_id };
+                        encode_single_partition_metadata_v13_with_id(corr, port, TOPIC, tid, 1)
+                    }
+                    2 => {
+                        let off = if metadata_calls == 1 { 10 } else { 0 };
+                        encode_list_offsets_v10(corr, TOPIC, 0, off)
+                    }
+                    1 => {
+                        assert_eq!(req.api_version, 18);
+                        fetch_calls += 1;
+                        if fetch_calls == 1 {
+                            assert!(req.body.windows(16).any(|w| w == old_id.as_bytes()));
+                            encode_fetch_response_v18(
+                                corr,
+                                old_id,
+                                &[(0, KafkaCode::UnknownTopicId.code(), 0, &[])],
+                            )
+                        } else {
+                            saw_new_id = req.body.windows(16).any(|w| w == new_id.as_bytes());
+                            let batch = encode_record_batch(
+                                &[(None, Some(b"recreated-topic".as_slice()))],
+                                Compression::NONE,
+                            )
+                            .unwrap();
+                            encode_fetch_response_v18(corr, new_id, &[(0, 0, 1, &batch)])
+                        }
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            (metadata_calls, fetch_calls, saw_new_id)
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        consumer.consume_message(TOPIC, 0, 100).unwrap();
+        consumer.seek(TOPIC, 0, 101).unwrap();
+
+        let mss = consumer.poll().unwrap();
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
+        let fetched: Vec<_> = mss
+            .iter()
+            .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
+            .collect();
+        drop(consumer);
+        let (metadata_calls, fetch_calls, saw_new_id) = server.join().unwrap();
+
+        assert_eq!(metadata_calls, 2);
+        assert_eq!(fetch_calls, 2);
+        assert!(saw_new_id);
+        assert_eq!(fetched, vec![(0, b"recreated-topic".to_vec())]);
+    }
+
+    #[test]
+    fn poll_returns_unknown_topic_id_on_recreation_when_auto_reset_disabled() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::test_support::{
+            encode_api_versions_v4, encode_list_offsets_v10,
+            encode_single_partition_metadata_v13_with_id, read_frame, write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let old_id = TopicId::from_bytes([0x11; 16]);
+        let new_id = TopicId::from_bytes([0x22; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        let tid = if metadata_calls == 1 { old_id } else { new_id };
+                        encode_single_partition_metadata_v13_with_id(corr, port, TOPIC, tid, 1)
+                    }
+                    2 => encode_list_offsets_v10(corr, TOPIC, 0, 10),
+                    1 => encode_fetch_response_v18(
+                        corr,
+                        old_id,
+                        &[(0, KafkaCode::UnknownTopicId.code(), 0, &[])],
+                    ),
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            metadata_calls
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .with_auto_offset_reset(None)
+            .create()
+            .unwrap();
+
+        let err = consumer.poll().unwrap_err();
+        drop(consumer);
+        let metadata_calls = server.join().unwrap();
+
+        assert_eq!(metadata_calls, 2);
+        assert!(matches!(err, Error::Kafka(KafkaCode::UnknownTopicId)));
+    }
+
+    #[test]
+    fn fetch_caps_to_v12_when_topic_id_is_missing() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::test_support::{
+            encode_api_versions_v4, encode_list_offsets_v10,
+            encode_single_partition_metadata_v13_with_id, read_frame, write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut negotiated_fetch_version = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => encode_single_partition_metadata_v13_with_id(
+                        corr,
+                        port,
+                        TOPIC,
+                        TopicId::ZERO,
+                        1,
+                    ),
+                    2 => encode_list_offsets_v10(corr, TOPIC, 0, 0),
+                    1 => {
+                        negotiated_fetch_version = Some(req.api_version);
+                        let batch = encode_record_batch(
+                            &[(None, Some(b"v12-fallback".as_slice()))],
+                            Compression::NONE,
+                        )
+                        .unwrap();
+                        encode_fetch_response_v12(corr, TOPIC, &[(0, 0, 1, &batch)])
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            negotiated_fetch_version
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+
+        let mss = consumer.poll().unwrap();
+        let fetched: Vec<_> = mss
+            .iter()
+            .flat_map(|ms| ms.messages().iter().map(|m| m.value.to_vec()))
+            .collect();
+        drop(consumer);
+        let version = server.join().unwrap();
+
+        assert_eq!(version, Some(12));
+        assert_eq!(fetched, vec![b"v12-fallback".to_vec()]);
     }
 }

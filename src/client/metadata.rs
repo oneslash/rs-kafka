@@ -72,6 +72,13 @@ impl<'a> Topics<'a> {
             tp,
         })
     }
+
+    /// Retrieves the KIP-516 topic ID of a specified topic, if known.
+    #[inline]
+    #[must_use]
+    pub fn id(&self, topic: &str) -> Option<TopicId> {
+        self.state.topic_id(topic)
+    }
 }
 
 impl fmt::Debug for Topics<'_> {
