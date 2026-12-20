@@ -1036,7 +1036,7 @@ mod default_partitioner_tests {
         use crate::codecs::ToByte;
         use crate::error::KafkaCode;
         use crate::test_support::{
-            encode_api_versions_v2, encode_single_partition_metadata_v8, read_frame, write_frame,
+            encode_api_versions_v4, encode_single_partition_metadata_v8, read_frame, write_frame,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1051,7 +1051,7 @@ mod default_partitioner_tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
-                    18 => encode_api_versions_v2(corr),
+                    18 => encode_api_versions_v4(corr),
                     3 => {
                         metadata_calls += 1;
                         if metadata_calls == 2 {
@@ -1111,7 +1111,7 @@ mod default_partitioner_tests {
         use crate::codecs::ToByte;
         use crate::error::Error;
         use crate::test_support::{
-            encode_api_versions_v2, encode_single_partition_metadata_v8, read_frame, write_frame,
+            encode_api_versions_v4, encode_single_partition_metadata_v8, read_frame, write_frame,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1123,7 +1123,7 @@ mod default_partitioner_tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
-                    18 => encode_api_versions_v2(corr),
+                    18 => encode_api_versions_v4(corr),
                     3 => encode_single_partition_metadata_v8(corr, port, "t1", 1),
                     0 => {
                         let mut buf = Vec::new();

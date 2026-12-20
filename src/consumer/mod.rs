@@ -1115,7 +1115,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
             read_frame, write_frame,
         };
 
@@ -1129,7 +1129,7 @@ mod tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
-                    18 => encode_api_versions_v2(corr),
+                    18 => encode_api_versions_v4(corr),
                     3 => encode_single_partition_metadata_v8(corr, port, TOPIC, 1),
                     2 => encode_list_offsets_v5(corr, TOPIC, 0, 5),
                     1 => {
@@ -1203,7 +1203,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
             read_frame, write_frame,
         };
 
@@ -1217,7 +1217,7 @@ mod tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
-                    18 => encode_api_versions_v2(corr),
+                    18 => encode_api_versions_v4(corr),
                     3 => encode_single_partition_metadata_v8(corr, port, TOPIC, 1),
                     2 => encode_list_offsets_v5(corr, TOPIC, 0, 50),
                     1 => {
@@ -1267,7 +1267,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
             read_frame, write_frame,
         };
 
@@ -1283,7 +1283,7 @@ mod tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
-                    18 => encode_api_versions_v2(corr),
+                    18 => encode_api_versions_v4(corr),
                     3 => {
                         metadata_calls += 1;
                         if metadata_calls == 2 {
@@ -1353,7 +1353,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v2, encode_list_offsets_v5, encode_single_partition_metadata_v8,
+            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v8,
             read_frame, write_frame,
         };
 
@@ -1367,7 +1367,7 @@ mod tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
-                    18 => encode_api_versions_v2(corr),
+                    18 => encode_api_versions_v4(corr),
                     3 => {
                         metadata_calls += 1;
                         // Startup has leader 1; refresh during election returns leader -1.

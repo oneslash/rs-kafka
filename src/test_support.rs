@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use crate::codecs::ToByte;
+use crate::codecs::{ToByte, Writer};
 
 pub(crate) struct RawRequest {
     pub api_key: i16,
@@ -39,38 +39,42 @@ pub(crate) fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
     stream.write_all(payload).unwrap();
 }
 
-pub(crate) fn encode_api_versions_v2(correlation_id: i32) -> Vec<u8> {
-    encode_api_versions_v2_ranges(
+pub(crate) fn encode_api_versions_v4(correlation_id: i32) -> Vec<u8> {
+    encode_api_versions_v4_ranges(
         correlation_id,
         &[
-            (0, 0, 8),
-            (1, 0, 11),
-            (2, 0, 5),
-            (3, 0, 8),
-            (8, 0, 7),
-            (9, 0, 5),
-            (10, 0, 2),
+            (0, 0, 13),
+            (1, 4, 18),
+            (2, 1, 11),
+            (3, 0, 13),
+            (8, 2, 10),
+            (9, 1, 10),
+            (10, 0, 6),
             (17, 0, 1),
-            (18, 0, 2),
-            (36, 0, 1),
+            (18, 0, 4),
+            (36, 0, 2),
         ],
     )
 }
 
-pub(crate) fn encode_api_versions_v2_ranges(
+pub(crate) fn encode_api_versions_v4_ranges(
     correlation_id: i32,
     keys: &[(i16, i16, i16)],
 ) -> Vec<u8> {
     let mut buf = Vec::new();
-    correlation_id.encode(&mut buf).unwrap();
-    (0i16).encode(&mut buf).unwrap(); // error_code
-    (keys.len() as i32).encode(&mut buf).unwrap();
-    for &(key, min, max) in keys {
-        key.encode(&mut buf).unwrap();
-        min.encode(&mut buf).unwrap();
-        max.encode(&mut buf).unwrap();
-    }
-    (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
+    let mut w = Writer::new(&mut buf, true);
+    w.i32(correlation_id); // ResponseHeader v0 (always non-flexible for ApiVersions)
+    w.i16(0); // error_code
+    w.array(keys, |w, &(key, min, max)| {
+        w.i16(key);
+        w.i16(min);
+        w.i16(max);
+        w.tags();
+        Ok(())
+    })
+    .unwrap();
+    w.i32(0); // throttle_time_ms
+    w.tags();
     buf
 }
 

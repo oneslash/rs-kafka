@@ -508,11 +508,40 @@ impl KafkaConnection {
 
     fn negotiate_api_versions(&mut self, client_id: &str) -> Result<()> {
         let req = ApiVersionsRequest::new();
+        let mut version = ApiVersionsRequest::MAX_VERSION;
+
         let corr = self.next_correlation_id();
-        let bytes =
-            protocol::encode_request(&req, ApiVersionsRequest::MAX_VERSION, corr, client_id)?;
+        let bytes = protocol::encode_request(&req, version, corr, client_id)?;
         let frame = self.round_trip(&bytes, corr)?;
-        let resp = req.decode(ApiVersionsRequest::MAX_VERSION, frame)?;
+        let mut resp = req.decode(version, frame)?;
+
+        // Per KIP-511, if the broker rejects our preferred ApiVersions version
+        // (e.g. v4 on a broker supporting only v3), it returns UNSUPPORTED_VERSION
+        // with the v0 body containing its supported ApiVersions range. Retry once
+        // on the same socket if its max version is >= MIN_VERSION.
+        if resp.error_code == KafkaCode::UnsupportedVersion.code() {
+            let Some(range) = resp.api_range(ApiVersionsRequest::API_KEY) else {
+                return Err(Error::UnsupportedApiVersion {
+                    api_key: ApiVersionsRequest::API_KEY,
+                    broker_min: -1,
+                    broker_max: -1,
+                });
+            };
+            let fallback = range.max_version.min(ApiVersionsRequest::MAX_VERSION);
+            if fallback < ApiVersionsRequest::MIN_VERSION || fallback == version {
+                return Err(Error::UnsupportedApiVersion {
+                    api_key: ApiVersionsRequest::API_KEY,
+                    broker_min: range.min_version,
+                    broker_max: range.max_version,
+                });
+            }
+            version = fallback;
+            let corr = self.next_correlation_id();
+            let bytes = protocol::encode_request(&req, version, corr, client_id)?;
+            let frame = self.round_trip(&bytes, corr)?;
+            resp = req.decode(version, frame)?;
+        }
+
         let versions = resp.into_broker_api_versions()?;
         self.broker_api_versions = Some(versions);
         Ok(())
@@ -605,7 +634,7 @@ mod tests {
     use crate::codecs::Writer;
     use crate::error::Error;
     use crate::protocol::{BrokerApiVersions, Request};
-    use crate::test_support::{encode_api_versions_v2_ranges, read_frame, write_frame};
+    use crate::test_support::{encode_api_versions_v4_ranges, read_frame, write_frame};
 
     const HOST: &str = "mock-broker";
 
@@ -773,9 +802,10 @@ mod tests {
             let (mut stream, _) = listener_a.accept().unwrap();
             let api_req = read_frame(&mut stream).unwrap();
             assert_eq!(api_req.api_key, 18);
+            assert_eq!(api_req.api_version, 4);
             write_frame(
                 &mut stream,
-                &encode_api_versions_v2_ranges(api_req.correlation_id, &[(18, 0, 2), (99, 1, 2)]),
+                &encode_api_versions_v4_ranges(api_req.correlation_id, &[(18, 0, 4), (99, 1, 2)]),
             );
             let req = read_frame(&mut stream).unwrap();
             write_frame(&mut stream, &req.correlation_id.to_be_bytes());
@@ -786,9 +816,10 @@ mod tests {
             let (mut stream, _) = listener_b.accept().unwrap();
             let api_req = read_frame(&mut stream).unwrap();
             assert_eq!(api_req.api_key, 18);
+            assert_eq!(api_req.api_version, 4);
             write_frame(
                 &mut stream,
-                &encode_api_versions_v2_ranges(api_req.correlation_id, &[(18, 0, 2), (99, 1, 5)]),
+                &encode_api_versions_v4_ranges(api_req.correlation_id, &[(18, 0, 4), (99, 1, 5)]),
             );
             let req = read_frame(&mut stream).unwrap();
             write_frame(&mut stream, &req.correlation_id.to_be_bytes());
@@ -854,5 +885,85 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(ver, 3);
         assert_eq!(corr, 1);
+    }
+
+    #[test]
+    fn api_versions_v4_unsupported_falls_back_to_v3_on_same_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let broker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let first = read_frame(&mut stream).unwrap();
+            assert_eq!(first.api_key, 18);
+            assert_eq!(first.api_version, 4);
+            let mut v0_err = Vec::new();
+            {
+                let mut w = Writer::new(&mut v0_err, false);
+                w.i32(first.correlation_id);
+                w.i16(crate::error::KafkaCode::UnsupportedVersion.code());
+                w.i32(1);
+                w.i16(18);
+                w.i16(0);
+                w.i16(3);
+            }
+            write_frame(&mut stream, &v0_err);
+
+            let second = read_frame(&mut stream).unwrap();
+            assert_eq!(second.api_key, 18);
+            assert_eq!(second.api_version, 3);
+            write_frame(
+                &mut stream,
+                &encode_api_versions_v4_ranges(second.correlation_id, &[(18, 0, 3), (99, 1, 3)]),
+            );
+
+            let req = read_frame(&mut stream).unwrap();
+            write_frame(&mut stream, &req.correlation_id.to_be_bytes());
+        });
+
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
+        let (ver, _) = connections
+            .send_receive(&addr.to_string(), Instant::now(), &DummyRequest)
+            .unwrap();
+        broker.join().unwrap();
+        assert_eq!(ver, 3);
+    }
+
+    #[test]
+    fn api_versions_v0_fallback_below_v3_returns_unsupported_api_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let broker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let first = read_frame(&mut stream).unwrap();
+            let mut v0_err = Vec::new();
+            {
+                let mut w = Writer::new(&mut v0_err, false);
+                w.i32(first.correlation_id);
+                w.i16(crate::error::KafkaCode::UnsupportedVersion.code());
+                w.i32(1);
+                w.i16(18);
+                w.i16(0);
+                w.i16(2);
+            }
+            write_frame(&mut stream, &v0_err);
+        });
+
+        let mut connections =
+            Connections::new("test-client".to_owned(), None, Duration::from_secs(60));
+        let err = connections
+            .send_receive(&addr.to_string(), Instant::now(), &DummyRequest)
+            .unwrap_err();
+        broker.join().unwrap();
+        assert!(matches!(
+            err,
+            Error::UnsupportedApiVersion {
+                api_key: 18,
+                broker_min: 0,
+                broker_max: 2,
+            }
+        ));
     }
 }

@@ -604,7 +604,7 @@ mod tests {
         use std::thread;
 
         use crate::codecs::ToByte;
-        use crate::test_support::{encode_api_versions_v2, read_frame, write_frame};
+        use crate::test_support::{encode_api_versions_v4, read_frame, write_frame};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -615,7 +615,7 @@ mod tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 let resp = match req.api_key {
-                    18 => encode_api_versions_v2(corr),
+                    18 => encode_api_versions_v4(corr),
                     3 => {
                         // Two partitions: p0 has leader 1, p1 is leaderless (-1).
                         let mut buf = Vec::new();

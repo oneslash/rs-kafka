@@ -1731,7 +1731,7 @@ mod tests {
     use crate::error::{Error, KafkaCode};
     use crate::protocol;
     use crate::test_support::{
-        encode_api_versions_v2, encode_find_coordinator_v2, encode_offset_commit_v7, read_frame,
+        encode_api_versions_v4, encode_find_coordinator_v2, encode_offset_commit_v7, read_frame,
         write_frame,
     };
 
@@ -1764,7 +1764,7 @@ mod tests {
             while let Some(req) = read_frame(&mut stream) {
                 let corr = req.correlation_id;
                 match req.api_key {
-                    18 => write_frame(&mut stream, &encode_api_versions_v2(corr)),
+                    18 => write_frame(&mut stream, &encode_api_versions_v4(corr)),
                     10 => write_frame(
                         &mut stream,
                         &encode_find_coordinator_v2(corr, "127.0.0.1", port),
@@ -1831,7 +1831,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let req = read_frame(&mut stream).unwrap();
             assert_eq!(req.api_key, 18);
-            write_frame(&mut stream, &encode_api_versions_v2(req.correlation_id));
+            write_frame(&mut stream, &encode_api_versions_v4(req.correlation_id));
             // Read the OffsetCommit request and close socket abruptly.
             let req = read_frame(&mut stream).unwrap();
             assert_eq!(req.api_key, 8);
