@@ -279,31 +279,28 @@ impl Consumer {
         }
     }
 
+    fn partition_has_leader(&self, tp: &TopicPartition) -> bool {
+        let topic = self.state.topic_name(tp.topic_ref);
+        self.client
+            .topics()
+            .partitions(topic)
+            .and_then(|ps| ps.partition(tp.partition))
+            .is_some_and(|p| p.is_available())
+    }
+
     fn has_missing_leader(&self, retry_tp: Option<&TopicPartition>) -> bool {
-        let topics = self.client.topics();
-        let has_leader = |tp: &TopicPartition| {
-            let topic = self.state.topic_name(tp.topic_ref);
-            topics
-                .partitions(topic)
-                .and_then(|ps| ps.partition(tp.partition))
-                .is_some_and(|p| p.is_available())
-        };
         if let Some(tp) = retry_tp {
-            !has_leader(tp)
+            !self.partition_has_leader(tp)
         } else {
-            self.state.fetch_offsets.keys().any(|tp| !has_leader(tp))
+            self.state
+                .fetch_offsets
+                .keys()
+                .any(|tp| !self.partition_has_leader(tp))
         }
     }
 
     fn has_missing_leader_for(&self, tps: &[TopicPartition]) -> bool {
-        let topics = self.client.topics();
-        tps.iter().any(|tp| {
-            let topic = self.state.topic_name(tp.topic_ref);
-            !topics
-                .partitions(topic)
-                .and_then(|ps| ps.partition(tp.partition))
-                .is_some_and(|p| p.is_available())
-        })
+        tps.iter().any(|tp| !self.partition_has_leader(tp))
     }
 
     fn pending_reset_partitions(&self) -> Vec<TopicPartition> {
@@ -489,9 +486,16 @@ impl Consumer {
                 match maybe_entry {
                     Entry::Occupied(mut e) => {
                         let fs = e.get_mut();
+                        let was_recreated = fs.needs_reset;
                         fs.offset = offset;
                         fs.max_bytes = self.client.fetch_max_bytes_per_partition();
                         fs.needs_reset = false;
+                        if was_recreated {
+                            self.state.consumed_offsets.remove(&TopicPartition {
+                                topic_ref,
+                                partition,
+                            });
+                        }
                         Ok(())
                     }
                     Entry::Vacant(_) => Err(Error::TopicPartitionError {
@@ -1634,6 +1638,7 @@ mod tests {
             .with_auto_offset_reset(None)
             .create()
             .unwrap();
+        consumer.consume_message(TOPIC, 0, 100).unwrap();
 
         let err = consumer.poll().unwrap_err();
         assert!(matches!(err, Error::Kafka(KafkaCode::UnknownTopicId)));
@@ -1643,10 +1648,16 @@ mod tests {
         let err2 = consumer.poll().unwrap_err();
         assert!(matches!(err2, Error::Kafka(KafkaCode::UnknownTopicId)));
 
-        // Calling `seek` explicitly acknowledges the new topic and clears the
-        // sticky reset state.
+        // Calling `seek` explicitly acknowledges the new topic, clears the
+        // sticky reset state, and clears stale `consumed_offsets` so lower
+        // offsets on the recreated topic can be consumed and committed.
         consumer.seek(TOPIC, 0, 0).unwrap();
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
         let mss = consumer.poll().unwrap();
+        for ms in &mss {
+            consumer.consume_messageset(&ms).unwrap();
+        }
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), Some(0));
         let fetched: Vec<_> = mss
             .iter()
             .flat_map(|ms| ms.messages().iter().map(|m| (m.offset, m.value.to_vec())))
