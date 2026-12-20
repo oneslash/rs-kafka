@@ -18,14 +18,24 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   - Added `TopicId` (`kafkang::client::TopicId` / `kafkang::client::metadata::TopicId`) with base64url formatting.
   - Enabled KIP-516 topic IDs in `Fetch` v13–18, `OffsetCommit` v10, `OffsetFetch` v10, and `Produce` v13, with automatic per-request fallback to name-based flexible versions (`Fetch` v12, `OffsetCommit`/`OffsetFetch` v9, `Produce` v12) when a topic ID is unavailable or unsupported by the broker.
   - Added `Topic::id()`, `Topics::id(&str)`, `Partition::leader_epoch()`, `Broker::rack()`, and `KafkaClient::cluster_id()`.
-  - Guarded metadata updates against stale `leader_epoch` regressions and handled topic delete-and-recreate (`TopicId` changes): `Consumer::poll` refreshes metadata on `KafkaCode::invalidates_metadata()` errors (including `UNKNOWN_TOPIC_ID`) and resets affected partitions using `auto_offset_reset` when configured (or returns `Error::Kafka(KafkaCode::UnknownTopicId)` when disabled).
+  - Guarded metadata updates against stale `leader_epoch` regressions and handled topic delete-and-recreate (`TopicId` changes):
+    - `Consumer::poll` tracks each assigned topic's last known `TopicId` across deletions and failed resets, refreshes metadata on `KafkaCode::invalidates_metadata()` errors (including `UNKNOWN_TOPIC_ID`), and resets affected partitions using `auto_offset_reset` when enabled (or keeps returning `Error::Kafka(KafkaCode::UnknownTopicId)` until `seek(...)` when disabled).
+    - `KafkaClient::commit_offsets`, `fetch_group_offsets`, and `fetch_group_topic_offset` automatically refresh metadata and retry once on `UNKNOWN_TOPIC_ID` / `INCONSISTENT_TOPIC_ID`.
+    - `Producer::send_all` refreshes metadata and retries on `KafkaCode::invalidates_metadata()` (including `UNKNOWN_TOPIC_ID`), re-running the partitioner for unpinned records when a recreated topic shrinks its partition count.
 - **Expanded Kafka 4.4 error table & helpers**:
   - Expanded `KafkaCode` to all Apache Kafka 4.4 error codes (`-1..=136`) plus `KafkaCode::Other(i16)` for forward compatibility.
   - Added `KafkaCode::from_code`, `KafkaCode::code`, `KafkaCode::is_retriable`, `KafkaCode::invalidates_metadata`, and `Error::UnsupportedApiVersion { api_key, broker_min, broker_max }`.
 
+### Changed
+
+- `Metadata` v13 top-level error codes (such as `REBOOTSTRAP_REQUIRED`) now cause `load_metadata` / `load_metadata_all` to return `Err(Error::Kafka(..))` instead of applying the response.
+- `Consumer::poll` and `Producer::send_all` now refresh metadata and retry on the full `KafkaCode::invalidates_metadata()` set (not only `NotLeaderForPartition` / `LeaderNotAvailable` / `UnknownTopicOrPartition`).
+- `ListOffsets` v10+ sets `TimeoutMs` from the connection `rw_timeout` with headroom below the socket timeout (defaulting to `30_000` ms when `rw_timeout` is unset).
+- `Consumer::poll` may return `Error::Kafka(KafkaCode::UnknownTopicId)` when a subscribed topic is recreated and `auto_offset_reset` is disabled (`None`).
+
 ### Breaking Changes
 
-- **Minimum Kafka wire floor is now Kafka 3.1+** (flexible versions only; CI tested against Kafka 4.1.2, 4.2.2, 4.3.2, and 4.4.0).
+- **Minimum Kafka wire floor is now Kafka 3.1+** (flexible versions only; CI matrix covers Kafka 4.1.2, 4.2.2, 4.3.2, and 4.4.0).
 - Removed `GroupOffsetStorage::Zookeeper` and legacy KIP-896-deleted protocol paths (pre-v2 `RecordBatch` magic-0 `ProtocolMessage` support). Use `GroupOffsetStorage::Kafka`.
 - Marked `KafkaCode` and `Error` as `#[non_exhaustive]` and replaced `KafkaCode` `#[repr(i16)]` numeric casts with `KafkaCode::code()`.
 - Changed `kafkang::client::fetch::Topic::topic(&self) -> &str` so the returned slice borrows `&self` (backing topic name resolved from `TopicId` on `Fetch` v13+).

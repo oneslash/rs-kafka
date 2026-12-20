@@ -64,11 +64,6 @@ impl Request for ApiVersionsRequest {
 
     type Response = ApiVersionsResponse;
 
-    /// Per KIP-511, `ApiVersionsResponse` always uses ResponseHeader v0 (no header tags).
-    fn response_header_flexible(_version: i16) -> bool {
-        false
-    }
-
     fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
         w.string(&self.software_name)?;
         w.string(&self.software_version)?;

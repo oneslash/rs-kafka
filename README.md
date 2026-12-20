@@ -8,7 +8,7 @@ This project has new features such as:
 
 - KIP-482 flexible wire protocol, KIP-516 Topic IDs, and dynamic per-broker API version negotiation
 - Configurable TLS backend: Rustls (default) or OpenSSL
-- Supports modern KRaft-era Apache Kafka (3.1+ wire floor, CI tested on 4.1.2–4.4.0)
+- Supports modern Apache Kafka (3.1+ wire floor, CI tested on 4.1.2–4.4.0)
 - Rust 2024
 
 ## Documentation

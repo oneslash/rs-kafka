@@ -50,6 +50,7 @@ Both `KafkaCode` and `Error` are now `#[non_exhaustive]`, and `KafkaCode` includ
 
 - Add a wildcard arm (`_ => ...`) to any `match` over `KafkaCode` or `Error`.
 - Replace `kafka_code as i16` with `kafka_code.code()`.
+- Compare numeric/future error codes via `.code()` rather than matching `KafkaCode::Other(n)`: a future minor release that names code `n` will decode it into the new named variant instead of `Other(n)`, and `KafkaCode::Other(3) != KafkaCode::UnknownTopicOrPartition`.
 - Use `KafkaCode::from_code(i16)` (or `KafkaCode::from_protocol(i16)`), `KafkaCode::is_retriable()`, and `KafkaCode::invalidates_metadata()` instead of custom match tables.
 
 ```rust
@@ -68,10 +69,15 @@ On `Fetch` v13+, Kafka brokers return a 16-byte `TopicId` instead of a topic nam
 
 ### 4) Consumer topic delete-and-recreate (`UNKNOWN_TOPIC_ID`)
 
-When a subscribed topic is deleted and recreated while a `Consumer` is running, the broker returns `KafkaCode::UnknownTopicId` on `Fetch` v13+. `Consumer::poll()` refreshes metadata and detects the `TopicId` change:
+When a subscribed topic is deleted and recreated while a `Consumer` is running, the broker returns `KafkaCode::UnknownTopicId` on `Fetch` v13+. `Consumer::poll()` refreshes metadata and compares each assigned topic's new `TopicId` against its consumer-tracked last known `TopicId` (including across an intermediate deletion or a transient `ListOffsets` failure):
 
-- If `auto_offset_reset` is enabled (the default: `Some(FetchOffset::Earliest)` / configured fallback), `Consumer` resets the recreated topic's partitions via `ListOffsets`, clears stale `consumed_offsets`, and resumes polling from the recreated topic.
-- If `with_auto_offset_reset(None)` was configured, `Consumer::poll()` returns `Err(Error::Kafka(KafkaCode::UnknownTopicId))`.
+- If `auto_offset_reset` is enabled (by default inherited from `fallback_offset`, which defaults to `Some(FetchOffset::Latest)`; `FetchOffset::ByTime(_)` defaults `auto_offset_reset` to `None`), `Consumer` atomically resets the recreated topic's partitions via `ListOffsets`, clears stale `consumed_offsets`, and resumes polling from the recreated topic.
+- If `auto_offset_reset` is `None` (e.g. via `with_auto_offset_reset(None)` or `FetchOffset::ByTime(_)` without an explicit reset policy), `Consumer::poll()` returns `Err(Error::Kafka(KafkaCode::UnknownTopicId))` on every poll until the application calls `Consumer::seek(..)` for the affected partitions.
+
+For lower-level `KafkaClient` usage:
+
+- `KafkaClient::commit_offsets`, `fetch_group_offsets`, and `fetch_group_topic_offset` automatically refresh metadata and retry once on `UnknownTopicId` / `InconsistentTopicId`.
+- `KafkaClient::fetch_messages` is a low-level single-shot RPC and surfaces per-partition `UnknownTopicId` directly; callers should refresh metadata with `load_metadata` before retrying.
 
 ## New metadata APIs
 

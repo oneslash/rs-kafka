@@ -13,7 +13,6 @@ pub(crate) struct Reader<'a> {
     flexible: bool,
 }
 
-#[allow(dead_code)]
 impl<'a> Reader<'a> {
     #[inline]
     pub(crate) fn new(data: &'a [u8], flexible: bool) -> Self {
@@ -25,16 +24,7 @@ impl<'a> Reader<'a> {
         self.flexible = flexible;
     }
 
-    #[inline]
-    pub(crate) fn is_flexible(&self) -> bool {
-        self.flexible
-    }
-
-    #[inline]
-    pub(crate) fn rest(&self) -> &'a [u8] {
-        self.data
-    }
-
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.data.is_empty()
@@ -48,11 +38,6 @@ impl<'a> Reader<'a> {
             self.data = rest;
             Ok(head)
         }
-    }
-
-    #[inline]
-    pub(crate) fn i8(&mut self) -> Result<i8> {
-        self.read_exact(1).map(|x| x[0] as i8)
     }
 
     #[inline]
@@ -232,21 +217,6 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    pub(crate) fn nullable_array<T, F>(&mut self, mut f: F) -> Result<Option<Vec<T>>>
-    where
-        F: FnMut(&mut Self) -> Result<T>,
-    {
-        let Some(n) = self.nullable_array_len()? else {
-            return Ok(None);
-        };
-        let cap = n.min(self.data.len()).min(MAX_PREALLOC_ELEMS);
-        let mut out = Vec::with_capacity(cap);
-        for _ in 0..n {
-            out.push(f(self)?);
-        }
-        Ok(Some(out))
-    }
-
     /// Skips a `TAG_BUFFER` when decoding a flexible version; no-op otherwise.
     pub(crate) fn skip_tags(&mut self) -> Result<()> {
         if self.flexible {
@@ -324,7 +294,7 @@ mod flexible_codec_tests {
                 Ok(())
             })
             .unwrap();
-            w.nullable_array::<i32, _>(None, |_, _| Ok(())).unwrap();
+            w.nullable_array_len(None).unwrap();
             w.tags();
         }
 
@@ -340,7 +310,7 @@ mod flexible_codec_tests {
         assert_eq!(r.bytes().unwrap(), b"xy");
         assert_eq!(r.nullable_bytes().unwrap(), None);
         assert_eq!(r.array(Reader::i32).unwrap(), vec![10, 20]);
-        assert_eq!(r.nullable_array(Reader::i32).unwrap(), None);
+        assert_eq!(r.nullable_array_len().unwrap(), None);
         r.skip_tags().unwrap();
         assert!(r.is_empty());
 
@@ -354,7 +324,7 @@ mod flexible_codec_tests {
                 let _ = r.bytes()?;
                 let _ = r.nullable_bytes()?;
                 let _ = r.array(Reader::i32)?;
-                let _ = r.nullable_array(Reader::i32)?;
+                let _ = r.nullable_array_len()?;
                 r.skip_tags()?;
                 Ok(())
             })();

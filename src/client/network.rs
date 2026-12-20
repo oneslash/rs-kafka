@@ -175,7 +175,6 @@ impl Connections {
         self.config.idle_timeout
     }
 
-    #[allow(dead_code)]
     pub fn rw_timeout(&self) -> Option<Duration> {
         self.config.rw_timeout
     }
