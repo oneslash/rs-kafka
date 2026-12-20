@@ -873,34 +873,13 @@ impl KafkaClient {
         topics: &[T],
         allow_auto_topic_creation: bool,
     ) -> Result<protocol::MetadataResponse> {
-        let mut last_error: Option<Error> = None;
-
-        let mut hosts = self.config.hosts.clone();
-        for host in self.state.broker_hosts() {
-            if !hosts.contains(&host) {
-                hosts.push(host);
-            }
-        }
-
-        let req = protocol::MetadataRequest::new_with_auto_topic_creation(
+        __fetch_metadata_with_auto_create(
             topics,
             allow_auto_topic_creation,
-        );
-        for host in &hosts {
-            debug!("fetch_metadata: requesting metadata from {}", host);
-            let now = Instant::now();
-            match self.conn_pool.send_receive(host, now, &req) {
-                Ok(response) => return Ok(response),
-                Err(e) => {
-                    debug!(
-                        "fetch_metadata: failed to request metadata from {}: {}",
-                        host, e
-                    );
-                    last_error = Some(e);
-                }
-            }
-        }
-        Err(last_error.unwrap_or(Error::NoHostReachable))
+            &self.state,
+            &mut self.conn_pool,
+            &self.config,
+        )
     }
 
     /// Fetch offsets for a list of topics
@@ -969,10 +948,7 @@ impl KafkaClient {
 
         let state = &self.state;
 
-        let timeout_ms = self
-            .conn_pool
-            .rw_timeout()
-            .map_or(30_000, |d| i32::try_from(d.as_millis()).unwrap_or(i32::MAX));
+        let timeout_ms = list_offsets_timeout_ms(self.conn_pool.rw_timeout());
 
         // Map topic and partition to the corresponding broker
         let mut reqs: HashMap<&str, protocol::ListOffsetsRequest<'_>> =
@@ -1295,7 +1271,7 @@ impl KafkaClient {
                     debug!("commit_offsets: no offsets provided");
                     Ok(())
                 } else {
-                    __commit_offsets(&req, &mut self.state, &mut self.conn_pool, &self.config)
+                    __commit_offsets(&mut req, &mut self.state, &mut self.conn_pool, &self.config)
                 }
             }
             None => Err(Error::UnsetOffsetStorage),
@@ -1364,7 +1340,7 @@ impl KafkaClient {
                         return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
                     }
                 }
-                __fetch_group_offsets(&req, &mut self.state, &mut self.conn_pool, &self.config)
+                __fetch_group_offsets(&mut req, &mut self.state, &mut self.conn_pool, &self.config)
             }
             None => Err(Error::UnsetOffsetStorage),
         }
@@ -1400,16 +1376,14 @@ impl KafkaClient {
                     }
                 }
 
-                Ok(
-                    __fetch_group_offsets(
-                        &req,
-                        &mut self.state,
-                        &mut self.conn_pool,
-                        &self.config,
-                    )?
-                    .remove(topic)
-                    .unwrap_or_default(),
-                )
+                Ok(__fetch_group_offsets(
+                    &mut req,
+                    &mut self.state,
+                    &mut self.conn_pool,
+                    &self.config,
+                )?
+                .remove(topic)
+                .unwrap_or_default())
             }
             None => Err(Error::UnsetOffsetStorage),
         }
@@ -1512,13 +1486,72 @@ fn __get_group_coordinator<'a>(
         .ok_or(Error::Kafka(KafkaCode::GroupCoordinatorNotAvailable))
 }
 
+fn list_offsets_timeout_ms(rw_timeout: Option<Duration>) -> i32 {
+    let Some(rw) = rw_timeout else {
+        return 30_000;
+    };
+    let rw_ms = rw.as_millis();
+    // Leave headroom below the socket read timeout so a slow broker returns
+    // REQUEST_TIMED_OUT cleanly instead of tripping a client I/O timeout and
+    // evicting the pooled connection.
+    let margin = (rw_ms / 5).min(5_000);
+    let effective = rw_ms.saturating_sub(margin).max(1);
+    i32::try_from(effective).unwrap_or(i32::MAX)
+}
+
+fn __fetch_metadata_with_auto_create<T: AsRef<str>>(
+    topics: &[T],
+    allow_auto_topic_creation: bool,
+    state: &state::ClientState,
+    conn_pool: &mut network::Connections,
+    config: &ClientConfig,
+) -> Result<protocol::MetadataResponse> {
+    let mut last_error: Option<Error> = None;
+
+    let mut hosts = config.hosts.clone();
+    for host in state.broker_hosts() {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+
+    let req =
+        protocol::MetadataRequest::new_with_auto_topic_creation(topics, allow_auto_topic_creation);
+    for host in &hosts {
+        debug!("fetch_metadata: requesting metadata from {}", host);
+        let now = Instant::now();
+        match conn_pool.send_receive(host, now, &req) {
+            Ok(response) => return Ok(response),
+            Err(e) => {
+                debug!(
+                    "fetch_metadata: failed to request metadata from {}: {}",
+                    host, e
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+    Err(last_error.unwrap_or(Error::NoHostReachable))
+}
+
+fn __refresh_metadata_no_auto_create<T: AsRef<str>>(
+    topics: &[T],
+    state: &mut state::ClientState,
+    conn_pool: &mut network::Connections,
+    config: &ClientConfig,
+) -> Result<()> {
+    let resp = __fetch_metadata_with_auto_create(topics, false, state, conn_pool, config)?;
+    state.update_metadata(resp)
+}
+
 fn __commit_offsets(
-    req: &protocol::OffsetCommitRequest<'_, '_>,
+    req: &mut protocol::OffsetCommitRequest<'_, '_>,
     state: &mut state::ClientState,
     conn_pool: &mut network::Connections,
     config: &ClientConfig,
 ) -> Result<()> {
     let mut attempt = 1;
+    let mut refreshed_metadata = false;
     loop {
         let now = Instant::now();
 
@@ -1538,6 +1571,7 @@ fn __commit_offsets(
         };
 
         let mut retry_code = None;
+        let mut stale_topic_id = None;
 
         'rproc: for tp in tps {
             for p in tp.partitions {
@@ -1559,12 +1593,37 @@ fn __commit_offsets(
                         retry_code = Some(e);
                         break 'rproc;
                     }
+                    Some(e @ (KafkaCode::UnknownTopicId | KafkaCode::InconsistentTopicId)) => {
+                        stale_topic_id = Some(e);
+                        break 'rproc;
+                    }
                     Some(code) => {
                         // ~ immediately abort with the error
                         return Err(Error::Kafka(code));
                     }
                 }
             }
+        }
+        if let Some(code) = stale_topic_id {
+            if refreshed_metadata {
+                return Err(Error::Kafka(code));
+            }
+            refreshed_metadata = true;
+            let topics: Vec<&str> = req.topic_partitions.iter().map(|tp| tp.topic).collect();
+            debug!(
+                "commit_offsets: refreshing metadata after {:?} for {:?}",
+                code, topics
+            );
+            __refresh_metadata_no_auto_create(&topics, state, conn_pool, config)?;
+            for tp in &mut req.topic_partitions {
+                for p in &tp.partitions {
+                    if !state.contains_topic_partition(tp.topic, p.partition) {
+                        return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+                    }
+                }
+                tp.topic_id = state.topic_id(tp.topic);
+            }
+            continue;
         }
         match retry_code {
             Some(e) => {
@@ -1587,12 +1646,13 @@ fn __commit_offsets(
 }
 
 fn __fetch_group_offsets(
-    req: &protocol::OffsetFetchRequest<'_, '_>,
+    req: &mut protocol::OffsetFetchRequest<'_, '_>,
     state: &mut state::ClientState,
     conn_pool: &mut network::Connections,
     config: &ClientConfig,
 ) -> Result<HashMap<String, Vec<PartitionOffset>>> {
     let mut attempt = 1;
+    let mut refreshed_metadata = false;
     loop {
         let now = Instant::now();
 
@@ -1614,6 +1674,7 @@ fn __fetch_group_offsets(
         debug!("fetch_group_offsets: received response: {:#?}", r);
 
         let mut retry_code = None;
+        let mut stale_topic_id = None;
         if let Some(group_error) = r.group_error() {
             match group_error {
                 Error::Kafka(e @ KafkaCode::GroupLoadInProgress) => {
@@ -1666,6 +1727,12 @@ fn __fetch_group_offsets(
                         retry_code = Some(e);
                         break 'rproc;
                     }
+                    Err(Error::Kafka(
+                        e @ (KafkaCode::UnknownTopicId | KafkaCode::InconsistentTopicId),
+                    )) => {
+                        stale_topic_id = Some(e);
+                        break 'rproc;
+                    }
                     Err(e) => {
                         // ~ immediately abort with the error
                         return Err(e);
@@ -1674,6 +1741,28 @@ fn __fetch_group_offsets(
             }
 
             topic_map.insert(tp.topic, partition_offsets);
+        }
+
+        if let Some(code) = stale_topic_id {
+            if refreshed_metadata {
+                return Err(Error::Kafka(code));
+            }
+            refreshed_metadata = true;
+            let topics: Vec<&str> = req.topic_partitions.iter().map(|tp| tp.topic).collect();
+            debug!(
+                "fetch_group_offsets: refreshing metadata after {:?} for {:?}",
+                code, topics
+            );
+            __refresh_metadata_no_auto_create(&topics, state, conn_pool, config)?;
+            for tp in &mut req.topic_partitions {
+                for p in &tp.partitions {
+                    if !state.contains_topic_partition(tp.topic, p.partition) {
+                        return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+                    }
+                }
+                tp.topic_id = state.topic_id(tp.topic);
+            }
+            continue;
         }
 
         // ~ have we processed the result successfully or shall we
@@ -2007,5 +2096,135 @@ mod tests {
             assert_eq!(fetched.len(), 1);
             assert_eq!(fetched[0].offset, 77);
         }
+    }
+
+    #[test]
+    fn offset_commit_and_fetch_v10_refresh_metadata_on_unknown_topic_id() {
+        use crate::codecs::Writer;
+        use crate::test_support::encode_single_partition_metadata_v13_with_id;
+        use crate::utils::TopicId;
+
+        let id1 = TopicId::from_bytes([0x11; 16]);
+        let id2 = TopicId::from_bytes([0x22; 16]);
+        let id3 = TopicId::from_bytes([0x33; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut metadata_calls = 0usize;
+            let mut commit_calls = 0usize;
+            let mut fetch_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        metadata_calls += 1;
+                        let tid = match metadata_calls {
+                            1 => id1,
+                            2 => id2,
+                            _ => id3,
+                        };
+                        encode_single_partition_metadata_v13_with_id(corr, port, "t1", tid, 1)
+                    }
+                    10 => encode_find_coordinator_v6(corr, "g1", "127.0.0.1", port),
+                    8 => {
+                        assert_eq!(req.api_version, 10);
+                        commit_calls += 1;
+                        let (tid, err) = if commit_calls == 1 {
+                            assert!(req.body.windows(16).any(|b| b == id1.as_bytes()));
+                            (id1, KafkaCode::UnknownTopicId.code())
+                        } else {
+                            assert!(req.body.windows(16).any(|b| b == id2.as_bytes()));
+                            (id2, 0)
+                        };
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.i32(0);
+                        w.array_len(1).unwrap();
+                        w.uuid(tid);
+                        w.array_len(1).unwrap();
+                        w.i32(0);
+                        w.i16(err);
+                        w.tags();
+                        w.tags();
+                        w.tags();
+                        buf
+                    }
+                    9 => {
+                        assert_eq!(req.api_version, 10);
+                        fetch_calls += 1;
+                        let (tid, err, offset) = if fetch_calls == 1 {
+                            assert!(req.body.windows(16).any(|b| b == id2.as_bytes()));
+                            (id2, KafkaCode::UnknownTopicId.code(), -1)
+                        } else {
+                            assert!(req.body.windows(16).any(|b| b == id3.as_bytes()));
+                            (id3, 0, 88)
+                        };
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.i32(0);
+                        w.array_len(1).unwrap();
+                        w.string("g1").unwrap();
+                        w.array_len(1).unwrap();
+                        w.uuid(tid);
+                        w.array_len(1).unwrap();
+                        w.i32(0);
+                        w.i64(offset);
+                        w.i32(0);
+                        w.nullable_string(None).unwrap();
+                        w.i16(err);
+                        w.tags();
+                        w.tags();
+                        w.i16(0);
+                        w.tags();
+                        w.tags();
+                        buf
+                    }
+                    other => panic!("unexpected api_key {other}"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            (metadata_calls, commit_calls, fetch_calls)
+        });
+
+        let mut client = KafkaClient::new(vec![addr.to_string()]);
+        client.set_group_offset_storage(Some(GroupOffsetStorage::Kafka));
+        client.load_metadata(&["t1"]).unwrap();
+
+        client.commit_offset("g1", "t1", 0, 88).unwrap();
+        let fetched = client.fetch_group_topic_offset("g1", "t1").unwrap();
+        drop(client);
+
+        let (metadata_calls, commit_calls, fetch_calls) = server.join().unwrap();
+        assert_eq!(metadata_calls, 3);
+        assert_eq!(commit_calls, 2);
+        assert_eq!(fetch_calls, 2);
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].offset, 88);
+    }
+
+    #[test]
+    fn list_offsets_timeout_leaves_headroom_below_rw_timeout() {
+        assert_eq!(super::list_offsets_timeout_ms(None), 30_000);
+        assert_eq!(
+            super::list_offsets_timeout_ms(Some(Duration::from_secs(60))),
+            55_000
+        );
+        assert_eq!(
+            super::list_offsets_timeout_ms(Some(Duration::from_secs(10))),
+            8_000
+        );
+        assert_eq!(
+            super::list_offsets_timeout_ms(Some(Duration::from_millis(1))),
+            1
+        );
     }
 }
