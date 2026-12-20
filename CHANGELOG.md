@@ -11,26 +11,29 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Added
 
 - **LZ4 & ZSTD compression codecs** (both enabled by default via Cargo features `lz4` and `zstd`):
-  - Added `Compression::LZ4` (`lz4_flex`, Kafka-compatible independent 64 KiB blocks with `FLG = 0x60`, `BD = 0x40`) and `Compression::ZSTD` (`zstd`, default level 3 matching Kafka's `compression.zstd.level`).
-  - Enforced the per-partition `max_decompressed_bytes` limit consistently across `GZIP`, `SNAPPY`, `LZ4`, and `ZSTD` batches (including mixed-codec record sets) using a shared bounded reader.
+  - Added `Compression::LZ4` (`lz4_flex`, Kafka-compatible independent 64 KiB blocks with `FLG = 0x60`, `BD = 0x40`, plus strict single-frame structural validation rejecting truncated frames, empty uncompressed blocks, concatenated frames, and trailing garbage) and `Compression::ZSTD` (`zstd`, default level 3 matching Kafka's `compression.zstd.level`).
+  - Enforced the per-partition `max_decompressed_bytes` limit consistently across `GZIP`, `SNAPPY`, `LZ4`, and `ZSTD` batches (including mixed-codec record sets); `GZIP`, `LZ4`, and `ZSTD` share a bounded reader while `SNAPPY` enforces the limit in its Xerial decoder.
 - **Record headers (KIP-82) on produce and consume**:
   - Added `Header<'a>` (`kafkang::client::Header`, `kafkang::client::fetch::Header`, `kafkang::consumer::Header`, `kafkang::producer::Header`) with `Header::new`, `Header::null`, and `Header::into_owned`, preserving wire order, duplicate keys, and distinguishing Kafka `null` values (`None`) from empty (`Some(&[])`) values.
   - Added `Record::headers` / `Record::with_header` / `Record::with_headers` and `ProduceMessage::headers` / `ProduceMessage::with_headers`.
-  - Exposed `headers: Vec<Header<'a>>` on `fetch::Message<'a>`, decoding invalid UTF-8 header keys lossily (matching Apache Kafka's Java client) so malformed headers never stall partition consumption.
+  - Exposed `headers: Vec<Header<'a>>` on `fetch::Message<'a>`, decoding invalid UTF-8 header keys lossily (matching Apache Kafka's Java client) so invalid UTF-8 header keys never stall partition consumption, bounding materialized header memory against `max_decompressed_bytes` with fallible allocation, and skipping header allocations for records filtered out by `req_offset`.
 - **Per-record timestamps on produce and consume**:
-  - Added `TimestampType` (`CreateTime` / `LogAppendTime`) and exposed `timestamp: i64` and `timestamp_type: TimestampType` on `fetch::Message<'a>` (using batch `max_timestamp` for `LogAppendTime` and `base_timestamp.wrapping_add(timestamp_delta)` for `CreateTime`).
+  - Added `#[non_exhaustive]` `TimestampType` (`CreateTime` / `LogAppendTime`) and exposed `timestamp: i64` and `timestamp_type: TimestampType` on `fetch::Message<'a>` (using batch `max_timestamp` for `LogAppendTime` and `base_timestamp.wrapping_add(timestamp_delta)` for `CreateTime`).
   - Added `Record::timestamp` / `Record::with_timestamp` and `ProduceMessage::timestamp` / `ProduceMessage::with_timestamp`, supporting negative/positive per-record timestamp deltas and accurate batch `max_timestamp`.
-  - `Producer::send_all` rejects negative timestamps upfront with `Error::Kafka(KafkaCode::InvalidTimestamp)` and assigns a single default timestamp per call so retries preserve identical timestamps and headers.
+  - Both `KafkaClient::produce_messages` and `Producer::send_all` reject negative timestamps upfront with `Error::Kafka(KafkaCode::InvalidTimestamp)` before dispatching requests to any broker; `Producer::send_all` assigns a single default timestamp per call so retries preserve identical timestamps and headers.
 
 ### Changed
 
-- Derived `Copy`, `Clone` on `ProduceMessage` and `PartialEq`, `Eq` on `Compression`.
+- Removed the `rust-version` MSRV pin from `Cargo.toml` and switched CI/release workflows to `stable` on Rust 2024 edition; modernized the codebase to Rust 2024 idioms (`let`-chains, `as_chunks`, `io::Error::other`, `rustls` `builder_with_provider`, explicit `tracing` imports, removing legacy `extern crate`, `lazy_static`, and `unsafe { buf.set_len(0) }`).
+- Enforced batch-level trailing-byte validation after the declared `records_count` in `RecordBatch` decoding (matching Apache Kafka's `DefaultRecordBatch`).
+- Deprecated the legacy `producer_timestamp` API (`ProducerTimestamp`, `KafkaClient::set_producer_timestamp`, `KafkaClient::producer_timestamp`, `producer::Builder::with_timestamp`); outgoing v2 batches are always encoded as `CreateTime` so brokers never reject batches with `InvalidTimestamp` on `LogAppendTime` topics.
+- Derived `Copy`, `Clone` on `ProduceMessage`, `Clone` on `fetch::Message`, and `PartialEq`, `Eq` on `Compression`.
 - Enabled `lz4` and `zstd` in the `default` and `integration_tests` Cargo features (and in `[package.metadata.docs.rs]`).
 
 ### Breaking Changes
 
 - Changed `fetch::Message<'a>::key` and `fetch::Message<'a>::value` from `&'a [u8]` to `Option<&'a [u8]>` so Kafka `null` keys and log-compaction tombstones (`None`) are distinct from present empty payloads (`Some(&[])`). Callers that previously treated `null` and empty identically can migrate mechanically with `.unwrap_or_default()`.
-- Added fields (`timestamp`, `timestamp_type`, `headers` on `fetch::Message`; `timestamp`, `headers` on `Record` and `ProduceMessage`) and marked `Compression`, `fetch::Message`, `ProduceMessage`, and `Record` as `#[non_exhaustive]`. Construct `Record` via `Record::from_value` / `Record::from_key_value` and `ProduceMessage` via `ProduceMessage::new` (plus builder methods) instead of struct literals.
+- Added fields (`timestamp`, `timestamp_type`, `headers` on `fetch::Message`; `timestamp`, `headers` on `Record` and `ProduceMessage`) and marked `Compression`, `TimestampType`, `fetch::Message`, `ProduceMessage`, and `Record` as `#[non_exhaustive]`. Construct `Record` via `Record::from_value` / `Record::from_key_value` and `ProduceMessage` via `ProduceMessage::new` (plus builder methods) instead of struct literals.
 
 
 ## [0.5.0] 2026-12-20
