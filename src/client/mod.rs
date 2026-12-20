@@ -1447,7 +1447,13 @@ impl KafkaClientInternals for KafkaClient {
                             config.producer_timestamp,
                         )
                     })
-                    .add(msg.topic, msg.partition, msg.key, msg.value),
+                    .add(
+                        msg.topic,
+                        state.topic_id(msg.topic),
+                        msg.partition,
+                        msg.key,
+                        msg.value,
+                    ),
             }
         }
         __produce_messages(&mut self.conn_pool, reqs, required_acks == 0)
