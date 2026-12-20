@@ -8,19 +8,24 @@ use fnv::FnvHasher;
 use crate::client::metadata::Topics;
 use crate::client::{FetchGroupOffset, FetchOffset, KafkaClient};
 use crate::error::{Error, KafkaCode, Result};
+use crate::utils::TopicId;
 
 use super::assignment::{Assignment, AssignmentRef, Assignments};
 use super::config::Config;
 
 pub type PartitionHasher = BuildHasherDefault<FnvHasher>;
 
-// The "fetch state" for a particular topci partition.
+// The "fetch state" for a particular topic partition.
 #[derive(Debug)]
 pub struct FetchState {
     /// ~ specifies the offset which to fetch from
     pub offset: i64,
     /// ~ specifies the `max_bytes` to be fetched
     pub max_bytes: i32,
+    /// ~ true when the topic was recreated with a new `TopicId` and this
+    /// partition still requires an offset reset (or explicit `seek`) before
+    /// fetching from the new topic.
+    pub needs_reset: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -56,6 +61,11 @@ pub struct State {
     /// Contains the offsets of messages marked as "consumed" (to be
     /// committed)
     pub consumed_offsets: HashMap<TopicPartition, ConsumedOffset, PartitionHasher>,
+
+    /// Last non-zero KIP-516 `TopicId` observed by this consumer for each
+    /// assigned topic. Retained even if metadata temporarily drops a deleted
+    /// topic so a subsequent recreation is still detected.
+    pub known_topic_ids: HashMap<AssignmentRef, TopicId>,
 }
 
 impl fmt::Debug for State {
@@ -98,11 +108,23 @@ impl State {
                 load_fetch_states(client, config, &assignments, &subscriptions, &consumed, n)?;
             (consumed, fetch_next)
         };
+        let mut known_topic_ids = HashMap::new();
+        {
+            let md_topics = client.topics();
+            for a in assignments.as_slice() {
+                if let Some(tid) = md_topics.id(a.topic()) {
+                    if let Some(topic_ref) = assignments.topic_ref(a.topic()) {
+                        known_topic_ids.insert(topic_ref, tid);
+                    }
+                }
+            }
+        }
         Ok(State {
             assignments,
             fetch_offsets,
             retry_partitions: VecDeque::new(),
             consumed_offsets,
+            known_topic_ids,
         })
     }
 
@@ -385,7 +407,11 @@ fn load_fetch_states(
                         topic_ref,
                         partition: p,
                     },
-                    FetchState { offset, max_bytes },
+                    FetchState {
+                        offset,
+                        max_bytes,
+                        needs_reset: false,
+                    },
                 );
             }
         }
@@ -445,7 +471,14 @@ fn load_fetch_states(
                     config.fallback_offset,
                     by_time_offset,
                 )?;
-                fetch_offsets.insert(tp, FetchState { offset, max_bytes });
+                fetch_offsets.insert(
+                    tp,
+                    FetchState {
+                        offset,
+                        max_bytes,
+                        needs_reset: false,
+                    },
+                );
             }
         }
     }
