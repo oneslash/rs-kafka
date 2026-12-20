@@ -25,12 +25,12 @@ If you only depended on OpenSSL for this crate’s TLS support, you can remove i
 You generally do not need to change crate features, because `security` remains enabled by default:
 
     [dependencies]
-    kafkang = "0.6.0"
+    kafkang = "0.6.1"
 
 If you previously disabled default features, ensure `security` is enabled if you want TLS:
 
     [dependencies]
-    kafkang = { version = "0.6.0", default-features = false, features = ["security"] }
+    kafkang = { version = "0.6.1", default-features = false, features = ["security"] }
 
 
 ## Code migration

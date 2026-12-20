@@ -28,7 +28,7 @@ Add `kafkang` to your `Cargo.toml` (published on [crates.io](https://crates.io/c
 
 ```toml
 [dependencies]
-kafkang = "0.6.0"
+kafkang = "0.6.1"
 ```
 
 ### Cargo Features
@@ -83,11 +83,11 @@ TLS support is enabled by default via the `security` feature, which uses `rustls
 ```toml
 # Default: rustls (via `security`) + all compression codecs
 [dependencies]
-kafkang = "0.6.0"
+kafkang = "0.6.1"
 
 # OpenSSL only (without compiling rustls)
 [dependencies]
-kafkang = { version = "0.6.0", default-features = false, features = ["snappy", "gzip", "lz4", "zstd", "openssl"] }
+kafkang = { version = "0.6.1", default-features = false, features = ["snappy", "gzip", "lz4", "zstd", "openssl"] }
 ```
 
 If you need a vendored OpenSSL build, add `openssl = { version = "0.10", features = ["vendored"] }` to your manifest so Cargo enables `openssl/vendored` via feature unification.
