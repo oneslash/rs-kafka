@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn test_uncompress_truncated_frame() {
         let compressed = compress(&vec![b'a'; 1024]).unwrap();
-        for cut in 1..compressed.len() {
+        for cut in 0..compressed.len() {
             assert!(
                 matches!(
                     uncompress(Cursor::new(&compressed[..cut])),

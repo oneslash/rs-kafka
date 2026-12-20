@@ -318,6 +318,25 @@ jobs:
             run_suite SNAPPY ""
             run_suite LZ4 ""
             run_suite ZSTD ""
+
+            echo "::group::Java console-consumer cross-client check (NONE/GZIP/SNAPPY/LZ4/ZSTD + headers + LogAppendTime)"
+            OUT="$("$KAFKA_HOME/bin/kafka-console-consumer.sh" \
+              --bootstrap-server 127.0.0.1:9092 \
+              --topic kafka-rust-test-logappend \
+              --from-beginning \
+              --max-messages 5 \
+              --timeout-ms 15000 \
+              --formatter-property print.timestamp=true \
+              --formatter-property print.headers=true \
+              --formatter-property print.key=true)"
+            echo "$OUT"
+            MATCHES="$(printf '%s\n' "$OUT" | grep -cE $'^LogAppendTime:[0-9]+\tmode:log-append\tk\tv$')"
+            if [[ "$MATCHES" -ne 5 ]]; then
+              echo >&2 "Expected 5 cross-client messages matching LogAppendTime + header + kv, got $MATCHES"
+              exit 1
+            fi
+            echo "::endgroup::"
+
             run_suite NONE tls rustls
             run_suite NONE tls openssl
             run_suite NONE sasl_plaintext

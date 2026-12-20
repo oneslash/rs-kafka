@@ -74,6 +74,7 @@ impl<'a> Header<'a> {
 
 /// The timestamp semantics of a fetched Kafka record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TimestampType {
     /// Timestamp was assigned by the producer when the record was created.
     CreateTime,

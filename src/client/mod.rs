@@ -17,9 +17,11 @@ use crate::utils::TimestampedPartitionOffset;
 pub use crate::utils::{Header, PartitionOffset, TimestampType, TopicId};
 
 #[cfg(feature = "producer_timestamp")]
+#[allow(deprecated)]
 pub use crate::protocol::produce::ProducerTimestamp;
 
 #[cfg(not(feature = "producer_timestamp"))]
+#[allow(deprecated)]
 use crate::protocol::produce::ProducerTimestamp;
 
 #[cfg(any(feature = "rustls", feature = "openssl"))]
@@ -91,6 +93,7 @@ pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 120_000 / DEFAULT_RETRY_BACKOFF_TIME
 pub const DEFAULT_CONNECTION_IDLE_TIMEOUT_MILLIS: u64 = 540_000;
 
 /// The default value for `KafkaClient::set_producer_timestamp(..)`
+#[allow(deprecated)]
 pub(crate) const DEFAULT_PRODUCER_TIMESTAMP: Option<ProducerTimestamp> = None;
 
 /// Client struct keeping track of brokers and topic metadata.
@@ -133,6 +136,7 @@ struct ClientConfig {
     retry_max_attempts: u32,
     // ~ producer's message timestamp option CreateTime/LogAppendTime
     #[allow(unused)]
+    #[allow(deprecated)]
     producer_timestamp: Option<ProducerTimestamp>,
 }
 
@@ -770,16 +774,24 @@ impl KafkaClient {
     }
 
     #[cfg(feature = "producer_timestamp")]
-    /// Sets the timestamp type used when producing messages (Kafka record batches).
+    #[deprecated(
+        note = "Kafka brokers assign LogAppendTime via topic config `message.timestamp.type`; outgoing v2 batches are always encoded as CreateTime. Use `ProduceMessage::with_timestamp` for per-record timestamps."
+    )]
+    #[allow(deprecated)]
+    /// Sets the legacy batch timestamp attribute option (ignored on wire; outgoing
+    /// v2 batches always use `CreateTime`).
     ///
     /// # Example
     ///
     /// ```no_run
+    /// # #[allow(deprecated)]
+    /// # fn example() {
     /// use kafkang::client::{KafkaClient, ProducerTimestamp};
     ///
-    /// let mut client = KafkaClient::new(vec!("localhost:9092".to_owned()));
+    /// let mut client = KafkaClient::new(vec!["localhost:9092".to_owned()]);
     /// client.load_metadata_all().unwrap();
     /// client.set_producer_timestamp(Some(ProducerTimestamp::CreateTime));
+    /// # }
     /// ```
     #[inline]
     pub fn set_producer_timestamp(&mut self, producer_timestamp: Option<ProducerTimestamp>) {
@@ -787,6 +799,10 @@ impl KafkaClient {
     }
 
     #[cfg(feature = "producer_timestamp")]
+    #[deprecated(
+        note = "Kafka brokers assign LogAppendTime via topic config `message.timestamp.type`; use `ProduceMessage::with_timestamp` for per-record timestamps."
+    )]
+    #[allow(deprecated)]
     /// Retrieves the current `KafkaClient::producer_timestamp` setting.
     #[inline]
     #[must_use]
@@ -1436,6 +1452,9 @@ impl KafkaClientInternals for KafkaClient {
         let mut reqs: HashMap<&str, protocol::ProduceRequest<'_, '_>> = HashMap::new();
         for msg in messages {
             let msg = msg.as_ref();
+            if msg.timestamp.is_some_and(|ts| ts < 0) {
+                return Err(Error::Kafka(KafkaCode::InvalidTimestamp));
+            }
             match state.find_broker(msg.topic, msg.partition) {
                 None => return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)),
                 Some(broker) => reqs
@@ -2248,5 +2267,129 @@ mod tests {
             super::list_offsets_timeout_ms(Some(Duration::from_millis(1))),
             1
         );
+    }
+
+    #[test]
+    fn produce_messages_rejects_negative_timestamp_before_sending_to_any_broker() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        use crate::client::{ProduceMessage, RequiredAcks};
+        use crate::codecs::Writer;
+        use crate::test_support::{encode_api_versions_v4, read_frame, write_frame};
+        use crate::utils::TopicId;
+
+        let tid = TopicId::from_bytes([0x55; 16]);
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let port1 = i32::from(addr1.port());
+        let port2 = i32::from(addr2.port());
+
+        let produce_count_b1 = Arc::new(AtomicUsize::new(0));
+        let produce_count_b2 = Arc::new(AtomicUsize::new(0));
+        let pc1 = Arc::clone(&produce_count_b1);
+        let pc2 = Arc::clone(&produce_count_b2);
+
+        let s1 = thread::spawn(move || {
+            let (mut stream, _) = l1.accept().unwrap();
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.i32(0);
+                        w.array_len(2).unwrap();
+                        for (id, port) in [(1i32, port1), (2i32, port2)] {
+                            w.i32(id);
+                            w.string("127.0.0.1").unwrap();
+                            w.i32(port);
+                            w.nullable_string(None).unwrap();
+                            w.tags();
+                        }
+                        w.nullable_string(Some("cluster")).unwrap();
+                        w.i32(1);
+                        w.array_len(1).unwrap();
+                        w.i16(0);
+                        w.nullable_string(Some("t1")).unwrap();
+                        w.uuid(tid);
+                        w.bool(false);
+                        w.array_len(2).unwrap();
+                        for (part, leader) in [(0i32, 1i32), (1i32, 2i32)] {
+                            w.i16(0);
+                            w.i32(part);
+                            w.i32(leader);
+                            w.i32(0);
+                            w.array_len(0).unwrap();
+                            w.array_len(0).unwrap();
+                            w.array_len(0).unwrap();
+                            w.tags();
+                        }
+                        w.i32(0);
+                        w.tags();
+                        w.i16(0);
+                        w.tags();
+                        buf
+                    }
+                    0 => {
+                        pc1.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    _ => panic!("unexpected api_key {}", req.api_key),
+                };
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let s2 = thread::spawn(move || {
+            // Broker 2 should never even be contacted when validation fails upfront.
+            l2.set_nonblocking(true).unwrap();
+            for _ in 0..20 {
+                if let Ok((mut stream, _)) = l2.accept() {
+                    stream.set_nonblocking(false).unwrap();
+                    while let Some(req) = read_frame(&mut stream) {
+                        if req.api_key == 0 {
+                            pc2.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        write_frame(&mut stream, &encode_api_versions_v4(req.correlation_id));
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let mut client = KafkaClient::new(vec![addr1.to_string()]);
+        client.load_metadata(&["t1"]).unwrap();
+
+        for acks in [RequiredAcks::None, RequiredAcks::One] {
+            for _ in 0..16 {
+                let err = client
+                    .produce_messages(
+                        acks,
+                        Duration::from_secs(1),
+                        [
+                            ProduceMessage::new("t1", 0, None, Some(b"ok")),
+                            ProduceMessage::new("t1", 1, None, Some(b"bad")).with_timestamp(-1),
+                        ],
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, Error::Kafka(KafkaCode::InvalidTimestamp)));
+            }
+        }
+        drop(client);
+        s1.join().unwrap();
+        s2.join().unwrap();
+
+        assert_eq!(produce_count_b1.load(Ordering::SeqCst), 0);
+        assert_eq!(produce_count_b2.load(Ordering::SeqCst), 0);
     }
 }

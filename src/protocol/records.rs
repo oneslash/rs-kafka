@@ -225,7 +225,6 @@ pub(crate) fn encode_kv_record_batch(
     encode_record_batch(&inputs, compression)
 }
 
-#[cfg_attr(not(any(test, feature = "producer_timestamp")), allow(dead_code))]
 pub(crate) fn encode_record_batch_with_timestamp_attr(
     messages: &[RecordInput<'_>],
     compression: Compression,
@@ -560,8 +559,7 @@ pub(crate) fn decompress_record_set_with_budget(
                 2 => snappy::uncompress_xerial_limited(records_bytes, batch_budget)
                     .map_err(map_limit)?,
                 #[cfg(feature = "lz4")]
-                3 => lz4::uncompress_limited(Cursor::new(records_bytes), batch_budget)
-                    .map_err(map_limit)?,
+                3 => lz4::uncompress_limited(records_bytes, batch_budget).map_err(map_limit)?,
                 #[cfg(feature = "zstd")]
                 4 => zstd::uncompress_limited(Cursor::new(records_bytes), batch_budget)
                     .map_err(map_limit)?,
@@ -592,7 +590,6 @@ pub(crate) fn decompress_record_set_with_budget(
             extend_with_len(&mut out, &base_offset.to_be_bytes())?;
             extend_with_len(&mut out, &new_batch_length.to_be_bytes())?;
             extend_with_len(&mut out, &new_batch)?;
-            continue;
         }
 
         #[cfg(not(any(
@@ -615,20 +612,25 @@ pub(crate) fn decode_uncompressed_record_set(
     req_offset: i64,
     validate_crc: bool,
 ) -> Result<Vec<Message<'_>>> {
-    Ok(
-        decode_uncompressed_record_set_with_next_offset(record_set, req_offset, validate_crc)?
-            .messages,
-    )
+    Ok(decode_uncompressed_record_set_with_next_offset(
+        record_set,
+        req_offset,
+        validate_crc,
+        usize::MAX,
+    )?
+    .messages)
 }
 
 pub(crate) fn decode_uncompressed_record_set_with_next_offset(
     record_set: &[u8],
     req_offset: i64,
     validate_crc: bool,
+    max_decompressed_bytes: usize,
 ) -> Result<DecodedRecordSet<'_>> {
     let mut r = Cursor::new(record_set);
     let mut out = Vec::new();
     let mut next_offset = req_offset;
+    let mut remaining_header_bytes = max_decompressed_bytes;
 
     while (r.position() as usize) < record_set.len() {
         // Stop at an incomplete trailing batch (see RECORD_BATCH_OVERHEAD).
@@ -761,6 +763,12 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
             let timestamp_delta = read_varlong_i64(&mut rec_r)?;
             let offset_delta = read_varint_i32(&mut rec_r)?;
 
+            let abs_offset = base_offset
+                .checked_add(i64::from(offset_delta))
+                .ok_or(Error::CodecError)?;
+            let record_next_offset = abs_offset.checked_add(1).ok_or(Error::CodecError)?;
+            let keep_record = abs_offset >= req_offset;
+
             let key_len = read_varint_i32(&mut rec_r)?;
             let key = if key_len < 0 {
                 None
@@ -803,8 +811,52 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
             }
             let headers = if headers_count == 0 {
                 Vec::new()
+            } else if !keep_record {
+                // Validate wire framing of skipped records without allocating headers.
+                for _ in 0..headers_count {
+                    let header_key_len = read_varint_i32(&mut rec_r)?;
+                    if header_key_len < 0 {
+                        return Err(Error::CodecError);
+                    }
+                    let key_end = (rec_r.position() as usize)
+                        .checked_add(header_key_len as usize)
+                        .ok_or(Error::CodecError)?;
+                    if key_end > rec.len() {
+                        return Err(Error::UnexpectedEOF);
+                    }
+                    rec_r.set_position(key_end as u64);
+
+                    let header_val_len = read_varint_i32(&mut rec_r)?;
+                    if header_val_len >= 0 {
+                        let val_end = (rec_r.position() as usize)
+                            .checked_add(header_val_len as usize)
+                            .ok_or(Error::CodecError)?;
+                        if val_end > rec.len() {
+                            return Err(Error::UnexpectedEOF);
+                        }
+                        rec_r.set_position(val_end as u64);
+                    }
+                }
+                Vec::new()
             } else {
-                let mut hdrs = Vec::with_capacity(headers_count.min(1024));
+                let needed_header_bytes = headers_count
+                    .checked_mul(std::mem::size_of::<Header<'_>>())
+                    .ok_or(Error::DecompressionLimitExceeded {
+                        limit: max_decompressed_bytes,
+                    })?;
+                if needed_header_bytes > remaining_header_bytes {
+                    return Err(Error::DecompressionLimitExceeded {
+                        limit: max_decompressed_bytes,
+                    });
+                }
+                remaining_header_bytes -= needed_header_bytes;
+
+                let mut hdrs = Vec::new();
+                hdrs.try_reserve_exact(headers_count).map_err(|_| {
+                    Error::DecompressionLimitExceeded {
+                        limit: max_decompressed_bytes,
+                    }
+                })?;
                 for _ in 0..headers_count {
                     let header_key_len = read_varint_i32(&mut rec_r)?;
                     if header_key_len < 0 {
@@ -847,12 +899,8 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                 return Err(Error::CodecError);
             }
 
-            let abs_offset = base_offset
-                .checked_add(i64::from(offset_delta))
-                .ok_or(Error::CodecError)?;
-            let record_next_offset = abs_offset.checked_add(1).ok_or(Error::CodecError)?;
             next_offset = next_offset.max(record_next_offset);
-            if abs_offset >= req_offset {
+            if keep_record {
                 let timestamp = match timestamp_type {
                     TimestampType::LogAppendTime => max_timestamp,
                     TimestampType::CreateTime => base_timestamp.wrapping_add(timestamp_delta),
@@ -866,6 +914,10 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                     headers,
                 });
             }
+        }
+
+        if (rr.position() as usize) != records_bytes.len() {
+            return Err(Error::CodecError);
         }
     }
 
@@ -922,7 +974,8 @@ mod tests {
         let crc = crc32c(&batch[21..]);
         batch[17..21].copy_from_slice(&crc.to_be_bytes());
 
-        let decoded = decode_uncompressed_record_set_with_next_offset(&batch, 0, true).unwrap();
+        let decoded =
+            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, usize::MAX).unwrap();
         assert!(
             decoded.messages.is_empty(),
             "control records must not be exposed as application messages"
@@ -1803,6 +1856,7 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].key, Some(b"java-key-1".as_slice()));
         assert_eq!(msgs[0].value, Some(b"java-val-1".as_slice()));
+        assert_eq!(msgs[0].timestamp, 0x01a2_93b6_0f42);
         assert_eq!(msgs[0].timestamp_type, TimestampType::CreateTime);
         assert_eq!(
             msgs[0].headers,
@@ -1814,6 +1868,7 @@ mod tests {
         );
         assert_eq!(msgs[1].key, Some(b"java-key-2".as_slice()));
         assert_eq!(msgs[1].value, Some(b"java-val-2".as_slice()));
+        assert_eq!(msgs[1].timestamp, 0x01a2_93b6_0f82);
         assert_eq!(msgs[1].headers, vec![Header::new("empty-h", &[][..])]);
     }
 
@@ -1840,6 +1895,7 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].key, Some(b"java-key-1".as_slice()));
         assert_eq!(msgs[0].value, Some(b"java-val-1".as_slice()));
+        assert_eq!(msgs[0].timestamp, 0x01a2_93b6_1550);
         assert_eq!(msgs[0].timestamp_type, TimestampType::CreateTime);
         assert_eq!(
             msgs[0].headers,
@@ -1851,6 +1907,82 @@ mod tests {
         );
         assert_eq!(msgs[1].key, Some(b"java-key-2".as_slice()));
         assert_eq!(msgs[1].value, Some(b"java-val-2".as_slice()));
+        assert_eq!(msgs[1].timestamp, 0x01a2_93b6_159a);
         assert_eq!(msgs[1].headers, vec![Header::new("empty-h", &[][..])]);
+    }
+
+    #[test]
+    fn test_decode_rejects_trailing_bytes_after_declared_record_count() {
+        let mut records_payload = Vec::new();
+        for offset_delta in [0, 1] {
+            let mut body = Vec::new();
+            body.push(0);
+            write_varlong_i64(0, &mut body);
+            write_varint_i32(offset_delta, &mut body);
+            write_varint_i32(-1, &mut body);
+            write_varint_i32(1, &mut body);
+            body.push(b'x');
+            write_varint_i32(0, &mut body);
+            records_payload.extend_from_slice(&encode_raw_record(&body));
+        }
+
+        // Declared records_count = 1 even though 2 records exist in records_bytes.
+        let batch = wrap_raw_record_batch(0, 1_000, 1_000, 1, &records_payload);
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(Error::CodecError)
+        ));
+
+        // 1 record plus 3 stray trailing bytes at end of batch.
+        let mut one_with_garbage = encode_raw_record(&{
+            let mut body = Vec::new();
+            body.push(0);
+            write_varlong_i64(0, &mut body);
+            write_varint_i32(0, &mut body);
+            write_varint_i32(-1, &mut body);
+            write_varint_i32(-1, &mut body);
+            write_varint_i32(0, &mut body);
+            body
+        });
+        one_with_garbage.extend_from_slice(&[0x01, 0x02, 0x03]);
+        let batch = wrap_raw_record_batch(0, 1_000, 1_000, 1, &one_with_garbage);
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(Error::CodecError)
+        ));
+    }
+
+    #[test]
+    fn test_decode_enforces_header_materialization_budget_and_skips_filtered_offsets() {
+        // 30,000 empty-key/null-value headers occupy only ~60 KiB on the wire
+        // (2 bytes each: 0x00 key_len, 0x01 zigzag(-1) value_len), but would
+        // materialize ~1.44 MiB of `Header` structs on 64-bit platforms.
+        let header_count = 30_000i32;
+        let mut body = Vec::new();
+        body.push(0);
+        write_varlong_i64(0, &mut body);
+        write_varint_i32(0, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(-1, &mut body);
+        write_varint_i32(header_count, &mut body);
+        for _ in 0..header_count {
+            write_varint_i32(0, &mut body);
+            write_varint_i32(-1, &mut body);
+        }
+        let rec = encode_raw_record(&body);
+        let batch = wrap_raw_record_batch(0, 1_000, 1_000, 1, &rec);
+
+        // With a 1 MiB budget, materializing this kept record is rejected before allocation.
+        let limit = 1024 * 1024;
+        assert!(matches!(
+            decode_uncompressed_record_set_with_next_offset(&batch, 0, true, limit),
+            Err(Error::DecompressionLimitExceeded { limit: 1_048_576 })
+        ));
+
+        // When req_offset filters out offset 0, headers are validated on the wire
+        // without materializing them, so the tiny budget succeeds.
+        let decoded = decode_uncompressed_record_set_with_next_offset(&batch, 1, true, 64).unwrap();
+        assert!(decoded.messages.is_empty());
+        assert_eq!(decoded.next_offset, 1);
     }
 }

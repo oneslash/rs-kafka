@@ -477,7 +477,7 @@ struct MessageSet<'a> {
 
 /// A fetched message from a remote Kafka broker for a particular
 /// topic partition.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Message<'a> {
     /// The offset at which this message resides in the remote kafka
@@ -525,8 +525,12 @@ impl<'a> MessageSet<'a> {
             (Cow::Borrowed(raw_data), raw_data)
         };
 
-        let decoded =
-            decode_uncompressed_record_set_with_next_offset(records, req_offset, validate_crc)?;
+        let decoded = decode_uncompressed_record_set_with_next_offset(
+            records,
+            req_offset,
+            validate_crc,
+            max_decompressed_bytes,
+        )?;
         Ok(MessageSet {
             messages: decoded.messages,
             next_offset: decoded.next_offset,

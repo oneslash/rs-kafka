@@ -66,6 +66,7 @@ use std::time::Duration;
 use twox_hash::XxHash32;
 
 #[cfg(feature = "producer_timestamp")]
+#[allow(deprecated)]
 use crate::protocol::produce::ProducerTimestamp;
 
 #[cfg(any(feature = "rustls", feature = "openssl"))]
@@ -589,6 +590,7 @@ pub struct Builder<P = DefaultPartitioner> {
     security_config: Option<SecurityConfig>,
     client_id: Option<String>,
     #[cfg(feature = "producer_timestamp")]
+    #[allow(deprecated)]
     producer_timestamp: Option<ProducerTimestamp>,
 }
 
@@ -613,6 +615,7 @@ impl Builder {
             b.compression = c.compression();
             b.conn_idle_timeout = c.connection_idle_timeout();
             #[cfg(feature = "producer_timestamp")]
+            #[allow(deprecated)]
             {
                 b.producer_timestamp = c.producer_timestamp();
             }
@@ -677,7 +680,12 @@ impl<P> Builder<P> {
     }
 
     #[cfg(feature = "producer_timestamp")]
-    /// Sets the timestamp type to use when sending out data.
+    #[deprecated(
+        note = "Kafka brokers assign LogAppendTime via topic config `message.timestamp.type`; outgoing v2 batches are always encoded as CreateTime. Use `Record::with_timestamp` for per-record timestamps."
+    )]
+    #[allow(deprecated)]
+    /// Sets the legacy batch timestamp attribute option (ignored on wire; outgoing
+    /// v2 batches always use `CreateTime`).
     ///
     /// See `KafkaClient::set_producer_timestamp`.
     #[must_use]
@@ -733,6 +741,7 @@ impl<P> Builder<P> {
         client.set_compression(self.compression);
         client.set_connection_idle_timeout(self.conn_idle_timeout);
         #[cfg(feature = "producer_timestamp")]
+        #[allow(deprecated)]
         client.set_producer_timestamp(self.producer_timestamp);
         if let Some(client_id) = self.client_id {
             client.set_client_id(client_id);

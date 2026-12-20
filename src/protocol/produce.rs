@@ -5,8 +5,6 @@ use crate::error::{Error, KafkaCode, Result};
 use crate::producer::{ProduceConfirm, ProducePartitionConfirm};
 use crate::utils::TopicId;
 
-#[cfg(feature = "producer_timestamp")]
-use super::records::encode_record_batch_with_timestamp_attr;
 use super::records::{RecordInput, encode_record_batch};
 use super::zreader::Reader;
 use super::{API_KEY_PRODUCE, Request};
@@ -18,6 +16,7 @@ pub struct ProduceRequest<'a, 'b> {
     pub timeout: i32,
     pub topic_partitions: Vec<TopicPartitionProduceRequest<'a, 'b>>,
     pub compression: Compression,
+    #[allow(deprecated)]
     pub timestamp: Option<ProducerTimestamp>,
 }
 
@@ -27,7 +26,7 @@ pub struct TopicPartitionProduceRequest<'a, 'b> {
     pub topic_id: Option<TopicId>,
     pub partitions: Vec<PartitionProduceRequest<'b>>,
     pub compression: Compression,
-    #[allow(unused)]
+    #[allow(unused, deprecated)]
     pub timestamp: Option<ProducerTimestamp>,
 }
 
@@ -38,14 +37,18 @@ pub struct PartitionProduceRequest<'b> {
 }
 
 #[allow(unused)]
+#[deprecated(
+    note = "Kafka brokers own LogAppendTime via topic config `message.timestamp.type` and reject v2 Produce batches with the LogAppendTime attribute bit set. Outgoing batches are always encoded as CreateTime; use Record::with_timestamp / ProduceMessage::with_timestamp for per-record timestamps."
+)]
 #[derive(Debug, Copy, Clone)]
 #[repr(u8)]
 pub enum ProducerTimestamp {
     CreateTime = 0,
-    LogAppendTime = 8, // attributes bit 3 should be set to 1 in case of the LogAppend param. See https://kafka.apache.org/39/documentation/#messageset
+    LogAppendTime = 8,
 }
 
 impl<'a, 'b> ProduceRequest<'a, 'b> {
+    #[allow(deprecated)]
     pub fn new(
         required_acks: i16,
         timeout: i32,
@@ -97,6 +100,7 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
 }
 
 impl<'a, 'b> TopicPartitionProduceRequest<'a, 'b> {
+    #[allow(deprecated)]
     pub fn new(
         topic: &'a str,
         topic_id: Option<TopicId>,
@@ -139,19 +143,10 @@ impl<'b> PartitionProduceRequest<'b> {
         self.messages.push(input);
     }
 
-    fn encode_batch(
-        &self,
-        compression: Compression,
-        #[cfg(feature = "producer_timestamp")] timestamp: Option<ProducerTimestamp>,
-    ) -> Result<Vec<u8>> {
-        #[cfg(feature = "producer_timestamp")]
-        if let Some(ts) = timestamp {
-            return encode_record_batch_with_timestamp_attr(
-                &self.messages,
-                compression,
-                i16::from(ts as u8),
-            );
-        }
+    fn encode_batch(&self, compression: Compression) -> Result<Vec<u8>> {
+        // Outgoing v2 RecordBatches must always carry CreateTime (attribute bit 3 = 0);
+        // brokers assign LogAppendTime from topic config `message.timestamp.type` and
+        // reject producer batches that set LogAppendTime with InvalidTimestamp.
         encode_record_batch(&self.messages, compression)
     }
 }
@@ -192,11 +187,7 @@ impl Request for ProduceRequest<'_, '_> {
             }
             w.array(&tp.partitions, |w, p| {
                 w.i32(p.partition);
-                let batch = p.encode_batch(
-                    tp.compression,
-                    #[cfg(feature = "producer_timestamp")]
-                    tp.timestamp,
-                )?;
+                let batch = p.encode_batch(tp.compression)?;
                 w.nullable_bytes(Some(&batch))?;
                 w.tags();
                 Ok(())
@@ -481,5 +472,30 @@ mod tests {
             w.tags();
         }
         assert!(matches!(req.decode(13, bad_buf), Err(Error::CodecError)));
+    }
+
+    #[cfg(feature = "producer_timestamp")]
+    #[test]
+    #[allow(deprecated)]
+    fn test_legacy_log_append_time_option_encodes_create_time_batch() {
+        let mut req = ProduceRequest::new(
+            1,
+            1_000,
+            Compression::NONE,
+            Some(super::ProducerTimestamp::LogAppendTime),
+        );
+        req.add(
+            None,
+            &ProduceMessage::new("topic-a", 0, None, Some(b"payload")),
+        );
+        let batch = req.topic_partitions[0].partitions[0]
+            .encode_batch(Compression::NONE)
+            .unwrap();
+        let attrs = i16::from_be_bytes([batch[21], batch[22]]);
+        assert_eq!(
+            attrs & 0x08,
+            0,
+            "outgoing v2 RecordBatches must carry CreateTime even when legacy LogAppendTime is set"
+        );
     }
 }
