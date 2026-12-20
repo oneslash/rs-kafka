@@ -764,23 +764,34 @@ mod tests {
             require_client_auth: bool,
             abrupt_close: bool,
         ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+            use ::rustls::crypto::CryptoProvider;
             use ::rustls::server::WebPkiClientVerifier;
             use ::rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
             let certs = load_certs_from_pem(SERVER_CERT_PEM).unwrap();
             let key = load_private_key_from_pem(SERVER_KEY_PEM).unwrap().unwrap();
+            let provider = CryptoProvider::get_default().cloned().unwrap_or_else(|| {
+                std::sync::Arc::new(::rustls::crypto::aws_lc_rs::default_provider())
+            });
             let config = if require_client_auth {
                 let mut roots = RootCertStore::empty();
                 roots.add_parsable_certificates(load_certs_from_pem(CA_CERT_PEM).unwrap());
-                let verifier = WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
-                    .build()
-                    .unwrap();
-                ServerConfig::builder()
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    std::sync::Arc::new(roots),
+                    std::sync::Arc::clone(&provider),
+                )
+                .build()
+                .unwrap();
+                ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
                     .with_client_cert_verifier(verifier)
                     .with_single_cert(certs, key)
                     .unwrap()
             } else {
-                ServerConfig::builder()
+                ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
                     .with_no_client_auth()
                     .with_single_cert(certs, key)
                     .unwrap()
