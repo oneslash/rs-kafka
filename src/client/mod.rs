@@ -1280,7 +1280,13 @@ impl KafkaClient {
                 for o in offsets {
                     let o = o.as_ref();
                     if self.state.contains_topic_partition(o.topic, o.partition) {
-                        req.add(o.topic, o.partition, o.offset, "");
+                        req.add(
+                            o.topic,
+                            self.state.topic_id(o.topic),
+                            o.partition,
+                            o.offset,
+                            "",
+                        );
                     } else {
                         return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
                     }
@@ -1353,7 +1359,7 @@ impl KafkaClient {
                 for p in partitions {
                     let p = p.as_ref();
                     if self.state.contains_topic_partition(p.topic, p.partition) {
-                        req.add(p.topic, p.partition);
+                        req.add(p.topic, self.state.topic_id(p.topic), p.partition);
                     } else {
                         return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
                     }
@@ -1387,8 +1393,9 @@ impl KafkaClient {
                 match self.state.partitions_for(topic) {
                     None => return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)),
                     Some(tp) => {
+                        let topic_id = self.state.topic_id(topic);
                         for (id, _) in tp {
-                            req.add(topic, id);
+                            req.add(topic, topic_id, id);
                         }
                     }
                 }
@@ -1889,5 +1896,110 @@ mod tests {
             None,
             "cached group coordinator must be evicted on I/O error"
         );
+    }
+
+    #[test]
+    fn offset_commit_and_fetch_negotiate_v9_names_vs_v10_topic_ids() {
+        use crate::codecs::Writer;
+        use crate::test_support::{
+            encode_api_versions_v4_ranges, encode_single_partition_metadata_v13_with_id,
+        };
+        use crate::utils::TopicId;
+
+        let tid = TopicId::from_bytes([0x33; 16]);
+
+        for broker_max in [9i16, 10i16] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let port = i32::from(addr.port());
+
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen_versions = Vec::new();
+                while let Some(req) = read_frame(&mut stream) {
+                    let corr = req.correlation_id;
+                    let resp = match req.api_key {
+                        18 => encode_api_versions_v4_ranges(
+                            corr,
+                            &[
+                                (3, 0, 13),
+                                (8, 2, broker_max),
+                                (9, 1, broker_max),
+                                (10, 0, 6),
+                                (18, 0, 4),
+                            ],
+                        ),
+                        3 => encode_single_partition_metadata_v13_with_id(corr, port, "t1", tid, 1),
+                        10 => encode_find_coordinator_v6(corr, "g1", "127.0.0.1", port),
+                        8 => {
+                            seen_versions.push((8, req.api_version));
+                            let mut buf = Vec::new();
+                            let mut w = Writer::new(&mut buf, true);
+                            w.i32(corr);
+                            w.tags();
+                            w.i32(0);
+                            w.array_len(1).unwrap();
+                            if req.api_version >= 10 {
+                                assert!(req.body.windows(16).any(|b| b == tid.as_bytes()));
+                                w.uuid(tid);
+                            } else {
+                                w.string("t1").unwrap();
+                            }
+                            w.array_len(1).unwrap();
+                            w.i32(0);
+                            w.i16(0);
+                            w.tags();
+                            w.tags();
+                            w.tags();
+                            buf
+                        }
+                        9 => {
+                            seen_versions.push((9, req.api_version));
+                            let mut buf = Vec::new();
+                            let mut w = Writer::new(&mut buf, true);
+                            w.i32(corr);
+                            w.tags();
+                            w.i32(0);
+                            w.array_len(1).unwrap();
+                            w.string("g1").unwrap();
+                            w.array_len(1).unwrap();
+                            if req.api_version >= 10 {
+                                assert!(req.body.windows(16).any(|b| b == tid.as_bytes()));
+                                w.uuid(tid);
+                            } else {
+                                w.string("t1").unwrap();
+                            }
+                            w.array_len(1).unwrap();
+                            w.i32(0);
+                            w.i64(77);
+                            w.i32(0);
+                            w.nullable_string(None).unwrap();
+                            w.i16(0);
+                            w.tags();
+                            w.tags();
+                            w.i16(0);
+                            w.tags();
+                            w.tags();
+                            buf
+                        }
+                        other => panic!("unexpected api_key {other}"),
+                    };
+                    write_frame(&mut stream, &resp);
+                }
+                seen_versions
+            });
+
+            let mut client = KafkaClient::new(vec![addr.to_string()]);
+            client.set_group_offset_storage(Some(GroupOffsetStorage::Kafka));
+            client.load_metadata(&["t1"]).unwrap();
+            client.commit_offset("g1", "t1", 0, 77).unwrap();
+            let fetched = client.fetch_group_topic_offset("g1", "t1").unwrap();
+            drop(client);
+            let seen_versions = server.join().unwrap();
+
+            assert_eq!(seen_versions, vec![(8, broker_max), (9, broker_max)]);
+            assert_eq!(fetched.len(), 1);
+            assert_eq!(fetched[0].offset, 77);
+        }
     }
 }
