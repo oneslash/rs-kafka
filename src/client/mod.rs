@@ -123,13 +123,6 @@ struct ClientConfig {
     fetch_max_bytes_per_partition: i32,
     fetch_crc_validation: bool,
     max_decompressed_bytes: usize,
-    // ~ the version of the API to use for the corresponding kafka
-    // calls; note that this might have an effect on the storage type
-    // kafka will then use (zookeeper or __consumer_offsets).  it is
-    // important to use version for both of them which target the same
-    // storage type.
-    // offset_fetch_version: protocol::OffsetFetchVersion,
-    // offset_commit_version: protocol::OffsetCommitVersion,
     offset_storage: Option<GroupOffsetStorage>,
     // ~ the duration to wait before retrying a failed
     // operation like refreshing group coordinators; this avoids
@@ -1738,7 +1731,7 @@ mod tests {
     use crate::error::{Error, KafkaCode};
     use crate::protocol;
     use crate::test_support::{
-        encode_api_versions_v4, encode_find_coordinator_v2, encode_offset_commit_v7, read_frame,
+        encode_api_versions_v4, encode_find_coordinator_v6, encode_offset_commit_v9, read_frame,
         write_frame,
     };
 
@@ -1774,11 +1767,11 @@ mod tests {
                     18 => write_frame(&mut stream, &encode_api_versions_v4(corr)),
                     10 => write_frame(
                         &mut stream,
-                        &encode_find_coordinator_v2(corr, "127.0.0.1", port),
+                        &encode_find_coordinator_v6(corr, "g1", "127.0.0.1", port),
                     ),
                     8 => {
                         commit_attempts += 1;
-                        let resp = encode_offset_commit_v7(
+                        let resp = encode_offset_commit_v9(
                             corr,
                             "t1",
                             0,

@@ -24,27 +24,40 @@ impl<'b> GroupCoordinatorRequest<'b> {
 
 impl Request for GroupCoordinatorRequest<'_> {
     const API_KEY: i16 = API_KEY_GROUP_COORDINATOR;
-    const MIN_VERSION: i16 = 2;
-    const MAX_VERSION: i16 = 2;
+    const MIN_VERSION: i16 = 4;
+    const MAX_VERSION: i16 = 6;
     const FIRST_FLEXIBLE: i16 = 3;
 
     type Response = GroupCoordinatorResponse;
 
     fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
-        w.string(self.key)?;
         w.i8(self.key_type);
+        w.array(&[self.key], |w, &k| w.string(k))?;
+        w.tags();
         Ok(())
     }
 
     fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
-        let mut r = Reader::new(&frame, false);
-        let correlation = r.response_header(false)?;
+        let mut r = Reader::new(&frame, true);
+        let correlation = r.response_header(true)?;
         let throttle_time_ms = r.i32()?;
-        let error = r.i16()?;
-        let error_message = r.nullable_string()?.unwrap_or_default().to_owned();
-        let broker_id = r.i32()?;
-        let host = r.string()?.to_owned();
-        let port = r.i32()?;
+        let coordinators = r.array(|r| {
+            let key = r.string()?.to_owned();
+            let broker_id = r.i32()?;
+            let host = r.string()?.to_owned();
+            let port = r.i32()?;
+            let error = r.i16()?;
+            let error_message = r.nullable_string()?.unwrap_or_default().to_owned();
+            r.skip_tags()?;
+            Ok((key, broker_id, host, port, error, error_message))
+        })?;
+        r.skip_tags()?;
+
+        let (_, broker_id, host, port, error, error_message) = coordinators
+            .into_iter()
+            .find(|(key, ..)| key == self.key)
+            .ok_or(Error::CodecError)?;
+
         Ok(GroupCoordinatorResponse {
             correlation,
             throttle_time_ms,
@@ -140,41 +153,72 @@ impl PartitionOffsetFetchRequest {
 
 impl Request for OffsetFetchRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_OFFSET_FETCH;
-    const MIN_VERSION: i16 = 5;
-    const MAX_VERSION: i16 = 5;
+    const MIN_VERSION: i16 = 8;
+    const MAX_VERSION: i16 = 9;
     const FIRST_FLEXIBLE: i16 = 6;
 
     type Response = OffsetFetchResponse;
 
-    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+    fn encode_body(&self, version: i16, w: &mut Writer<'_>) -> Result<()> {
+        // Groups array with a single group entry.
+        w.array_len(1)?;
         w.string(self.group)?;
+        if version >= 9 {
+            w.nullable_string(None)?; // MemberId
+            w.i32(-1); // MemberEpoch
+        }
         w.array(&self.topic_partitions, |w, tp| {
             w.string(tp.topic)?;
             w.array(&tp.partitions, |w, p| {
                 w.i32(p.partition);
                 Ok(())
-            })
-        })
+            })?;
+            w.tags();
+            Ok(())
+        })?;
+        w.tags(); // group tags
+        w.bool(false); // RequireStable
+        w.tags(); // top-level tags
+        Ok(())
     }
 
     fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
-        let mut r = Reader::new(&frame, false);
-        let correlation = r.response_header(false)?;
+        let mut r = Reader::new(&frame, true);
+        let correlation = r.response_header(true)?;
         let throttle_time_ms = r.i32()?;
-        let topic_partitions = r.array(|r| {
-            let topic = r.string()?.to_owned();
-            let partitions = r.array(|r| {
-                Ok(PartitionOffsetFetchResponse {
-                    partition: r.i32()?,
-                    offset: r.i64()?,
-                    committed_leader_epoch: r.i32()?,
-                    metadata: r.nullable_string()?.unwrap_or_default().to_owned(),
-                    error: r.i16()?,
-                })
+        let groups = r.array(|r| {
+            let group_id = r.string()?.to_owned();
+            let topics = r.array(|r| {
+                let topic = r.string()?.to_owned();
+                let partitions = r.array(|r| {
+                    let partition = r.i32()?;
+                    let offset = r.i64()?;
+                    let committed_leader_epoch = r.i32()?;
+                    let metadata = r.nullable_string()?.unwrap_or_default().to_owned();
+                    let error = r.i16()?;
+                    r.skip_tags()?;
+                    Ok(PartitionOffsetFetchResponse {
+                        partition,
+                        offset,
+                        committed_leader_epoch,
+                        metadata,
+                        error,
+                    })
+                })?;
+                r.skip_tags()?;
+                Ok(TopicPartitionOffsetFetchResponse { topic, partitions })
             })?;
-            Ok(TopicPartitionOffsetFetchResponse { topic, partitions })
+            let error_code = r.i16()?;
+            r.skip_tags()?;
+            Ok((group_id, topics, error_code))
         })?;
-        let error_code = r.i16()?;
+        r.skip_tags()?;
+
+        let (_, topic_partitions, error_code) = groups
+            .into_iter()
+            .find(|(group_id, ..)| group_id == self.group)
+            .ok_or(Error::CodecError)?;
+
         Ok(OffsetFetchResponse {
             correlation,
             throttle_time_ms,
@@ -306,8 +350,8 @@ impl<'a> PartitionOffsetCommitRequest<'a> {
 
 impl Request for OffsetCommitRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_OFFSET_COMMIT;
-    const MIN_VERSION: i16 = 7;
-    const MAX_VERSION: i16 = 7;
+    const MIN_VERSION: i16 = 8;
+    const MAX_VERSION: i16 = 9;
     const FIRST_FLEXIBLE: i16 = 8;
 
     type Response = OffsetCommitResponse;
@@ -323,25 +367,33 @@ impl Request for OffsetCommitRequest<'_, '_> {
                 w.i32(p.partition);
                 w.i64(p.offset);
                 w.i32(p.committed_leader_epoch);
-                w.nullable_string(Some(p.metadata))
-            })
-        })
+                w.nullable_string(Some(p.metadata))?;
+                w.tags();
+                Ok(())
+            })?;
+            w.tags();
+            Ok(())
+        })?;
+        w.tags();
+        Ok(())
     }
 
     fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
-        let mut r = Reader::new(&frame, false);
-        let correlation = r.response_header(false)?;
+        let mut r = Reader::new(&frame, true);
+        let correlation = r.response_header(true)?;
         let throttle_time_ms = r.i32()?;
         let topic_partitions = r.array(|r| {
             let topic = r.string()?.to_owned();
             let partitions = r.array(|r| {
-                Ok(PartitionOffsetCommitResponse {
-                    partition: r.i32()?,
-                    error: r.i16()?,
-                })
+                let partition = r.i32()?;
+                let error = r.i16()?;
+                r.skip_tags()?;
+                Ok(PartitionOffsetCommitResponse { partition, error })
             })?;
+            r.skip_tags()?;
             Ok(TopicPartitionOffsetCommitResponse { topic, partitions })
         })?;
+        r.skip_tags()?;
         Ok(OffsetCommitResponse {
             correlation,
             throttle_time_ms,
@@ -383,86 +435,208 @@ impl PartitionOffsetCommitResponse {
 #[cfg(test)]
 mod tests {
     use crate::codecs::Writer;
+    use crate::error::{Error, KafkaCode};
     use crate::protocol::{Request, encode_request};
 
     use super::{GroupCoordinatorRequest, OffsetCommitRequest, OffsetFetchRequest};
 
     #[test]
-    fn test_group_coordinator_request_v2_encoding() {
+    fn test_find_coordinator_request_v4_to_v6_encoding() {
         let req = GroupCoordinatorRequest::new("group-a");
-        let frame = encode_request(&req, 2, 42, "client-a").unwrap();
+        let frame = encode_request(&req, 6, 42, "client-a").unwrap();
 
-        // api_key=10, api_version=2
-        assert_eq!(&frame[4..8], &[0, 10, 0, 2]);
         let mut expected = Vec::new();
         {
-            let mut w = Writer::new(&mut expected, false);
-            w.request_header(10, 2, 42, "client-a").unwrap();
+            let mut w = Writer::new(&mut expected, true);
+            w.request_header(10, 6, 42, "client-a").unwrap();
+            w.i8(0); // key_type = GROUP
+            w.array_len(1).unwrap();
             w.string("group-a").unwrap();
-            w.i8(0);
+            w.tags();
         }
         assert_eq!(&frame[4..], expected.as_slice());
     }
 
     #[test]
-    fn test_offset_commit_request_v7_encoding() {
-        let mut req = OffsetCommitRequest::new("group-a");
-        req.add("topic-a", 1, 100, "m");
+    fn test_find_coordinator_response_v6_decoding_and_missing_key() {
+        let mut buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut buf, true);
+            w.i32(42);
+            w.tags(); // ResponseHeader v1
+            w.i32(5); // throttle_time_ms
+            w.array_len(2).unwrap();
+            // Another key first to verify lookup by key
+            w.string("other-group").unwrap();
+            w.i32(2);
+            w.string("other-host").unwrap();
+            w.i32(9093);
+            w.i16(0);
+            w.nullable_string(None).unwrap();
+            w.tags();
+            // Target key
+            w.string("group-a").unwrap();
+            w.i32(1);
+            w.string("broker-1").unwrap();
+            w.i32(9092);
+            w.i16(0);
+            w.nullable_string(None).unwrap();
+            w.tags();
+            w.tags();
+        }
 
-        let frame = encode_request(&req, 7, 42, "client-a").unwrap();
+        let resp = GroupCoordinatorRequest::new("group-a")
+            .decode(6, buf.clone())
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(resp.correlation, 42);
+        assert_eq!(resp.broker_id, 1);
+        assert_eq!(resp.host, "broker-1");
+        assert_eq!(resp.port, 9092);
 
-        // api_key=8, api_version=7
-        assert_eq!(&frame[4..8], &[0, 8, 0, 7]);
-        // Nullable group_instance_id is encoded as null by default (-1 i16)
-        assert!(frame[4..].windows(2).any(|w| w == [0xff, 0xff]));
+        let err = GroupCoordinatorRequest::new("missing-group")
+            .decode(6, buf)
+            .unwrap_err();
+        assert!(matches!(err, Error::CodecError));
     }
 
     #[test]
-    fn test_offset_fetch_response_v5_decoding_and_group_error() {
+    fn test_offset_commit_request_v8_v9_encoding_and_decoding() {
+        let mut req = OffsetCommitRequest::new("group-a");
+        req.add("topic-a", 1, 100, "m");
+
+        let frame = encode_request(&req, 9, 42, "client-a").unwrap();
+        let mut expected = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected, true);
+            w.request_header(8, 9, 42, "client-a").unwrap();
+            w.string("group-a").unwrap();
+            w.i32(-1);
+            w.string("").unwrap();
+            w.nullable_string(None).unwrap();
+            w.array_len(1).unwrap();
+            w.string("topic-a").unwrap();
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.i64(100);
+            w.i32(-1);
+            w.nullable_string(Some("m")).unwrap();
+            w.tags();
+            w.tags();
+            w.tags();
+        }
+        assert_eq!(&frame[4..], expected.as_slice());
+
+        let mut resp_buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut resp_buf, true);
+            w.i32(77);
+            w.tags();
+            w.i32(15);
+            w.array_len(1).unwrap();
+            w.string("topic-a").unwrap();
+            w.array_len(1).unwrap();
+            w.i32(2);
+            w.i16(0);
+            w.tags();
+            w.tags();
+            w.tags();
+        }
+
+        let resp = req.decode(9, resp_buf).unwrap();
+        assert_eq!(resp.correlation, 77);
+        assert_eq!(resp.throttle_time_ms, 15);
+        assert_eq!(resp.topic_partitions[0].topic, "topic-a");
+        assert_eq!(resp.topic_partitions[0].partitions[0].partition, 2);
+    }
+
+    #[test]
+    fn test_offset_fetch_request_v8_vs_v9_encoding() {
+        let mut req = OffsetFetchRequest::new("group-a");
+        req.add("topic-a", 1);
+
+        let frame_v8 = encode_request(&req, 8, 10, "c").unwrap();
+        let mut expected_v8 = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_v8, true);
+            w.request_header(9, 8, 10, "c").unwrap();
+            w.array_len(1).unwrap();
+            w.string("group-a").unwrap();
+            w.array_len(1).unwrap();
+            w.string("topic-a").unwrap();
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.tags();
+            w.tags();
+            w.bool(false);
+            w.tags();
+        }
+        assert_eq!(&frame_v8[4..], expected_v8.as_slice());
+
+        let frame_v9 = encode_request(&req, 9, 10, "c").unwrap();
+        let mut expected_v9 = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_v9, true);
+            w.request_header(9, 9, 10, "c").unwrap();
+            w.array_len(1).unwrap();
+            w.string("group-a").unwrap();
+            w.nullable_string(None).unwrap(); // MemberId
+            w.i32(-1); // MemberEpoch
+            w.array_len(1).unwrap();
+            w.string("topic-a").unwrap();
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.tags();
+            w.tags();
+            w.bool(false);
+            w.tags();
+        }
+        assert_eq!(&frame_v9[4..], expected_v9.as_slice());
+    }
+
+    #[test]
+    fn test_offset_fetch_response_v8_v9_decoding_and_group_error() {
         let mut buf = Vec::new();
         {
-            let mut w = Writer::new(&mut buf, false);
-            w.i32(42); // correlation
+            let mut w = Writer::new(&mut buf, true);
+            w.i32(42);
+            w.tags(); // ResponseHeader v1
             w.i32(10); // throttle_time_ms
-            w.i32(1); // topics len
+            w.array_len(1).unwrap(); // Groups
+            w.string("group-a").unwrap();
+            w.array_len(1).unwrap(); // Topics
             w.string("topic-a").unwrap();
-            w.i32(1); // partitions len
+            w.array_len(1).unwrap(); // Partitions
             w.i32(1); // partition
             w.i64(100); // committed_offset
             w.i32(3); // committed_leader_epoch
             w.nullable_string(Some("meta")).unwrap();
             w.i16(0); // partition error
-            w.i16(0); // group error code
+            w.tags();
+            w.tags();
+            w.i16(KafkaCode::GroupLoadInProgress.code()); // group error AFTER Topics
+            w.tags();
+            w.tags();
         }
 
-        let resp = OffsetFetchRequest::new("group-a").decode(5, buf).unwrap();
+        let resp = OffsetFetchRequest::new("group-a")
+            .decode(9, buf.clone())
+            .unwrap();
         assert_eq!(resp.correlation, 42);
         assert_eq!(resp.throttle_time_ms, 10);
-        assert!(resp.group_error().is_none());
+        assert!(matches!(
+            resp.group_error(),
+            Some(Error::Kafka(KafkaCode::GroupLoadInProgress))
+        ));
         let p = &resp.topic_partitions[0].partitions[0];
         assert_eq!(p.partition, 1);
         assert_eq!(p.offset, 100);
         assert_eq!(p.committed_leader_epoch, 3);
-    }
 
-    #[test]
-    fn test_offset_commit_response_v7_decoding() {
-        let mut buf = Vec::new();
-        {
-            let mut w = Writer::new(&mut buf, false);
-            w.i32(77); // correlation
-            w.i32(15); // throttle_time_ms
-            w.i32(1); // topics len
-            w.string("topic-a").unwrap();
-            w.i32(1); // partitions len
-            w.i32(2); // partition
-            w.i16(0); // error
-        }
-
-        let resp = OffsetCommitRequest::new("group-a").decode(7, buf).unwrap();
-        assert_eq!(resp.correlation, 77);
-        assert_eq!(resp.throttle_time_ms, 15);
-        assert_eq!(resp.topic_partitions.len(), 1);
-        assert_eq!(resp.topic_partitions[0].partitions[0].partition, 2);
+        let err = OffsetFetchRequest::new("other-group")
+            .decode(9, buf)
+            .unwrap_err();
+        assert!(matches!(err, Error::CodecError));
     }
 }
