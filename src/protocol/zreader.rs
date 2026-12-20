@@ -43,10 +43,12 @@ impl<'a> ZReader<'a> {
 
     /// ~ Determines whether there are still some bytes available for
     /// consumption.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn read_i8(&mut self) -> Result<i8> {
         self.read(1).map(|x| unsafe { *x.get_unchecked(0) as i8 })
     }

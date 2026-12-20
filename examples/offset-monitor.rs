@@ -310,12 +310,7 @@ impl Config {
         );
         opts.optopt("", "topic", "Specify the topic to monitor", "TOPIC");
         opts.optopt("", "group", "Specify the group to monitor", "GROUP");
-        opts.optopt(
-            "",
-            "storage",
-            "Specify offset store [zookeeper, kafka]",
-            "STORE",
-        );
+        opts.optopt("", "storage", "Specify offset store [kafka]", "STORE");
         opts.optopt("", "sleep", "Specify the sleep time", "SECS");
         opts.optflag(
             "",
@@ -341,9 +336,7 @@ impl Config {
         }
         let mut offset_storage = GroupOffsetStorage::Kafka;
         if let Some(s) = m.opt_str("storage") {
-            if s.eq_ignore_ascii_case("zookeeper") {
-                offset_storage = GroupOffsetStorage::Zookeeper;
-            } else if s.eq_ignore_ascii_case("kafka") {
+            if s.eq_ignore_ascii_case("kafka") {
                 offset_storage = GroupOffsetStorage::Kafka;
             } else {
                 return Err(anyhow!("unknown offset store: {}", s));

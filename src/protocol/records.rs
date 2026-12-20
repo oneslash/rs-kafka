@@ -1003,4 +1003,58 @@ mod tests {
             Error::DecompressionLimitExceeded { limit: 250 }
         ));
     }
+
+    #[test]
+    fn test_record_batch_crc_mismatch_detected_when_validation_enabled() {
+        let mut batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::NONE).unwrap();
+        // Flip a bit in the CRC field (bytes 17..21 of RecordBatch).
+        batch[17] ^= 0x01;
+
+        assert!(matches!(
+            decode_uncompressed_record_set(&batch, 0, true),
+            Err(crate::Error::Kafka(crate::error::KafkaCode::CorruptMessage))
+        ));
+
+        // With CRC validation disabled, the payload still decodes cleanly.
+        let msgs = decode_uncompressed_record_set(&batch, 0, false).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, b"hello");
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn test_compressed_record_batch_crc_mismatch_detected_when_validation_enabled() {
+        let mut batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::GZIP).unwrap();
+        batch[17] ^= 0x01;
+
+        assert!(matches!(
+            decompress_record_set(&batch, true, usize::MAX),
+            Err(crate::Error::Kafka(crate::error::KafkaCode::CorruptMessage))
+        ));
+
+        let decompressed = decompress_record_set(&batch, false, usize::MAX).unwrap();
+        let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, b"hello");
+    }
+
+    #[test]
+    fn test_record_batch_unknown_compression_returns_unsupported_compression() {
+        let mut batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::NONE).unwrap();
+        // Set compression codec bits (0..3) to 4 (ZSTD, unsupported).
+        let attributes = (i16::from_be_bytes(batch[21..23].try_into().unwrap()) & !0x07) | 4;
+        batch[21..23].copy_from_slice(&attributes.to_be_bytes());
+        let crc = crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+
+        assert!(super::record_set_has_compressed_batches(&batch).unwrap());
+        let mut remaining = usize::MAX;
+        assert!(matches!(
+            super::decompress_record_set_with_budget(&batch, true, usize::MAX, &mut remaining),
+            Err(crate::Error::UnsupportedCompression)
+        ));
+    }
 }
