@@ -7,14 +7,12 @@
 use std;
 use std::collections::hash_map;
 use std::collections::hash_map::HashMap;
-use std::io::Cursor;
 use std::iter::Iterator;
 use std::thread;
 use std::time::{Duration, Instant};
 
 // pub re-export
 pub use crate::compression::Compression;
-use crate::protocol::list_offset::ListOffsetVersion;
 pub use crate::utils::PartitionOffset;
 use crate::utils::TimestampedPartitionOffset;
 pub use crate::utils::TopicId;
@@ -28,9 +26,8 @@ use crate::protocol::produce::ProducerTimestamp;
 #[cfg(any(feature = "rustls", feature = "openssl"))]
 pub use self::tls::{SecurityConfig, TlsBackend, TlsConnector, TlsConnectorBuilder};
 
-use crate::codecs::{FromByte, ToByte};
 use crate::error::{Error, KafkaCode, Result};
-use crate::protocol::{self, KafkaRequest, ResponseParser};
+use crate::protocol;
 
 use crate::client_internals::KafkaClientInternals;
 
@@ -180,19 +177,6 @@ impl FetchOffset {
 pub enum GroupOffsetStorage {
     /// Kafka broker-managed offset storage (`__consumer_offsets`).
     Kafka,
-}
-
-impl GroupOffsetStorage {
-    fn offset_fetch_version(self) -> protocol::OffsetFetchVersion {
-        match self {
-            GroupOffsetStorage::Kafka => protocol::OffsetFetchVersion::V5,
-        }
-    }
-    fn offset_commit_version(self) -> protocol::OffsetCommitVersion {
-        match self {
-            GroupOffsetStorage::Kafka => protocol::OffsetCommitVersion::V7,
-        }
-    }
 }
 
 /// Data point identifying a topic partition to fetch a group's offset
@@ -889,7 +873,6 @@ impl KafkaClient {
         topics: &[T],
         allow_auto_topic_creation: bool,
     ) -> Result<protocol::MetadataResponse> {
-        let correlation = self.state.next_correlation_id();
         let mut last_error: Option<Error> = None;
 
         let mut hosts = self.config.hosts.clone();
@@ -899,21 +882,14 @@ impl KafkaClient {
             }
         }
 
+        let req = protocol::MetadataRequest::new_with_auto_topic_creation(
+            topics,
+            allow_auto_topic_creation,
+        );
         for host in &hosts {
             debug!("fetch_metadata: requesting metadata from {}", host);
             let now = Instant::now();
-            let req = protocol::MetadataRequest::new_with_auto_topic_creation(
-                correlation,
-                &self.config.client_id,
-                topics,
-                allow_auto_topic_creation,
-            );
-            match __send_receive::<_, protocol::MetadataResponse>(
-                &mut self.conn_pool,
-                host,
-                now,
-                req,
-            ) {
+            match self.conn_pool.send_receive(host, now, &req) {
                 Ok(response) => return Ok(response),
                 Err(e) => {
                     debug!(
@@ -988,15 +964,12 @@ impl KafkaClient {
         topics: &[T],
         offset: FetchOffset,
     ) -> Result<HashMap<String, Vec<TimestampedPartitionOffset>>> {
-        let api_ver = ListOffsetVersion::V5;
         let time = offset.to_kafka_value();
         let n_topics = topics.len();
 
-        let state = &mut self.state;
-        let correlation = state.next_correlation_id();
+        let state = &self.state;
 
         // Map topic and partition to the corresponding broker
-        let config = &self.config;
         let mut reqs: HashMap<&str, protocol::ListOffsetsRequest<'_>> =
             HashMap::with_capacity(n_topics);
         for topic in topics {
@@ -1006,9 +979,9 @@ impl KafkaClient {
                     .iter()
                     .filter_map(|(id, p)| p.broker(state).map(|b| (id, b.host())))
                 {
-                    let entry = reqs.entry(host).or_insert_with(|| {
-                        protocol::ListOffsetsRequest::new(correlation, api_ver, &config.client_id)
-                    });
+                    let entry = reqs
+                        .entry(host)
+                        .or_insert_with(protocol::ListOffsetsRequest::new);
                     entry.add(topic, id, time);
                 }
             }
@@ -1019,12 +992,7 @@ impl KafkaClient {
         let mut responses: HashMap<String, Vec<TimestampedPartitionOffset>> =
             HashMap::with_capacity(n_topics);
         for (host, req) in reqs {
-            let resp = __send_receive::<_, protocol::ListOffsetsResponse>(
-                &mut self.conn_pool,
-                host,
-                now,
-                req,
-            )?;
+            let resp = self.conn_pool.send_receive(host, now, &req)?;
             for tp in resp.topics {
                 let mut entry = responses.entry(tp.topic);
                 let mut new_resp_offsets = None;
@@ -1178,10 +1146,8 @@ impl KafkaClient {
         J: AsRef<FetchPartition<'a>>,
         I: IntoIterator<Item = J>,
     {
-        let state = &mut self.state;
+        let state = &self.state;
         let config = &self.config;
-
-        let correlation = state.next_correlation_id();
 
         // Map topic and partition to the corresponding broker
         let mut reqs: HashMap<&str, protocol::FetchRequest<'_, '_>> = HashMap::new();
@@ -1190,13 +1156,13 @@ impl KafkaClient {
             if let Some(broker) = state.find_broker(inp.topic, inp.partition) {
                 reqs.entry(broker)
                     .or_insert_with(|| {
-                        protocol::FetchRequest::new_v11(
-                            correlation,
-                            &config.client_id,
+                        protocol::FetchRequest::new(
                             config.fetch_max_wait_time,
                             config.fetch_min_bytes,
                             i32::MAX,
                             "",
+                            config.fetch_crc_validation,
+                            config.max_decompressed_bytes,
                         )
                     })
                     .add(
@@ -1212,7 +1178,7 @@ impl KafkaClient {
             }
         }
 
-        __fetch_messages(&mut self.conn_pool, config, reqs)
+        __fetch_messages(&mut self.conn_pool, reqs)
     }
 
     /// Fetch messages from a single kafka partition.
@@ -1302,13 +1268,8 @@ impl KafkaClient {
         I: IntoIterator<Item = J>,
     {
         match self.config.offset_storage {
-            Some(offset_storage) => {
-                let mut req = protocol::OffsetCommitRequest::new(
-                    group,
-                    offset_storage.offset_commit_version(),
-                    self.state.next_correlation_id(),
-                    &self.config.client_id,
-                );
+            Some(GroupOffsetStorage::Kafka) => {
+                let mut req = protocol::OffsetCommitRequest::new(group);
                 for o in offsets {
                     let o = o.as_ref();
                     if self.state.contains_topic_partition(o.topic, o.partition) {
@@ -1380,13 +1341,8 @@ impl KafkaClient {
         I: IntoIterator<Item = J>,
     {
         match self.config.offset_storage {
-            Some(offset_storage) => {
-                let mut req = protocol::OffsetFetchRequest::new(
-                    group,
-                    offset_storage.offset_fetch_version(),
-                    self.state.next_correlation_id(),
-                    &self.config.client_id,
-                );
+            Some(GroupOffsetStorage::Kafka) => {
+                let mut req = protocol::OffsetFetchRequest::new(group);
                 for p in partitions {
                     let p = p.as_ref();
                     if self.state.contains_topic_partition(p.topic, p.partition) {
@@ -1418,13 +1374,8 @@ impl KafkaClient {
         topic: &str,
     ) -> Result<Vec<PartitionOffset>> {
         match self.config.offset_storage {
-            Some(offset_storage) => {
-                let mut req = protocol::OffsetFetchRequest::new(
-                    group,
-                    offset_storage.offset_fetch_version(),
-                    self.state.next_correlation_id(),
-                    &self.config.client_id,
-                );
+            Some(GroupOffsetStorage::Kafka) => {
+                let mut req = protocol::OffsetFetchRequest::new(group);
 
                 match self.state.partitions_for(topic) {
                     None => return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)),
@@ -1448,12 +1399,6 @@ impl KafkaClient {
             }
             None => Err(Error::UnsetOffsetStorage),
         }
-
-        // Ok(
-        //     __fetch_group_offsets(req, &mut self.state, &mut self.conn_pool, &self.config)?
-        //         .remove(topic)
-        //         .unwrap_or_default(),
-        // )
     }
 }
 
@@ -1468,8 +1413,7 @@ impl KafkaClientInternals for KafkaClient {
         J: AsRef<ProduceMessage<'a, 'b>>,
         I: IntoIterator<Item = J>,
     {
-        let state = &mut self.state;
-        let correlation = state.next_correlation_id();
+        let state = &self.state;
 
         // ~ map topic and partition to the corresponding brokers
         let config = &self.config;
@@ -1484,8 +1428,6 @@ impl KafkaClientInternals for KafkaClient {
                         protocol::ProduceRequest::new(
                             required_acks,
                             ack_timeout,
-                            correlation,
-                            &config.client_id,
                             config.compression,
                             #[cfg(feature = "producer_timestamp")]
                             config.producer_timestamp,
@@ -1505,8 +1447,7 @@ fn __get_group_coordinator<'a>(
     config: &ClientConfig,
 ) -> Result<&'a str> {
     if state.group_coordinator(group).is_none() {
-        let correlation_id = state.next_correlation_id();
-        let req = protocol::GroupCoordinatorRequest::new(group, correlation_id, &config.client_id);
+        let req = protocol::GroupCoordinatorRequest::new(group);
         let mut fallback_hosts = state.broker_hosts();
         for host in &config.hosts {
             if !fallback_hosts.contains(host) {
@@ -1520,12 +1461,7 @@ fn __get_group_coordinator<'a>(
                 group
             );
             let now = Instant::now();
-            let r = __send_receive_any::<_, protocol::GroupCoordinatorResponse>(
-                conn_pool,
-                &fallback_hosts,
-                now,
-                &req,
-            )?;
+            let r = conn_pool.send_receive_any(&fallback_hosts, now, &req)?;
             let retry_code = match r.into_result() {
                 Ok(r) => {
                     state.set_group_coordinator(group, &r);
@@ -1540,8 +1476,8 @@ fn __get_group_coordinator<'a>(
             };
             if attempt < config.retry_max_attempts {
                 debug!(
-                    "get_group_coordinator: will retry request (c: {}) due to: {:?}",
-                    req.header.correlation_id, retry_code
+                    "get_group_coordinator: will retry request for '{}' due to: {:?}",
+                    group, retry_code
                 );
                 attempt += 1;
                 __retry_sleep(config);
@@ -1572,7 +1508,7 @@ fn __commit_offsets(
                 "__commit_offsets: sending offset commit request '{:?}' to: {}",
                 req, host
             );
-            match __send_receive::<_, protocol::OffsetCommitResponse>(conn_pool, host, now, &req) {
+            match conn_pool.send_receive(host, now, req) {
                 Ok(resp) => resp.topic_partitions,
                 Err(e) => {
                     state.remove_group_coordinator(req.group);
@@ -1614,8 +1550,8 @@ fn __commit_offsets(
             Some(e) => {
                 if attempt < config.retry_max_attempts {
                     debug!(
-                        "commit_offsets: will retry request (c: {}) due to: {:?}",
-                        req.header.correlation_id, e
+                        "commit_offsets: will retry request for '{}' due to: {:?}",
+                        req.group, e
                     );
                     attempt += 1;
                     __retry_sleep(config);
@@ -1631,7 +1567,7 @@ fn __commit_offsets(
 }
 
 fn __fetch_group_offsets(
-    req: &protocol::OffsetFetchRequest<'_, '_, '_>,
+    req: &protocol::OffsetFetchRequest<'_, '_>,
     state: &mut state::ClientState,
     conn_pool: &mut network::Connections,
     config: &ClientConfig,
@@ -1646,7 +1582,7 @@ fn __fetch_group_offsets(
                 "fetch_group_offsets: sending request {:?} to: {}",
                 req, host
             );
-            match __send_receive::<_, protocol::OffsetFetchResponse>(conn_pool, host, now, &req) {
+            match conn_pool.send_receive(host, now, req) {
                 Ok(resp) => resp,
                 Err(e) => {
                     state.remove_group_coordinator(req.group);
@@ -1726,8 +1662,8 @@ fn __fetch_group_offsets(
             Some(e) => {
                 if attempt < config.retry_max_attempts {
                     debug!(
-                        "fetch_group_offsets: will retry request (c: {}) due to: {:?}",
-                        req.header.correlation_id, e
+                        "fetch_group_offsets: will retry request for '{}' due to: {:?}",
+                        req.group, e
                     );
                     attempt += 1;
                     __retry_sleep(config);
@@ -1745,18 +1681,12 @@ fn __fetch_group_offsets(
 /// ~ carries out the given fetch requests and returns the response
 fn __fetch_messages(
     conn_pool: &mut network::Connections,
-    config: &ClientConfig,
     reqs: HashMap<&str, protocol::FetchRequest<'_, '_>>,
 ) -> Result<Vec<fetch::Response>> {
     let now = Instant::now();
     let mut responses = Vec::with_capacity(reqs.len());
     for (host, req) in reqs {
-        let p = protocol::fetch::ResponseParser {
-            validate_crc: config.fetch_crc_validation,
-            max_decompressed_bytes: config.max_decompressed_bytes,
-            requests: Some(&req),
-        };
-        responses.push(__z_send_receive(conn_pool, host, now, &req, &p)?);
+        responses.push(conn_pool.send_receive(host, now, &req)?);
     }
     Ok(responses)
 }
@@ -1770,119 +1700,19 @@ fn __produce_messages(
     let now = Instant::now();
     if no_acks {
         for (host, req) in reqs {
-            __send_noack(conn_pool, host, now, req)?;
+            conn_pool.send_noack(host, now, &req)?;
         }
         Ok(vec![])
     } else {
         let mut responses: Vec<ProduceConfirm> = vec![];
         for (host, req) in reqs {
-            let resp = __send_receive::<_, protocol::ProduceResponse>(conn_pool, host, now, req)?;
+            let resp = conn_pool.send_receive(host, now, &req)?;
             for tpo in resp.get_response() {
                 responses.push(tpo);
             }
         }
         Ok(responses)
     }
-}
-
-fn __send_receive<T, V>(
-    conn_pool: &mut network::Connections,
-    host: &str,
-    now: Instant,
-    req: T,
-) -> Result<V::R>
-where
-    T: KafkaRequest,
-    V: FromByte,
-{
-    let (correlation_id, request) = __encode_request(req)?;
-    let response = conn_pool.with_conn(host, now, |conn| {
-        conn.send(&request)?;
-        __get_response(conn, correlation_id)
-    })?;
-    V::decode_new(&mut Cursor::new(response))
-}
-
-fn __send_receive_any<T, V>(
-    conn_pool: &mut network::Connections,
-    fallback_hosts: &[String],
-    now: Instant,
-    req: T,
-) -> Result<V::R>
-where
-    T: KafkaRequest,
-    V: FromByte,
-{
-    let (correlation_id, request) = __encode_request(req)?;
-    let response = conn_pool.with_conn_any(fallback_hosts, now, |conn| {
-        conn.send(&request)?;
-        __get_response(conn, correlation_id)
-    })?;
-    V::decode_new(&mut Cursor::new(response))
-}
-
-fn __send_noack<T>(
-    conn_pool: &mut network::Connections,
-    host: &str,
-    now: Instant,
-    req: T,
-) -> Result<()>
-where
-    T: KafkaRequest,
-{
-    let (_, request) = __encode_request(req)?;
-    conn_pool.with_conn(host, now, |conn| conn.send(&request))
-}
-
-fn __encode_request<T: KafkaRequest>(request: T) -> Result<(i32, Vec<u8>)> {
-    let correlation_id = request.correlation_id();
-    // ~ buffer to receive data to be sent
-    let mut buffer = Vec::with_capacity(4);
-    // ~ reserve bytes for the actual request size (we'll fill in that later)
-    buffer.extend_from_slice(&[0, 0, 0, 0]);
-    // ~ encode the request data
-    request.encode(&mut buffer)?;
-    // ~ put the size of the request data into the reserved area
-    let size = i32::try_from(buffer.len().saturating_sub(4)).map_err(|_| Error::CodecError)?;
-    size.encode(&mut &mut buffer[..])?;
-
-    trace!("__send_request: Sending bytes: {:?}", &buffer);
-
-    Ok((correlation_id, buffer))
-}
-
-fn __get_response(conn: &mut network::KafkaConnection, correlation_id: i32) -> Result<Vec<u8>> {
-    let size = protocol::validate_response_frame_size(__get_response_size(conn)?)?;
-    let resp = conn.read_exact_alloc(size)?;
-
-    trace!("__get_response: received bytes: {:?}", &resp);
-    protocol::validate_response_correlation(&resp, correlation_id)?;
-    Ok(resp)
-}
-
-fn __z_send_receive<R, P>(
-    conn_pool: &mut network::Connections,
-    host: &str,
-    now: Instant,
-    req: R,
-    parser: &P,
-) -> Result<P::T>
-where
-    R: KafkaRequest,
-    P: ResponseParser,
-{
-    let (correlation_id, request) = __encode_request(req)?;
-    let response = conn_pool.with_conn(host, now, |conn| {
-        conn.send(&request)?;
-        __get_response(conn, correlation_id)
-    })?;
-    parser.parse(response)
-}
-
-fn __get_response_size(conn: &mut network::KafkaConnection) -> Result<i32> {
-    let mut buf = [0u8; 4];
-    conn.read_exact(&mut buf)?;
-    i32::decode_new(&mut Cursor::new(&buf))
 }
 
 /// Suspends the calling thread for the configured "retry" time. This

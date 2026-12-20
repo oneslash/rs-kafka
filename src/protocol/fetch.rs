@@ -3,28 +3,25 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::io::Write;
 use std::sync::Arc;
 use std::{mem, result};
 
 use fnv::FnvHasher;
 
-use crate::codecs::ToByte;
+use crate::codecs::Writer;
 use crate::{Error, Result};
 
 use super::records::{
     decode_uncompressed_record_set_with_next_offset, decompress_record_set_with_budget,
     record_set_has_compressed_batches,
 };
-use super::zreader::ZReader;
-use super::{API_KEY_FETCH, HeaderRequest};
+use super::zreader::Reader;
+use super::{API_KEY_FETCH, Request};
 
 pub type PartitionHasher = BuildHasherDefault<FnvHasher>;
-const FETCH_API_VERSION: i16 = 11;
 
 #[derive(Debug)]
 pub struct FetchRequest<'a, 'b> {
-    pub header: HeaderRequest<'a>,
     pub replica: i32,
     pub max_wait_time: i32,
     pub min_bytes: i32,
@@ -33,6 +30,9 @@ pub struct FetchRequest<'a, 'b> {
     pub session_id: i32,
     pub session_epoch: i32,
     pub rack_id: &'a str,
+    // Decode-time settings (not sent on the wire).
+    pub validate_crc: bool,
+    pub max_decompressed_bytes: usize,
     // topic -> partitions
     pub topic_partitions: HashMap<&'b str, TopicPartitionFetchRequest>,
 }
@@ -52,16 +52,15 @@ pub struct PartitionFetchRequest {
 }
 
 impl<'a, 'b> FetchRequest<'a, 'b> {
-    pub fn new_v11(
-        correlation_id: i32,
-        client_id: &'a str,
+    pub fn new(
         max_wait_time: i32,
         min_bytes: i32,
         max_bytes: i32,
         rack_id: &'a str,
+        validate_crc: bool,
+        max_decompressed_bytes: usize,
     ) -> FetchRequest<'a, 'b> {
         FetchRequest {
-            header: HeaderRequest::new(API_KEY_FETCH, FETCH_API_VERSION, correlation_id, client_id),
             replica: -1,
             max_wait_time,
             min_bytes,
@@ -70,6 +69,8 @@ impl<'a, 'b> FetchRequest<'a, 'b> {
             session_id: 0,
             session_epoch: -1,
             rack_id,
+            validate_crc,
+            max_decompressed_bytes,
             topic_partitions: HashMap::new(),
         }
     }
@@ -81,7 +82,7 @@ impl<'a, 'b> FetchRequest<'a, 'b> {
             .add(partition, offset, max_bytes);
     }
 
-    pub fn get<'d>(&'a self, topic: &'d str) -> Option<&'a TopicPartitionFetchRequest> {
+    pub fn get(&self, topic: &str) -> Option<&TopicPartitionFetchRequest> {
         self.topic_partitions.get(topic)
     }
 }
@@ -114,93 +115,51 @@ impl PartitionFetchRequest {
     }
 }
 
-impl ToByte for FetchRequest<'_, '_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        self.header.encode(buffer)?;
-        self.replica.encode(buffer)?;
-        self.max_wait_time.encode(buffer)?;
-        self.min_bytes.encode(buffer)?;
-        self.max_bytes.encode(buffer)?;
-        self.isolation_level.encode(buffer)?;
-        self.session_id.encode(buffer)?;
-        self.session_epoch.encode(buffer)?;
-        // encode the hashmap as a vector
-        let len = i32::try_from(self.topic_partitions.len()).map_err(|_| Error::CodecError)?;
-        len.encode(buffer)?;
+impl Request for FetchRequest<'_, '_> {
+    const API_KEY: i16 = API_KEY_FETCH;
+    const MIN_VERSION: i16 = 11;
+    const MAX_VERSION: i16 = 11;
+    const FIRST_FLEXIBLE: i16 = 12;
+
+    type Response = Response;
+
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.i32(self.replica);
+        w.i32(self.max_wait_time);
+        w.i32(self.min_bytes);
+        w.i32(self.max_bytes);
+        w.i8(self.isolation_level);
+        w.i32(self.session_id);
+        w.i32(self.session_epoch);
+        w.array_len(self.topic_partitions.len())?;
         for (name, tp) in &self.topic_partitions {
-            tp.encode(name, buffer)?;
+            w.string(name)?;
+            w.array_len(tp.partitions.len())?;
+            for (&pid, p) in &tp.partitions {
+                w.i32(pid);
+                w.i32(p.current_leader_epoch);
+                w.i64(p.offset);
+                w.i64(p.log_start_offset);
+                w.i32(p.max_bytes);
+            }
         }
         // forgotten_topics_data
-        (0i32).encode(buffer)?;
-        self.rack_id.encode(buffer)?;
+        w.array_len(0)?;
+        w.string(self.rack_id)?;
         Ok(())
     }
-}
 
-impl super::KafkaRequest for FetchRequest<'_, '_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
-    }
-}
-
-impl TopicPartitionFetchRequest {
-    fn encode<W: Write>(&self, topic: &str, buffer: &mut W) -> Result<()> {
-        topic.encode(buffer)?;
-        // encode the hashmap as a vector
-        let len = i32::try_from(self.partitions.len()).map_err(|_| Error::CodecError)?;
-        len.encode(buffer)?;
-        for (&pid, p) in &self.partitions {
-            p.encode(pid, buffer)?;
-        }
-        Ok(())
-    }
-}
-
-impl PartitionFetchRequest {
-    fn encode<T: Write>(&self, partition: i32, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            partition.encode(buffer),
-            self.current_leader_epoch.encode(buffer),
-            self.offset.encode(buffer),
-            self.log_start_offset.encode(buffer),
-            self.max_bytes.encode(buffer)
-        )
-    }
-}
-
-// ~ response related -------------------------------------------------
-
-pub struct ResponseParser<'a, 'b, 'c> {
-    pub validate_crc: bool,
-    pub max_decompressed_bytes: usize,
-    pub requests: Option<&'c FetchRequest<'a, 'b>>,
-}
-
-impl super::ResponseParser for ResponseParser<'_, '_, '_> {
-    type T = Response;
-    fn parse(&self, response: Vec<u8>) -> Result<Self::T> {
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
         Response::from_vec(
-            response,
-            self.requests,
+            frame,
+            Some(self),
             self.validate_crc,
             self.max_decompressed_bytes,
         )
     }
 }
 
-// ~ helper macro to aid parsing arrays of values (as defined by the
-// Kafka protocol.)
-macro_rules! array_of {
-    ($zreader:ident, $parse_elem:expr) => {{
-        let n_elems = $zreader.read_array_len()?;
-        let cap = n_elems.min($zreader.rest().len()).min(1024);
-        let mut array = Vec::with_capacity(cap);
-        for _ in 0..n_elems {
-            array.push($parse_elem?);
-        }
-        array
-    }};
-}
+// ~ response related -------------------------------------------------
 
 /// The result of a "fetch messages" request from a particular Kafka
 /// broker. Such a response can contain messages for multiple topic
@@ -234,20 +193,17 @@ impl Response {
         max_decompressed_bytes: usize,
     ) -> Result<Response> {
         let slice: &'static [u8] = unsafe { mem::transmute::<&[u8], &'static [u8]>(&response[..]) };
-        let mut r = ZReader::new(slice);
-        let correlation_id = r.read_i32()?;
+        let mut r = Reader::new(slice, false);
+        let correlation_id = r.response_header(false)?;
         // throttle_time_ms
-        let _ = r.read_i32()?;
+        let _ = r.i32()?;
         // error_code, session_id
-        let error_code = r.read_i16()?;
-        let _ = r.read_i32()?;
+        let error_code = r.i16()?;
+        let _ = r.i32()?;
         if let Some(err) = Error::from_protocol(error_code) {
             return Err(err);
         }
-        let topics = array_of!(
-            r,
-            Topic::read(&mut r, reqs, validate_crc, max_decompressed_bytes)
-        );
+        let topics = r.array(|r| Topic::read(r, reqs, validate_crc, max_decompressed_bytes))?;
         Ok(Response {
             correlation_id,
             topics,
@@ -284,17 +240,15 @@ pub struct Topic<'a> {
 
 impl<'a> Topic<'a> {
     fn read(
-        r: &mut ZReader<'a>,
+        r: &mut Reader<'a>,
         reqs: Option<&FetchRequest<'_, '_>>,
         validate_crc: bool,
         max_decompressed_bytes: usize,
     ) -> Result<Topic<'a>> {
-        let name = r.read_str()?;
+        let name = r.string()?;
         let preqs = reqs.and_then(|reqs| reqs.get(name));
-        let partitions = array_of!(
-            r,
-            Partition::read(r, preqs, validate_crc, max_decompressed_bytes)
-        );
+        let partitions =
+            r.array(|r| Partition::read(r, preqs, validate_crc, max_decompressed_bytes))?;
         Ok(Topic {
             topic: name,
             partitions,
@@ -335,33 +289,34 @@ pub struct Partition<'a> {
 
 impl<'a> Partition<'a> {
     fn read(
-        r: &mut ZReader<'a>,
+        r: &mut Reader<'a>,
         preqs: Option<&TopicPartitionFetchRequest>,
         validate_crc: bool,
         max_decompressed_bytes: usize,
     ) -> Result<Partition<'a>> {
-        let partition = r.read_i32()?;
+        let partition = r.i32()?;
         let proffs = preqs
             .and_then(|preqs| preqs.get(partition))
             .map_or(0, |preq| preq.offset);
 
-        let err = Error::from_protocol(r.read_i16()?);
+        let err = Error::from_protocol(r.i16()?);
         // we need to consume the rest of the partition header/bytes even if
-        // there was an error so ZReader stays aligned for subsequent partitions.
-        let highwatermark = r.read_i64()?;
+        // there was an error so Reader stays aligned for subsequent partitions.
+        let highwatermark = r.i64()?;
         // last_stable_offset, log_start_offset
-        let _ = r.read_i64()?;
-        let _ = r.read_i64()?;
-        // aborted_transactions
-        let aborted_len = r.read_array_len()?;
-        for _ in 0..aborted_len {
-            // producer_id, first_offset
-            let _ = r.read_i64()?;
-            let _ = r.read_i64()?;
+        let _ = r.i64()?;
+        let _ = r.i64()?;
+        // aborted_transactions (nullable array)
+        if let Some(aborted_len) = r.nullable_array_len()? {
+            for _ in 0..aborted_len {
+                // producer_id, first_offset
+                let _ = r.i64()?;
+                let _ = r.i64()?;
+            }
         }
         // preferred_read_replica
-        let _ = r.read_i32()?;
-        let record_set = r.read_bytes()?;
+        let _ = r.i32()?;
+        let record_set = r.nullable_bytes()?.unwrap_or(&[]);
 
         if let Some(err) = err {
             return Ok(Partition {
@@ -514,18 +469,21 @@ impl<'a> MessageSet<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::FetchRequest;
     #[cfg(feature = "gzip")]
     use super::Message;
     #[cfg(any(feature = "gzip", feature = "snappy"))]
     use super::MessageSet;
-    use super::{FetchRequest, Response};
+    #[cfg(feature = "gzip")]
+    use super::Response;
     use crate::client::DEFAULT_MAX_DECOMPRESSED_BYTES;
-    use crate::codecs::ToByte;
+    use crate::codecs::Writer;
     #[cfg(any(feature = "gzip", feature = "snappy"))]
     use crate::compression::Compression;
     use crate::error::{Error, KafkaCode};
     #[cfg(any(feature = "gzip", feature = "snappy"))]
     use crate::protocol::records::encode_record_batch;
+    use crate::protocol::{Request, encode_request};
 
     #[cfg(feature = "gzip")]
     fn into_messages(r: &Response) -> Vec<&Message<'_>> {
@@ -541,25 +499,40 @@ mod tests {
 
     #[test]
     fn test_fetch_request_v11_header_encoding() {
-        let req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024 * 1024, "");
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
+        let req = FetchRequest::new(
+            100,
+            1,
+            1024 * 1024,
+            "",
+            true,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+        );
+        let frame = encode_request(&req, 11, 1, "client-a").unwrap();
         // api_key=1, api_version=11
-        assert_eq!(&buf[0..4], &[0, 1, 0, 11]);
+        assert_eq!(&frame[4..8], &[0, 1, 0, 11]);
     }
 
     #[test]
     fn test_parse_fetch_response_v11_with_empty_topics() {
-        let req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024 * 1024, "");
+        let req = FetchRequest::new(
+            100,
+            1,
+            1024 * 1024,
+            "",
+            true,
+            DEFAULT_MAX_DECOMPRESSED_BYTES,
+        );
         let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut response).unwrap(); // error_code
-        (0i32).encode(&mut response).unwrap(); // session_id
-        (0i32).encode(&mut response).unwrap(); // responses len
+        {
+            let mut w = Writer::new(&mut response, false);
+            w.i32(1); // correlation_id
+            w.i32(0); // throttle_time_ms
+            w.i16(0); // error_code
+            w.i32(0); // session_id
+            w.i32(0); // responses len
+        }
 
-        let parsed =
-            Response::from_vec(response, Some(&req), true, DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap();
+        let parsed = req.decode(11, response).unwrap();
         assert_eq!(parsed.correlation_id(), 1);
         assert!(parsed.topics().is_empty());
     }
@@ -616,19 +589,18 @@ mod tests {
 
     #[test]
     fn test_fetch_response_v11_surfaces_top_level_error_code() {
-        let req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        let req = FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        KafkaCode::ClusterAuthorizationFailed
-            .code()
-            .encode(&mut response)
-            .unwrap();
-        (0i32).encode(&mut response).unwrap(); // session_id
-        (0i32).encode(&mut response).unwrap(); // topics len
+        {
+            let mut w = Writer::new(&mut response, false);
+            w.i32(1); // correlation_id
+            w.i32(0); // throttle_time_ms
+            w.i16(KafkaCode::ClusterAuthorizationFailed.code());
+            w.i32(0); // session_id
+            w.i32(0); // topics len
+        }
 
-        let err = Response::from_vec(response, Some(&req), true, DEFAULT_MAX_DECOMPRESSED_BYTES)
-            .unwrap_err();
+        let err = req.decode(11, response).unwrap_err();
         assert!(matches!(
             err,
             Error::Kafka(KafkaCode::ClusterAuthorizationFailed)
@@ -637,33 +609,32 @@ mod tests {
 
     #[test]
     fn test_errored_partition_skips_parsing_corrupt_record_set_bytes() {
-        let mut req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        let mut req = FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         req.add("t1", 0, 0, 1024);
 
         let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut response).unwrap(); // top-level error_code
-        (0i32).encode(&mut response).unwrap(); // session_id
-        (1i32).encode(&mut response).unwrap(); // topics len
-        "t1".encode(&mut response).unwrap();
-        (1i32).encode(&mut response).unwrap(); // partitions len
-        (0i32).encode(&mut response).unwrap(); // partition 0
-        KafkaCode::NotLeaderForPartition
-            .code()
-            .encode(&mut response)
-            .unwrap();
-        (0i64).encode(&mut response).unwrap(); // highwatermark
-        (0i64).encode(&mut response).unwrap(); // last_stable_offset
-        (0i64).encode(&mut response).unwrap(); // log_start_offset
-        (0i32).encode(&mut response).unwrap(); // aborted_transactions
-        (-1i32).encode(&mut response).unwrap(); // preferred_read_replica
-        // Corrupt record batch bytes (negative batch_length) must not mask the partition error.
-        let corrupt = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
-        corrupt.as_slice().encode(&mut response).unwrap();
+        {
+            let mut w = Writer::new(&mut response, false);
+            w.i32(1); // correlation_id
+            w.i32(0); // throttle_time_ms
+            w.i16(0); // top-level error_code
+            w.i32(0); // session_id
+            w.i32(1); // topics len
+            w.string("t1").unwrap();
+            w.i32(1); // partitions len
+            w.i32(0); // partition 0
+            w.i16(KafkaCode::NotLeaderForPartition.code());
+            w.i64(0); // highwatermark
+            w.i64(0); // last_stable_offset
+            w.i64(0); // log_start_offset
+            w.i32(0); // aborted_transactions
+            w.i32(-1); // preferred_read_replica
+            // Corrupt record batch bytes (negative batch_length) must not mask the partition error.
+            let corrupt = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+            w.bytes(&corrupt).unwrap();
+        }
 
-        let parsed =
-            Response::from_vec(response, Some(&req), true, DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap();
+        let parsed = req.decode(11, response).unwrap();
         let part_err = parsed.topics()[0].partitions()[0].data().unwrap_err();
         assert!(matches!(
             part_err.as_ref(),
@@ -673,23 +644,25 @@ mod tests {
 
     #[test]
     fn test_huge_truncated_topics_array_fails_without_oom() {
-        let req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        let req = FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut response).unwrap(); // top-level error_code
-        (0i32).encode(&mut response).unwrap(); // session_id
-        i32::MAX.encode(&mut response).unwrap(); // bogus topics len
+        {
+            let mut w = Writer::new(&mut response, false);
+            w.i32(1); // correlation_id
+            w.i32(0); // throttle_time_ms
+            w.i16(0); // top-level error_code
+            w.i32(0); // session_id
+            w.i32(i32::MAX); // bogus topics len
+        }
 
-        let err = Response::from_vec(response, Some(&req), true, DEFAULT_MAX_DECOMPRESSED_BYTES)
-            .unwrap_err();
+        let err = req.decode(11, response).unwrap_err();
         assert!(matches!(err, Error::UnexpectedEOF));
     }
 
     #[cfg(feature = "gzip")]
     #[test]
     fn test_fetch_response_applies_decompression_limit_per_partition() {
-        let mut req = FetchRequest::new_v11(1, "client-a", 100, 1, 1024, "");
+        let mut req = FetchRequest::new(100, 1, 1024, "", true, 150);
         req.add("t1", 0, 0, 1024);
         req.add("t1", 1, 0, 1024);
 
@@ -698,27 +671,30 @@ mod tests {
             encode_record_batch(&[(None, Some(payload.as_slice()))], Compression::GZIP).unwrap();
 
         let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut response).unwrap(); // top-level error_code
-        (0i32).encode(&mut response).unwrap(); // session_id
-        (1i32).encode(&mut response).unwrap(); // topics len
-        "t1".encode(&mut response).unwrap();
-        (2i32).encode(&mut response).unwrap(); // partitions len
-        for partition in [0i32, 1i32] {
-            partition.encode(&mut response).unwrap();
-            (0i16).encode(&mut response).unwrap();
-            (1i64).encode(&mut response).unwrap();
-            (1i64).encode(&mut response).unwrap();
-            (0i64).encode(&mut response).unwrap();
-            (0i32).encode(&mut response).unwrap();
-            (-1i32).encode(&mut response).unwrap();
-            batch.as_slice().encode(&mut response).unwrap();
+        {
+            let mut w = Writer::new(&mut response, false);
+            w.i32(1); // correlation_id
+            w.i32(0); // throttle_time_ms
+            w.i16(0); // top-level error_code
+            w.i32(0); // session_id
+            w.i32(1); // topics len
+            w.string("t1").unwrap();
+            w.i32(2); // partitions len
+            for partition in [0i32, 1i32] {
+                w.i32(partition);
+                w.i16(0);
+                w.i64(1);
+                w.i64(1);
+                w.i64(0);
+                w.i32(0);
+                w.i32(-1);
+                w.bytes(&batch).unwrap();
+            }
         }
 
         // Limit of 150 bytes is enough for each partition individually (~110 bytes
         // each) even though the sum across both partitions (~220 bytes) exceeds 150.
-        let parsed = Response::from_vec(response, Some(&req), true, 150).unwrap();
+        let parsed = req.decode(11, response).unwrap();
         assert_eq!(into_messages(&parsed).len(), 2);
     }
 }

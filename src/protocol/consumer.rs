@@ -1,61 +1,66 @@
-use std::io::{Read, Write};
-
-use crate::codecs::{self, FromByte, ToByte};
+use crate::codecs::Writer;
 use crate::error::{self, Error, Result};
 use crate::utils::PartitionOffset;
 
-use super::{API_KEY_GROUP_COORDINATOR, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH};
-use super::{HeaderRequest, HeaderResponse};
-
-const FIND_COORDINATOR_REQUEST_VERSION: i16 = 2;
+use super::zreader::Reader;
+use super::{API_KEY_GROUP_COORDINATOR, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH, Request};
 
 // --------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct GroupCoordinatorRequest<'a, 'b> {
-    pub header: HeaderRequest<'a>,
+pub struct GroupCoordinatorRequest<'b> {
     pub key: &'b str,
     pub key_type: i8,
 }
 
-impl<'a, 'b> GroupCoordinatorRequest<'a, 'b> {
-    pub fn new(
-        group: &'b str,
-        correlation_id: i32,
-        client_id: &'a str,
-    ) -> GroupCoordinatorRequest<'a, 'b> {
+impl<'b> GroupCoordinatorRequest<'b> {
+    pub fn new(group: &'b str) -> GroupCoordinatorRequest<'b> {
         GroupCoordinatorRequest {
-            header: HeaderRequest::new(
-                API_KEY_GROUP_COORDINATOR,
-                FIND_COORDINATOR_REQUEST_VERSION,
-                correlation_id,
-                client_id,
-            ),
             key: group,
             key_type: 0,
         }
     }
 }
 
-impl ToByte for GroupCoordinatorRequest<'_, '_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        try_multi!(
-            self.header.encode(buffer),
-            self.key.encode(buffer),
-            self.key_type.encode(buffer)
-        )
+impl Request for GroupCoordinatorRequest<'_> {
+    const API_KEY: i16 = API_KEY_GROUP_COORDINATOR;
+    const MIN_VERSION: i16 = 2;
+    const MAX_VERSION: i16 = 2;
+    const FIRST_FLEXIBLE: i16 = 3;
+
+    type Response = GroupCoordinatorResponse;
+
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.string(self.key)?;
+        w.i8(self.key_type);
+        Ok(())
+    }
+
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let throttle_time_ms = r.i32()?;
+        let error = r.i16()?;
+        let error_message = r.nullable_string()?.unwrap_or_default().to_owned();
+        let broker_id = r.i32()?;
+        let host = r.string()?.to_owned();
+        let port = r.i32()?;
+        Ok(GroupCoordinatorResponse {
+            correlation,
+            throttle_time_ms,
+            error,
+            error_message,
+            broker_id,
+            port,
+            host,
+        })
     }
 }
 
-impl super::KafkaRequest for GroupCoordinatorRequest<'_, '_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
-    }
-}
-
+#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct GroupCoordinatorResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub throttle_time_ms: i32,
     pub error: i16,
     pub error_message: String,
@@ -73,33 +78,10 @@ impl GroupCoordinatorResponse {
     }
 }
 
-impl FromByte for GroupCoordinatorResponse {
-    type R = GroupCoordinatorResponse;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.throttle_time_ms.decode(buffer),
-            self.error.decode(buffer),
-            self.error_message.decode(buffer),
-            self.broker_id.decode(buffer),
-            self.host.decode(buffer),
-            self.port.decode(buffer)
-        )
-    }
-}
-
 // --------------------------------------------------------------------
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum OffsetFetchVersion {
-    /// supported on modern Kafka brokers.
-    V5 = 5,
-}
-
 #[derive(Debug)]
-pub struct OffsetFetchRequest<'a, 'b, 'c> {
-    pub header: HeaderRequest<'a>,
+pub struct OffsetFetchRequest<'b, 'c> {
     pub group: &'b str,
     pub topic_partitions: Vec<TopicPartitionOffsetFetchRequest<'c>>,
 }
@@ -115,20 +97,9 @@ pub struct PartitionOffsetFetchRequest {
     pub partition: i32,
 }
 
-impl<'a, 'b, 'c> OffsetFetchRequest<'a, 'b, 'c> {
-    pub fn new(
-        group: &'b str,
-        version: OffsetFetchVersion,
-        correlation_id: i32,
-        client_id: &'a str,
-    ) -> OffsetFetchRequest<'a, 'b, 'c> {
+impl<'b, 'c> OffsetFetchRequest<'b, 'c> {
+    pub fn new(group: &'b str) -> OffsetFetchRequest<'b, 'c> {
         OffsetFetchRequest {
-            header: HeaderRequest::new(
-                API_KEY_OFFSET_FETCH,
-                version as i16,
-                correlation_id,
-                client_id,
-            ),
             group,
             topic_partitions: vec![],
         }
@@ -167,39 +138,58 @@ impl PartitionOffsetFetchRequest {
     }
 }
 
-impl ToByte for OffsetFetchRequest<'_, '_, '_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        try_multi!(
-            self.header.encode(buffer),
-            self.group.encode(buffer),
-            self.topic_partitions.encode(buffer)
-        )
-    }
-}
+impl Request for OffsetFetchRequest<'_, '_> {
+    const API_KEY: i16 = API_KEY_OFFSET_FETCH;
+    const MIN_VERSION: i16 = 5;
+    const MAX_VERSION: i16 = 5;
+    const FIRST_FLEXIBLE: i16 = 6;
 
-impl super::KafkaRequest for OffsetFetchRequest<'_, '_, '_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
-    }
-}
+    type Response = OffsetFetchResponse;
 
-impl ToByte for TopicPartitionOffsetFetchRequest<'_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        try_multi!(self.topic.encode(buffer), self.partitions.encode(buffer))
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.string(self.group)?;
+        w.array(&self.topic_partitions, |w, tp| {
+            w.string(tp.topic)?;
+            w.array(&tp.partitions, |w, p| {
+                w.i32(p.partition);
+                Ok(())
+            })
+        })
     }
-}
 
-impl ToByte for PartitionOffsetFetchRequest {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        self.partition.encode(buffer)
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let throttle_time_ms = r.i32()?;
+        let topic_partitions = r.array(|r| {
+            let topic = r.string()?.to_owned();
+            let partitions = r.array(|r| {
+                Ok(PartitionOffsetFetchResponse {
+                    partition: r.i32()?,
+                    offset: r.i64()?,
+                    committed_leader_epoch: r.i32()?,
+                    metadata: r.nullable_string()?.unwrap_or_default().to_owned(),
+                    error: r.i16()?,
+                })
+            })?;
+            Ok(TopicPartitionOffsetFetchResponse { topic, partitions })
+        })?;
+        let error_code = r.i16()?;
+        Ok(OffsetFetchResponse {
+            correlation,
+            throttle_time_ms,
+            topic_partitions,
+            error_code,
+        })
     }
 }
 
 // --------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct OffsetFetchResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub throttle_time_ms: i32,
     pub topic_partitions: Vec<TopicPartitionOffsetFetchResponse>,
     pub error_code: i16,
@@ -217,6 +207,7 @@ pub struct TopicPartitionOffsetFetchResponse {
     pub partitions: Vec<PartitionOffsetFetchResponse>,
 }
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct PartitionOffsetFetchResponse {
     pub partition: i32,
@@ -238,51 +229,10 @@ impl PartitionOffsetFetchResponse {
     }
 }
 
-impl FromByte for OffsetFetchResponse {
-    type R = OffsetFetchResponse;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.throttle_time_ms.decode(buffer),
-            self.topic_partitions.decode(buffer),
-            self.error_code.decode(buffer)
-        )
-    }
-}
-
-impl FromByte for TopicPartitionOffsetFetchResponse {
-    type R = TopicPartitionOffsetFetchResponse;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(self.topic.decode(buffer), self.partitions.decode(buffer))
-    }
-}
-
-impl FromByte for PartitionOffsetFetchResponse {
-    type R = PartitionOffsetFetchResponse;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.partition.decode(buffer),
-            self.offset.decode(buffer),
-            self.committed_leader_epoch.decode(buffer),
-            self.metadata.decode(buffer),
-            self.error.decode(buffer)
-        )
-    }
-}
-
 // --------------------------------------------------------------------
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum OffsetCommitVersion {
-    V7 = 7,
-}
 
 #[derive(Debug)]
 pub struct OffsetCommitRequest<'a, 'b> {
-    pub header: HeaderRequest<'a>,
     pub group: &'b str,
     pub generation_id_or_member_epoch: i32,
     pub member_id: &'a str,
@@ -304,20 +254,9 @@ pub struct PartitionOffsetCommitRequest<'a> {
     pub metadata: &'a str,
 }
 
-impl<'a, 'b> OffsetCommitRequest<'a, 'b> {
-    pub fn new(
-        group: &'b str,
-        version: OffsetCommitVersion,
-        correlation_id: i32,
-        client_id: &'a str,
-    ) -> OffsetCommitRequest<'a, 'b> {
+impl<'b> OffsetCommitRequest<'_, 'b> {
+    pub fn new(group: &'b str) -> OffsetCommitRequest<'static, 'b> {
         OffsetCommitRequest {
-            header: HeaderRequest::new(
-                API_KEY_OFFSET_COMMIT,
-                version as i16,
-                correlation_id,
-                client_id,
-            ),
             group,
             generation_id_or_member_epoch: -1,
             member_id: "",
@@ -365,70 +304,70 @@ impl<'a> PartitionOffsetCommitRequest<'a> {
     }
 }
 
-impl ToByte for OffsetCommitRequest<'_, '_> {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        self.header.encode(buffer)?;
-        self.group.encode(buffer)?;
-        self.generation_id_or_member_epoch.encode(buffer)?;
-        self.member_id.encode(buffer)?;
-        self.group_instance_id.encode(buffer)?;
-        codecs::encode_as_array(buffer, &self.topic_partitions, |buffer, tp| {
-            try_multi!(
-                tp.topic.encode(buffer),
-                codecs::encode_as_array(buffer, &tp.partitions, |buffer, p| {
-                    try_multi!(
-                        p.partition.encode(buffer),
-                        p.offset.encode(buffer),
-                        p.committed_leader_epoch.encode(buffer),
-                        p.metadata.encode(buffer)
-                    )
-                })
-            )
+impl Request for OffsetCommitRequest<'_, '_> {
+    const API_KEY: i16 = API_KEY_OFFSET_COMMIT;
+    const MIN_VERSION: i16 = 7;
+    const MAX_VERSION: i16 = 7;
+    const FIRST_FLEXIBLE: i16 = 8;
+
+    type Response = OffsetCommitResponse;
+
+    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+        w.string(self.group)?;
+        w.i32(self.generation_id_or_member_epoch);
+        w.string(self.member_id)?;
+        w.nullable_string(self.group_instance_id)?;
+        w.array(&self.topic_partitions, |w, tp| {
+            w.string(tp.topic)?;
+            w.array(&tp.partitions, |w, p| {
+                w.i32(p.partition);
+                w.i64(p.offset);
+                w.i32(p.committed_leader_epoch);
+                w.nullable_string(Some(p.metadata))
+            })
         })
     }
-}
 
-impl super::KafkaRequest for OffsetCommitRequest<'_, '_> {
-    fn correlation_id(&self) -> i32 {
-        self.header.correlation_id
+    fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
+        let mut r = Reader::new(&frame, false);
+        let correlation = r.response_header(false)?;
+        let throttle_time_ms = r.i32()?;
+        let topic_partitions = r.array(|r| {
+            let topic = r.string()?.to_owned();
+            let partitions = r.array(|r| {
+                Ok(PartitionOffsetCommitResponse {
+                    partition: r.i32()?,
+                    error: r.i16()?,
+                })
+            })?;
+            Ok(TopicPartitionOffsetCommitResponse { topic, partitions })
+        })?;
+        Ok(OffsetCommitResponse {
+            correlation,
+            throttle_time_ms,
+            topic_partitions,
+        })
     }
 }
 
 // --------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct OffsetCommitResponse {
-    pub header: HeaderResponse,
+    pub correlation: i32,
     pub throttle_time_ms: i32,
     pub topic_partitions: Vec<TopicPartitionOffsetCommitResponse>,
 }
 
-impl FromByte for OffsetCommitResponse {
-    type R = OffsetCommitResponse;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(
-            self.header.decode(buffer),
-            self.throttle_time_ms.decode(buffer),
-            self.topic_partitions.decode(buffer)
-        )
-    }
-}
-
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct TopicPartitionOffsetCommitResponse {
     pub topic: String,
     pub partitions: Vec<PartitionOffsetCommitResponse>,
 }
 
-impl FromByte for TopicPartitionOffsetCommitResponse {
-    type R = TopicPartitionOffsetCommitResponse;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(self.topic.decode(buffer), self.partitions.decode(buffer))
-    }
-}
-
+#[allow(dead_code)]
 #[derive(Default, Debug)]
 pub struct PartitionOffsetCommitResponse {
     pub partition: i32,
@@ -441,66 +380,63 @@ impl PartitionOffsetCommitResponse {
     }
 }
 
-impl FromByte for PartitionOffsetCommitResponse {
-    type R = PartitionOffsetCommitResponse;
-
-    fn decode<T: Read>(&mut self, buffer: &mut T) -> Result<()> {
-        try_multi!(self.partition.decode(buffer), self.error.decode(buffer))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use crate::codecs::Writer;
+    use crate::protocol::{Request, encode_request};
 
-    use crate::codecs::{FromByte, ToByte};
-
-    use super::{
-        GroupCoordinatorRequest, OffsetCommitRequest, OffsetCommitResponse, OffsetCommitVersion,
-        OffsetFetchResponse,
-    };
+    use super::{GroupCoordinatorRequest, OffsetCommitRequest, OffsetFetchRequest};
 
     #[test]
     fn test_group_coordinator_request_v2_encoding() {
-        let req = GroupCoordinatorRequest::new("group-a", 42, "client-a");
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
+        let req = GroupCoordinatorRequest::new("group-a");
+        let frame = encode_request(&req, 2, 42, "client-a").unwrap();
 
         // api_key=10, api_version=2
-        assert_eq!(&buf[0..4], &[0, 10, 0, 2]);
+        assert_eq!(&frame[4..8], &[0, 10, 0, 2]);
+        let mut expected = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected, false);
+            w.request_header(10, 2, 42, "client-a").unwrap();
+            w.string("group-a").unwrap();
+            w.i8(0);
+        }
+        assert_eq!(&frame[4..], expected.as_slice());
     }
 
     #[test]
     fn test_offset_commit_request_v7_encoding() {
-        let mut req = OffsetCommitRequest::new("group-a", OffsetCommitVersion::V7, 42, "client-a");
+        let mut req = OffsetCommitRequest::new("group-a");
         req.add("topic-a", 1, 100, "m");
 
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
+        let frame = encode_request(&req, 7, 42, "client-a").unwrap();
 
         // api_key=8, api_version=7
-        assert_eq!(&buf[0..4], &[0, 8, 0, 7]);
+        assert_eq!(&frame[4..8], &[0, 8, 0, 7]);
         // Nullable group_instance_id is encoded as null by default (-1 i16)
-        assert!(buf.windows(2).any(|w| w == [0xff, 0xff]));
+        assert!(frame[4..].windows(2).any(|w| w == [0xff, 0xff]));
     }
 
     #[test]
     fn test_offset_fetch_response_v5_decoding_and_group_error() {
         let mut buf = Vec::new();
-        (42i32).encode(&mut buf).unwrap(); // correlation
-        (10i32).encode(&mut buf).unwrap(); // throttle_time_ms
-        (1i32).encode(&mut buf).unwrap(); // topics len
-        "topic-a".encode(&mut buf).unwrap();
-        (1i32).encode(&mut buf).unwrap(); // partitions len
-        (1i32).encode(&mut buf).unwrap(); // partition
-        (100i64).encode(&mut buf).unwrap(); // committed_offset
-        (3i32).encode(&mut buf).unwrap(); // committed_leader_epoch
-        "meta".encode(&mut buf).unwrap();
-        (0i16).encode(&mut buf).unwrap(); // partition error
-        (0i16).encode(&mut buf).unwrap(); // group error code
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(42); // correlation
+            w.i32(10); // throttle_time_ms
+            w.i32(1); // topics len
+            w.string("topic-a").unwrap();
+            w.i32(1); // partitions len
+            w.i32(1); // partition
+            w.i64(100); // committed_offset
+            w.i32(3); // committed_leader_epoch
+            w.nullable_string(Some("meta")).unwrap();
+            w.i16(0); // partition error
+            w.i16(0); // group error code
+        }
 
-        let resp = OffsetFetchResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, 42);
+        let resp = OffsetFetchRequest::new("group-a").decode(5, buf).unwrap();
+        assert_eq!(resp.correlation, 42);
         assert_eq!(resp.throttle_time_ms, 10);
         assert!(resp.group_error().is_none());
         let p = &resp.topic_partitions[0].partitions[0];
@@ -512,16 +448,19 @@ mod tests {
     #[test]
     fn test_offset_commit_response_v7_decoding() {
         let mut buf = Vec::new();
-        (77i32).encode(&mut buf).unwrap(); // correlation
-        (15i32).encode(&mut buf).unwrap(); // throttle_time_ms
-        (1i32).encode(&mut buf).unwrap(); // topics len
-        "topic-a".encode(&mut buf).unwrap();
-        (1i32).encode(&mut buf).unwrap(); // partitions len
-        (2i32).encode(&mut buf).unwrap(); // partition
-        (0i16).encode(&mut buf).unwrap(); // error
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(77); // correlation
+            w.i32(15); // throttle_time_ms
+            w.i32(1); // topics len
+            w.string("topic-a").unwrap();
+            w.i32(1); // partitions len
+            w.i32(2); // partition
+            w.i16(0); // error
+        }
 
-        let resp = OffsetCommitResponse::decode_new(&mut Cursor::new(buf)).unwrap();
-        assert_eq!(resp.header.correlation, 77);
+        let resp = OffsetCommitRequest::new("group-a").decode(7, buf).unwrap();
+        assert_eq!(resp.correlation, 77);
         assert_eq!(resp.throttle_time_ms, 15);
         assert_eq!(resp.topic_partitions.len(), 1);
         assert_eq!(resp.topic_partitions[0].partitions[0].partition, 2);
