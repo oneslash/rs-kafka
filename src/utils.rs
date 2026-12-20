@@ -130,7 +130,7 @@ impl fmt::Display for TopicId {
         let mut out = [0u8; 22];
         let mut o = 0;
         let b = &self.0;
-        for chunk in b[..15].chunks_exact(3) {
+        for chunk in b[..15].as_chunks::<3>().0 {
             let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
             out[o] = BASE64URL[((n >> 18) & 0x3f) as usize];
             out[o + 1] = BASE64URL[((n >> 12) & 0x3f) as usize];

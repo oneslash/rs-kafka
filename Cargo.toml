@@ -5,7 +5,6 @@ authors = ["Sardorbek Pulatov <sardo@hey.com>"]
 categories = ["api-bindings"]
 documentation = "https://docs.rs/kafkang/"
 edition = "2024"
-rust-version = "1.85"
 keywords = ["kafka", "queue"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -34,7 +33,6 @@ zstd = { version = "0.14", default-features = false, optional = true }
 getopts = "0.2.24"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 rand = "0.8.5"
-lazy_static = "1.5"
 anyhow = "1.0"
 
 [features]

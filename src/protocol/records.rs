@@ -1811,7 +1811,7 @@ mod tests {
         assert_eq!(msgs[2].value, Some(&[][..]));
         assert_eq!(msgs[2].timestamp, 12_000);
         assert_eq!(msgs[2].timestamp_type, TimestampType::CreateTime);
-        assert!(msgs[2].headers.is_empty());
+        assert_eq!(msgs[2].headers, []);
     }
 
     #[test]

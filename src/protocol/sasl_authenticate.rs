@@ -110,7 +110,7 @@ mod tests {
         assert_eq!(resp.correlation, 456);
         assert_eq!(resp.error_code, 0);
         assert_eq!(resp.error_message, "");
-        assert!(resp.auth_bytes.is_empty());
+        assert_eq!(resp.auth_bytes, []);
         assert_eq!(resp.session_lifetime_ms, 0);
     }
 
@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(resp.correlation, 789);
         assert_eq!(resp.error_code, 34);
         assert_eq!(resp.error_message, "Illegal state");
-        assert!(resp.auth_bytes.is_empty());
+        assert_eq!(resp.auth_bytes, []);
         assert_eq!(resp.session_lifetime_ms, 3_600_000);
     }
 }

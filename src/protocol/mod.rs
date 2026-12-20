@@ -353,7 +353,7 @@ mod tests {
                 crate::utils::TimestampType::CreateTime
             );
             assert!(msgs_v12[0].timestamp > 0);
-            assert!(msgs_v12[0].headers.is_empty());
+            assert_eq!(msgs_v12[0].headers, []);
             assert_every_prefix_errors(&fetch_v12_req, 12, FETCH_V12_K440);
 
             // Fetch v18 (TopicId-based)
@@ -382,7 +382,7 @@ mod tests {
                 crate::utils::TimestampType::CreateTime
             );
             assert!(msgs_v18[0].timestamp > 0);
-            assert!(msgs_v18[0].headers.is_empty());
+            assert_eq!(msgs_v18[0].headers, []);
             assert_every_prefix_errors(&fetch_v18_req, 18, FETCH_V18_K440);
 
             // OffsetFetch v10 (TopicId-based)

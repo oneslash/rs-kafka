@@ -56,8 +56,8 @@ pub(crate) fn read_limited<R: Read>(mut reader: R, max_output_size: usize) -> Re
                 }
                 buffer.extend_from_slice(&chunk[..n]);
             }
-            Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(From::from(err)),
+            Err(ref err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
         }
     }
 }

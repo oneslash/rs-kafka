@@ -4,6 +4,7 @@ use std::fmt;
 use std::hash::BuildHasherDefault;
 
 use fnv::FnvHasher;
+use tracing::debug;
 
 use crate::client::metadata::Topics;
 use crate::client::{FetchGroupOffset, FetchOffset, KafkaClient};
@@ -112,10 +113,10 @@ impl State {
         {
             let md_topics = client.topics();
             for a in assignments.as_slice() {
-                if let Some(tid) = md_topics.id(a.topic()) {
-                    if let Some(topic_ref) = assignments.topic_ref(a.topic()) {
-                        known_topic_ids.insert(topic_ref, tid);
-                    }
+                if let Some(tid) = md_topics.id(a.topic())
+                    && let Some(topic_ref) = assignments.topic_ref(a.topic())
+                {
+                    known_topic_ids.insert(topic_ref, tid);
                 }
             }
         }

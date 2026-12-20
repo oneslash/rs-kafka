@@ -18,7 +18,7 @@
 //! use kafkang::producer::{Producer, Record, RequiredAcks};
 //!
 //! let mut producer =
-//!     Producer::from_hosts(vec!("localhost:9092".to_owned()))
+//!     Producer::from_hosts(vec!["localhost:9092".to_owned()])
 //!         .with_ack_timeout(Duration::from_secs(1))
 //!         .with_required_acks(RequiredAcks::One)
 //!         .create()
@@ -63,6 +63,7 @@ use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::slice::from_ref;
 use std::time::Duration;
+use tracing::debug;
 use twox_hash::XxHash32;
 
 #[cfg(feature = "producer_timestamp")]
@@ -1015,7 +1016,7 @@ mod default_partitioner_tests {
         // to different partitions)
         let h3 = assert_partitioning(&h, &mut p, "foo", "foo-key");
         let h4 = assert_partitioning(&h, &mut p, "foo", "bar-key");
-        assert!(h3 != h4);
+        assert_ne!(h3, h4);
     }
 
     #[derive(Default)]
@@ -1706,7 +1707,7 @@ mod default_partitioner_tests {
             round2[0].headers,
             vec![Header::new("h", b"1".as_slice()), Header::null("h")]
         );
-        assert!(round2[1].headers.is_empty());
+        assert_eq!(round2[1].headers, []);
         assert_eq!(round2[2].headers, vec![Header::new("empty", &[][..])]);
     }
 }

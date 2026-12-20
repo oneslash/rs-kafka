@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use ::rustls::client::WebPkiServerVerifier;
 use ::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use ::rustls::crypto::CryptoProvider;
 use ::rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use tracing::{debug, warn};
 
 use crate::error::{Result, TlsError};
 
@@ -95,20 +97,29 @@ pub(super) fn build_connector(
     )?;
 
     let roots = Arc::new(roots);
-    let webpki_verifier = WebPkiServerVerifier::builder(roots)
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(::rustls::crypto::aws_lc_rs::default_provider()));
+
+    let webpki_verifier = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
         .build()
         .map_err(|e| crate::Error::Tls(TlsError::VerifierBuildFailed(Box::new(e))))?;
 
     let client_key_for_verify = client_key.as_ref().map(PrivateKeyDer::clone_key);
 
     let mut config_verify_hostname = finish_client_config(
-        ClientConfig::builder().with_webpki_verifier(webpki_verifier.clone()),
+        ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| crate::Error::Tls(TlsError::ClientConfigFailed(Box::new(e))))?
+            .with_webpki_verifier(webpki_verifier.clone()),
         client_cert_chain.clone(),
         client_key_for_verify,
     )?;
 
     let mut config_no_hostname_verification = finish_client_config(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| crate::Error::Tls(TlsError::ClientConfigFailed(Box::new(e))))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoHostnameVerification {
                 inner: webpki_verifier,

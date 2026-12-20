@@ -4,12 +4,11 @@
 //! The entry point into this module is `KafkaClient` obtained by a
 //! call to `KafkaClient::new()`.
 
-use std;
-use std::collections::hash_map;
-use std::collections::hash_map::HashMap;
-use std::iter::Iterator;
+use std::collections::hash_map::{self, HashMap};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use tracing::debug;
 
 // pub re-export
 pub use crate::compression::Compression;
@@ -410,7 +409,7 @@ impl KafkaClient {
     /// # Examples
     ///
     /// ```no_run
-    /// let mut client = kafkang::client::KafkaClient::new(vec!("localhost:9092".to_owned()));
+    /// let mut client = kafkang::client::KafkaClient::new(vec!["localhost:9092".to_owned()]);
     /// client.load_metadata_all().unwrap();
     /// ```
     #[must_use]
@@ -448,8 +447,6 @@ impl KafkaClient {
     /// # Examples
     ///
     /// ```no_run
-    /// extern crate kafkang;
-    ///
     /// use kafkang::client::{KafkaClient, SecurityConfig, TlsConnector};
     ///
     /// fn main() {
@@ -552,7 +549,7 @@ impl KafkaClient {
     /// ```no_run
     /// use kafkang::client::{Compression, KafkaClient};
     ///
-    /// let mut client = KafkaClient::new(vec!("localhost:9092".to_owned()));
+    /// let mut client = KafkaClient::new(vec!["localhost:9092".to_owned()]);
     /// client.load_metadata_all().unwrap();
     /// client.set_compression(Compression::NONE);
     /// ```
@@ -847,7 +844,7 @@ impl KafkaClient {
     /// # Examples
     ///
     /// ```no_run
-    /// let mut client = kafkang::client::KafkaClient::new(vec!("localhost:9092".to_owned()));
+    /// let mut client = kafkang::client::KafkaClient::new(vec!["localhost:9092".to_owned()]);
     /// client.load_metadata_all().unwrap();
     /// for topic in client.topics().names() {
     ///   println!("topic: {}", topic);
@@ -880,7 +877,7 @@ impl KafkaClient {
     /// # Examples
     ///
     /// ```no_run
-    /// let mut client = kafkang::client::KafkaClient::new(vec!("localhost:9092".to_owned()));
+    /// let mut client = kafkang::client::KafkaClient::new(vec!["localhost:9092".to_owned()]);
     /// let _ = client.load_metadata(&["my-topic"]).unwrap();
     /// ```
     ///
@@ -1139,7 +1136,7 @@ impl KafkaClient {
     /// ```no_run
     /// use kafkang::client::{KafkaClient, FetchPartition};
     ///
-    /// let mut client = KafkaClient::new(vec!("localhost:9092".to_owned()));
+    /// let mut client = KafkaClient::new(vec!["localhost:9092".to_owned()]);
     /// client.load_metadata_all().unwrap();
     /// let reqs = &[FetchPartition::new("my-topic", 0, 0),
     ///              FetchPartition::new("my-topic-2", 0, 0).with_max_bytes(1024*1024)];
@@ -1243,7 +1240,7 @@ impl KafkaClient {
     /// use std::time::Duration;
     /// use kafkang::client::{KafkaClient, ProduceMessage, RequiredAcks};
     ///
-    /// let mut client = KafkaClient::new(vec!("localhost:9092".to_owned()));
+    /// let mut client = KafkaClient::new(vec!["localhost:9092".to_owned()]);
     /// client.load_metadata_all().unwrap();
     /// let req = vec![ProduceMessage::new("my-topic", 0, None, Some("a".as_bytes())),
     ///                ProduceMessage::new("my-topic-2", 0, None, Some("b".as_bytes()))];

@@ -13,6 +13,7 @@ use ::openssl::ssl::{
 use ::openssl::x509::store::X509StoreBuilder;
 use ::openssl::x509::{X509, X509VerifyResult};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tracing::warn;
 
 use crate::error::{Result, TlsError};
 

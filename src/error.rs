@@ -825,13 +825,13 @@ mod tests {
     #[test]
     fn kafka_code_metadata_invalidation_implies_retriable() {
         for raw in -1..=136i16 {
-            if let Some(code) = KafkaCode::from_code(raw) {
-                if code.invalidates_metadata() {
-                    assert!(
-                        code.is_retriable(),
-                        "{code:?} invalidates metadata and should also be retriable"
-                    );
-                }
+            if let Some(code) = KafkaCode::from_code(raw)
+                && code.invalidates_metadata()
+            {
+                assert!(
+                    code.is_retriable(),
+                    "{code:?} invalidates metadata and should also be retriable"
+                );
             }
         }
     }

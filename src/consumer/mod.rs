@@ -12,7 +12,7 @@
 //! use kafkang::consumer::{Consumer, FetchOffset, GroupOffsetStorage};
 //!
 //! let mut consumer =
-//!    Consumer::from_hosts(vec!("localhost:9092".to_owned()))
+//!    Consumer::from_hosts(vec!["localhost:9092".to_owned()])
 //!       .with_topic_partitions("my-topic".to_owned(), &[0, 1])
 //!       .with_fallback_offset(FetchOffset::Earliest)
 //!       .with_group("my-group".to_owned())
@@ -63,6 +63,8 @@
 
 use std::collections::hash_map::{Entry, HashMap};
 use std::slice;
+
+use tracing::{debug, warn};
 
 use crate::client::fetch;
 use crate::client::{CommitOffset, FetchPartition, KafkaClient};
@@ -260,20 +262,23 @@ impl Consumer {
                 continue;
             }
 
-            if !other_err && !stale_metadata && !out_of_range.is_empty() && !reset_offsets {
-                if let Some(reset_offset) = self.config.auto_offset_reset {
-                    reset_offsets = true;
-                    if let Some(tp) = retry_tp {
-                        self.state.retry_partitions.push_front(tp);
-                    }
-                    debug!(
-                        "poll: resetting {} out-of-range partition(s) using {:?}",
-                        out_of_range.len(),
-                        reset_offset
-                    );
-                    self.reset_partition_offsets(&out_of_range, reset_offset)?;
-                    continue;
+            if !other_err
+                && !stale_metadata
+                && !out_of_range.is_empty()
+                && !reset_offsets
+                && let Some(reset_offset) = self.config.auto_offset_reset
+            {
+                reset_offsets = true;
+                if let Some(tp) = retry_tp {
+                    self.state.retry_partitions.push_front(tp);
                 }
+                debug!(
+                    "poll: resetting {} out-of-range partition(s) using {:?}",
+                    out_of_range.len(),
+                    reset_offset
+                );
+                self.reset_partition_offsets(&out_of_range, reset_offset)?;
+                continue;
             }
 
             return self.process_fetch_responses(n, resps);

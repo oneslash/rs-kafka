@@ -1,7 +1,6 @@
 use std::io::{self, Write};
 use std::time::Duration;
 use std::{env, process};
-//use std::ascii::AsciiExt;
 
 use anyhow::{Result, bail};
 use kafkang::consumer::{Consumer, FetchOffset, GroupOffsetStorage};
@@ -55,8 +54,7 @@ fn process(cfg: Config) -> Result<()> {
     loop {
         for ms in c.poll().unwrap().into_iter() {
             for m in ms.messages() {
-                // ~ clear the output buffer
-                unsafe { buf.set_len(0) };
+                buf.clear();
                 // ~ format the message for output
                 let _ = writeln!(buf, "{}:{}@{}:", ms.topic(), ms.partition(), m.offset);
                 if let Some(value) = m.value {

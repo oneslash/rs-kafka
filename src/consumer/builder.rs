@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use tracing::debug;
+
 use crate::client::{self, FetchOffset, GroupOffsetStorage, KafkaClient};
 use crate::error::{Error, Result};
 

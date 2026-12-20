@@ -1,16 +1,5 @@
 #[cfg(feature = "integration_tests")]
-extern crate kafkang;
-
-#[cfg(feature = "integration_tests")]
-extern crate rand;
-
-#[cfg(feature = "integration_tests")]
-#[macro_use]
-extern crate lazy_static;
-
-#[cfg(feature = "integration_tests")]
 mod integration {
-    use std::collections::HashMap;
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     use std::path::PathBuf;
 
@@ -48,28 +37,15 @@ mod integration {
     const KAFKA_CLIENT_TLS_BACKEND: &str = "KAFKA_CLIENT_TLS_BACKEND";
     const KAFKA_CLIENT_COMPRESSION: &str = "KAFKA_CLIENT_COMPRESSION";
 
-    lazy_static! {
-        static ref COMPRESSIONS: HashMap<&'static str, Compression> = {
-            let mut m = HashMap::new();
-
-            m.insert("", Compression::NONE);
-            m.insert("none", Compression::NONE);
-            m.insert("NONE", Compression::NONE);
-
-            m.insert("snappy", Compression::SNAPPY);
-            m.insert("SNAPPY", Compression::SNAPPY);
-
-            m.insert("gzip", Compression::GZIP);
-            m.insert("GZIP", Compression::GZIP);
-
-            m.insert("lz4", Compression::LZ4);
-            m.insert("LZ4", Compression::LZ4);
-
-            m.insert("zstd", Compression::ZSTD);
-            m.insert("ZSTD", Compression::ZSTD);
-
-            m
-        };
+    fn parse_compression(value: &str) -> Compression {
+        match value.to_ascii_lowercase().as_str() {
+            "" | "none" => Compression::NONE,
+            "snappy" => Compression::SNAPPY,
+            "gzip" => Compression::GZIP,
+            "lz4" => Compression::LZ4,
+            "zstd" => Compression::ZSTD,
+            other => panic!("Unsupported KAFKA_CLIENT_COMPRESSION={other:?}"),
+        }
     }
 
     pub(crate) fn secure_mode() -> String {
@@ -154,9 +130,7 @@ mod integration {
         client.set_group_offset_storage(Some(GroupOffsetStorage::Kafka));
 
         let compression = std::env::var(KAFKA_CLIENT_COMPRESSION).unwrap_or_default();
-        let compression = COMPRESSIONS.get(&*compression).unwrap();
-
-        client.set_compression(*compression);
+        client.set_compression(parse_compression(&compression));
         debug!("Constructing client: {:?}", client);
 
         client
