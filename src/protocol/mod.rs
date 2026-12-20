@@ -91,47 +91,7 @@ pub trait ResponseParser {
 
 impl KafkaCode {
     pub(crate) fn from_protocol(n: i16) -> Option<KafkaCode> {
-        match n {
-            0 => None,
-            -1 => Some(KafkaCode::Unknown),
-            1 => Some(KafkaCode::OffsetOutOfRange),
-            2 => Some(KafkaCode::CorruptMessage),
-            3 => Some(KafkaCode::UnknownTopicOrPartition),
-            4 => Some(KafkaCode::InvalidMessageSize),
-            5 => Some(KafkaCode::LeaderNotAvailable),
-            6 => Some(KafkaCode::NotLeaderForPartition),
-            7 => Some(KafkaCode::RequestTimedOut),
-            8 => Some(KafkaCode::BrokerNotAvailable),
-            9 => Some(KafkaCode::ReplicaNotAvailable),
-            10 => Some(KafkaCode::MessageSizeTooLarge),
-            11 => Some(KafkaCode::StaleControllerEpoch),
-            12 => Some(KafkaCode::OffsetMetadataTooLarge),
-            13 => Some(KafkaCode::NetworkException),
-            14 => Some(KafkaCode::GroupLoadInProgress),
-            15 => Some(KafkaCode::GroupCoordinatorNotAvailable),
-            16 => Some(KafkaCode::NotCoordinatorForGroup),
-            17 => Some(KafkaCode::InvalidTopic),
-            18 => Some(KafkaCode::RecordListTooLarge),
-            19 => Some(KafkaCode::NotEnoughReplicas),
-            20 => Some(KafkaCode::NotEnoughReplicasAfterAppend),
-            21 => Some(KafkaCode::InvalidRequiredAcks),
-            22 => Some(KafkaCode::IllegalGeneration),
-            23 => Some(KafkaCode::InconsistentGroupProtocol),
-            24 => Some(KafkaCode::InvalidGroupId),
-            25 => Some(KafkaCode::UnknownMemberId),
-            26 => Some(KafkaCode::InvalidSessionTimeout),
-            27 => Some(KafkaCode::RebalanceInProgress),
-            28 => Some(KafkaCode::InvalidCommitOffsetSize),
-            29 => Some(KafkaCode::TopicAuthorizationFailed),
-            30 => Some(KafkaCode::GroupAuthorizationFailed),
-            31 => Some(KafkaCode::ClusterAuthorizationFailed),
-            32 => Some(KafkaCode::InvalidTimestamp),
-            33 => Some(KafkaCode::UnsupportedSaslMechanism),
-            34 => Some(KafkaCode::IllegalSaslState),
-            35 => Some(KafkaCode::UnsupportedVersion),
-            58 => Some(KafkaCode::SaslAuthenticationFailed),
-            _ => Some(KafkaCode::Unknown),
-        }
+        KafkaCode::from_code(n)
     }
 }
 
@@ -146,26 +106,34 @@ fn test_kafka_code_from_protocol() {
     assert!(KafkaCode::from_protocol(0).is_none());
     assert_kafka_code!(
         KafkaCode::OffsetOutOfRange,
-        KafkaCode::OffsetOutOfRange as i16
+        KafkaCode::OffsetOutOfRange.code()
     );
     assert_kafka_code!(
         KafkaCode::IllegalGeneration,
-        KafkaCode::IllegalGeneration as i16
+        KafkaCode::IllegalGeneration.code()
     );
     assert_kafka_code!(
         KafkaCode::UnsupportedVersion,
-        KafkaCode::UnsupportedVersion as i16
+        KafkaCode::UnsupportedVersion.code()
     );
     assert_kafka_code!(
         KafkaCode::SaslAuthenticationFailed,
-        KafkaCode::SaslAuthenticationFailed as i16
+        KafkaCode::SaslAuthenticationFailed.code()
     );
-    assert_kafka_code!(KafkaCode::Unknown, KafkaCode::Unknown as i16);
-    // ~ test some un mapped non-zero codes; should all map to "unknown"
-    assert_kafka_code!(KafkaCode::Unknown, i16::MAX);
-    assert_kafka_code!(KafkaCode::Unknown, i16::MIN);
-    assert_kafka_code!(KafkaCode::Unknown, -100);
-    assert_kafka_code!(KafkaCode::Unknown, 100);
+    assert_kafka_code!(KafkaCode::Unknown, KafkaCode::Unknown.code());
+    assert_eq!(
+        KafkaCode::from_protocol(i16::MAX),
+        Some(KafkaCode::Other(i16::MAX))
+    );
+    assert_eq!(
+        KafkaCode::from_protocol(i16::MIN),
+        Some(KafkaCode::Other(i16::MIN))
+    );
+    assert_eq!(KafkaCode::from_protocol(-100), Some(KafkaCode::Other(-100)));
+    assert_eq!(
+        KafkaCode::from_protocol(100),
+        Some(KafkaCode::UnknownTopicId)
+    );
 }
 
 // a (sub-) module private method for error

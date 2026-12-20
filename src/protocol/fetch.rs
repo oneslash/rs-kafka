@@ -620,7 +620,8 @@ mod tests {
         let mut response = Vec::new();
         (1i32).encode(&mut response).unwrap(); // correlation_id
         (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (KafkaCode::ClusterAuthorizationFailed as i16)
+        KafkaCode::ClusterAuthorizationFailed
+            .code()
             .encode(&mut response)
             .unwrap();
         (0i32).encode(&mut response).unwrap(); // session_id
@@ -648,7 +649,8 @@ mod tests {
         "t1".encode(&mut response).unwrap();
         (1i32).encode(&mut response).unwrap(); // partitions len
         (0i32).encode(&mut response).unwrap(); // partition 0
-        (KafkaCode::NotLeaderForPartition as i16)
+        KafkaCode::NotLeaderForPartition
+            .code()
             .encode(&mut response)
             .unwrap();
         (0i64).encode(&mut response).unwrap(); // highwatermark

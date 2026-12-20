@@ -1944,7 +1944,7 @@ mod tests {
                             corr,
                             "t1",
                             0,
-                            KafkaCode::GroupLoadInProgress as i16,
+                            KafkaCode::GroupLoadInProgress.code(),
                         );
                         write_frame(&mut stream, &resp);
                     }
