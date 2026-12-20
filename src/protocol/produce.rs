@@ -69,6 +69,8 @@ impl<'a, 'b> ProduceRequest<'a, 'b> {
         let input = RecordInput {
             key: msg.key,
             value: msg.value,
+            timestamp: msg.timestamp,
+            headers: msg.headers,
         };
         for tp in &mut self.topic_partitions {
             if tp.topic == msg.topic {

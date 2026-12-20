@@ -51,7 +51,7 @@ fn extend_with_len(dst: &mut Vec<u8>, src: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn now_millis() -> Result<i64> {
+pub(crate) fn now_millis() -> Result<i64> {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::InvalidDuration)?;
@@ -134,6 +134,7 @@ fn read_varlong_i64<R: Read>(r: &mut R) -> Result<i64> {
 fn encode_record(
     key: Option<&[u8]>,
     value: Option<&[u8]>,
+    headers: &[Header<'_>],
     offset_delta: i32,
     timestamp_delta: i64,
     out: &mut Vec<u8>,
@@ -162,8 +163,22 @@ fn encode_record(
         }
     }
 
-    // headers (we emit none)
-    write_varint_i32(0, &mut body);
+    let headers_count = i32::try_from(headers.len()).map_err(|_| Error::CodecError)?;
+    write_varint_i32(headers_count, &mut body);
+    for header in headers {
+        let key_bytes = header.key.as_bytes();
+        let key_len = i32::try_from(key_bytes.len()).map_err(|_| Error::CodecError)?;
+        write_varint_i32(key_len, &mut body);
+        body.extend_from_slice(key_bytes);
+        match header.value.as_deref() {
+            None => write_varint_i32(-1, &mut body),
+            Some(val) => {
+                let val_len = i32::try_from(val.len()).map_err(|_| Error::CodecError)?;
+                write_varint_i32(val_len, &mut body);
+                body.extend_from_slice(val);
+            }
+        }
+    }
 
     let body_len = i32::try_from(body.len()).map_err(|_| Error::CodecError)?;
     write_varint_i32(body_len, out);
@@ -175,6 +190,8 @@ fn encode_record(
 pub(crate) struct RecordInput<'a> {
     pub key: Option<&'a [u8]>,
     pub value: Option<&'a [u8]>,
+    pub timestamp: Option<i64>,
+    pub headers: &'a [Header<'a>],
 }
 
 /// Encodes a RecordBatch (magic=2) containing one record per provided input.
@@ -198,7 +215,12 @@ pub(crate) fn encode_kv_record_batch(
 ) -> Result<Vec<u8>> {
     let inputs: Vec<RecordInput<'_>> = messages
         .iter()
-        .map(|&(key, value)| RecordInput { key, value })
+        .map(|&(key, value)| RecordInput {
+            key,
+            value,
+            timestamp: None,
+            headers: &[],
+        })
         .collect();
     encode_record_batch(&inputs, compression)
 }
@@ -209,12 +231,38 @@ pub(crate) fn encode_record_batch_with_timestamp_attr(
     compression: Compression,
     timestamp_attr: i16,
 ) -> Result<Vec<u8>> {
-    let ts = now_millis()?;
+    let default_ts = if messages.iter().any(|rec| rec.timestamp.is_none()) {
+        Some(now_millis()?)
+    } else {
+        None
+    };
+
+    let mut base_timestamp: Option<i64> = None;
+    let mut max_timestamp: i64 = 0;
     let mut records = Vec::new();
     for (idx, rec) in messages.iter().enumerate() {
+        let ts = match rec.timestamp {
+            Some(ts) if ts < 0 => return Err(Error::Kafka(KafkaCode::InvalidTimestamp)),
+            Some(ts) => ts,
+            None => default_ts.expect("default_ts computed when any record lacks timestamp"),
+        };
+        let base = *base_timestamp.get_or_insert(ts);
+        if ts > max_timestamp {
+            max_timestamp = ts;
+        }
+        // Both `ts` and `base` are in `0..=i64::MAX`, so `ts - base` cannot overflow.
+        let timestamp_delta = ts - base;
         let offset_delta = i32::try_from(idx).map_err(|_| Error::CodecError)?;
-        encode_record(rec.key, rec.value, offset_delta, 0, &mut records)?;
+        encode_record(
+            rec.key,
+            rec.value,
+            rec.headers,
+            offset_delta,
+            timestamp_delta,
+            &mut records,
+        )?;
     }
+    let base_timestamp = base_timestamp.unwrap_or(0);
 
     let (compression_attr, records) = match compression {
         Compression::NONE => (0i16, records),
@@ -250,7 +298,7 @@ pub(crate) fn encode_record_batch_with_timestamp_attr(
     let crc_pos = batch.len();
     batch.extend_from_slice(&0i32.to_be_bytes());
 
-    // Attributes (compression + CreateTime)
+    // Attributes (compression + timestamp type)
     batch.extend_from_slice(&attributes.to_be_bytes());
 
     // LastOffsetDelta
@@ -258,8 +306,8 @@ pub(crate) fn encode_record_batch_with_timestamp_attr(
     batch.extend_from_slice(&last_offset_delta.to_be_bytes());
 
     // BaseTimestamp / MaxTimestamp
-    batch.extend_from_slice(&ts.to_be_bytes());
-    batch.extend_from_slice(&ts.to_be_bytes());
+    batch.extend_from_slice(&base_timestamp.to_be_bytes());
+    batch.extend_from_slice(&max_timestamp.to_be_bytes());
 
     // ProducerId / ProducerEpoch / BaseSequence (non-idempotent)
     batch.extend_from_slice(&(-1i64).to_be_bytes());
@@ -562,7 +610,7 @@ pub(crate) fn decompress_record_set_with_budget(
 /// Decodes an uncompressed record set (Kafka `RECORDS`) into individual
 /// messages. Only RecordBatch magic=2 is supported.
 #[cfg(test)]
-fn decode_uncompressed_record_set(
+pub(crate) fn decode_uncompressed_record_set(
     record_set: &[u8],
     req_offset: i64,
     validate_crc: bool,
@@ -1071,6 +1119,8 @@ mod tests {
             &[RecordInput {
                 key: None,
                 value: Some(b"hello".as_slice()),
+                timestamp: None,
+                headers: &[],
             }],
             Compression::NONE,
             8,
@@ -1633,6 +1683,8 @@ mod tests {
                 &[RecordInput {
                     key: None,
                     value: Some(b"hello".as_slice()),
+                    timestamp: None,
+                    headers: &[],
                 }],
                 codec,
                 0x08,
@@ -1644,5 +1696,86 @@ mod tests {
             assert_eq!(msgs[0].timestamp_type, TimestampType::LogAppendTime);
             assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
         }
+    }
+
+    #[test]
+    fn test_encode_record_batch_headers_and_timestamps_roundtrip() {
+        let h1 = [
+            Header::new("dup", b"first".as_slice()),
+            Header::null("nullable"),
+            Header::new("empty", &[][..]),
+            Header::new("dup", b"second".as_slice()),
+        ];
+        let h2 = [Header::new("trace-id", b"abc-123".as_slice())];
+
+        let batch = super::encode_record_batch(
+            &[
+                RecordInput {
+                    key: Some(b"k0".as_slice()),
+                    value: Some(b"v0".as_slice()),
+                    timestamp: Some(10_000),
+                    headers: &h1,
+                },
+                RecordInput {
+                    key: None,
+                    value: None, // tombstone with earlier timestamp (negative delta!)
+                    timestamp: Some(9_500),
+                    headers: &h2,
+                },
+                RecordInput {
+                    key: Some(&[][..]),
+                    value: Some(&[][..]),
+                    timestamp: Some(12_000),
+                    headers: &[],
+                },
+            ],
+            Compression::NONE,
+        )
+        .unwrap();
+
+        // RecordBatch layout: BaseTimestamp at bytes 27..35, MaxTimestamp at bytes 35..43.
+        let base_ts = i64::from_be_bytes(batch[27..35].try_into().unwrap());
+        let max_ts = i64::from_be_bytes(batch[35..43].try_into().unwrap());
+        assert_eq!(base_ts, 10_000);
+        assert_eq!(max_ts, 12_000);
+
+        let msgs = decode_uncompressed_record_set(&batch, 0, true).unwrap();
+        assert_eq!(msgs.len(), 3);
+
+        assert_eq!(msgs[0].key, Some(b"k0".as_slice()));
+        assert_eq!(msgs[0].value, Some(b"v0".as_slice()));
+        assert_eq!(msgs[0].timestamp, 10_000);
+        assert_eq!(msgs[0].timestamp_type, TimestampType::CreateTime);
+        assert_eq!(msgs[0].headers, h1);
+
+        assert_eq!(msgs[1].key, None);
+        assert_eq!(msgs[1].value, None);
+        assert_eq!(msgs[1].timestamp, 9_500);
+        assert_eq!(msgs[1].timestamp_type, TimestampType::CreateTime);
+        assert_eq!(msgs[1].headers, h2);
+
+        assert_eq!(msgs[2].key, Some(&[][..]));
+        assert_eq!(msgs[2].value, Some(&[][..]));
+        assert_eq!(msgs[2].timestamp, 12_000);
+        assert_eq!(msgs[2].timestamp_type, TimestampType::CreateTime);
+        assert!(msgs[2].headers.is_empty());
+    }
+
+    #[test]
+    fn test_encode_record_batch_rejects_negative_timestamp() {
+        let err = super::encode_record_batch(
+            &[RecordInput {
+                key: None,
+                value: Some(b"bad".as_slice()),
+                timestamp: Some(-1),
+                headers: &[],
+            }],
+            Compression::NONE,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Kafka(crate::error::KafkaCode::InvalidTimestamp)
+        ));
     }
 }

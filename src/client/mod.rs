@@ -254,6 +254,7 @@ pub enum RequiredAcks {
 /// Message data to be sent/produced to a particular topic partition.
 /// See `KafkaClient::produce_messages` and `Producer::send`.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ProduceMessage<'a, 'b> {
     /// The "key" data of this message.
     pub key: Option<&'b [u8]>,
@@ -267,6 +268,15 @@ pub struct ProduceMessage<'a, 'b> {
     /// The partition (of the corresponding topic) to produce this
     /// message to.
     pub partition: i32,
+
+    /// Optional record timestamp in milliseconds since the Unix epoch.
+    ///
+    /// When `None`, the client assigns the current wall-clock time. Negative
+    /// timestamps are rejected with [`KafkaCode::InvalidTimestamp`].
+    pub timestamp: Option<i64>,
+
+    /// Record headers to attach to this message (preserving order and duplicates).
+    pub headers: &'b [Header<'b>],
 }
 
 impl<'a, 'b> AsRef<ProduceMessage<'a, 'b>> for ProduceMessage<'a, 'b> {
@@ -277,7 +287,7 @@ impl<'a, 'b> AsRef<ProduceMessage<'a, 'b>> for ProduceMessage<'a, 'b> {
 
 impl<'a, 'b> ProduceMessage<'a, 'b> {
     /// A convenient constructor method to create a new produce
-    /// message with all attributes specified.
+    /// message with key, value, topic, and partition specified.
     #[must_use]
     pub fn new(
         topic: &'a str,
@@ -290,7 +300,25 @@ impl<'a, 'b> ProduceMessage<'a, 'b> {
             value,
             topic,
             partition,
+            timestamp: None,
+            headers: &[],
         }
+    }
+
+    /// Sets the record timestamp in milliseconds since the Unix epoch.
+    #[inline]
+    #[must_use]
+    pub fn with_timestamp(mut self, timestamp_ms: i64) -> Self {
+        self.timestamp = Some(timestamp_ms);
+        self
+    }
+
+    /// Sets the record headers to attach to this message.
+    #[inline]
+    #[must_use]
+    pub fn with_headers(mut self, headers: &'b [Header<'b>]) -> Self {
+        self.headers = headers;
+        self
     }
 }
 

@@ -39,19 +39,19 @@ fn produce_message(data: &[u8], topic: &str, brokers: Vec<String>) -> Result<(),
     // ~ we're sending 'data' as a 'value'. there will be no key
     // associated with the sent message.
 
-    // ~ we leave the partition "unspecified" - this is a negative
-    // partition - which causes the producer to find out one on its
-    // own using its underlying partitioner.
-    producer.send(&Record {
-        topic,
-        partition: -1,
-        key: (),
-        value: data,
-    })?;
-
-    // ~ we can achieve exactly the same as above in a shorter way with
-    // the following call
+    // ~ we leave the partition "unspecified" (negative) so the producer
+    // chooses one via its partitioner.
     producer.send(&Record::from_value(topic, data))?;
+
+    // ~ or attach a key, partition, custom timestamp, or headers via builders
+    producer.send(
+        &Record::from_key_value(topic, "my-key", data)
+            .with_partition(-1)
+            .with_header(kafkang::producer::Header::new(
+                "content-type",
+                b"text/plain".as_slice(),
+            )),
+    )?;
 
     Ok(())
 }

@@ -39,12 +39,9 @@
 //! to send them in batches using `Producer::send_all`.
 //!
 //! Since some of the `Record`s attributes are optional, convenience
-//! methods exist to ease their creation.  In this example, the call
-//! to `Record::from_value` creates a key-less, value-only record with
-//! an unspecified partition.  The `Record` struct, however, is
-//! intended to provide full control over its lifecycle to client
-//! code, and, hence, is fully open.  Its current constructor methods
-//! are provided for convenience only.
+//! constructors (`Record::from_value`, `Record::from_key_value`) and builder
+//! methods (`with_partition`, `with_timestamp`, `with_header`, `with_headers`)
+//! are provided to construct and customize records before sending.
 //!
 //! Beside the target topic, key, and the value of a `Record`, client
 //! code is allowed to specify the topic partition the message is
@@ -162,6 +159,7 @@ impl AsBytes for &str {
 /// A structure representing a message to be sent to Kafka through the
 /// `Producer` API.  Such a message is basically a key/value pair
 /// specifying the target topic and optionally the topic's partition.
+#[non_exhaustive]
 pub struct Record<'a, K, V> {
     /// Key data of this (message) record.
     pub key: K,
@@ -177,6 +175,18 @@ pub struct Record<'a, K, V> {
     /// "unspecified".  A `Producer` will then typically try to derive
     /// a partition on its own.
     pub partition: i32,
+
+    /// Optional record timestamp in milliseconds since the Unix epoch.
+    ///
+    /// When `None`, [`Producer::send`] / [`Producer::send_all`] assigns the
+    /// current wall-clock time once per call so retries preserve the same
+    /// timestamp. Negative timestamps are rejected with
+    /// [`KafkaCode::InvalidTimestamp`].
+    pub timestamp: Option<i64>,
+
+    /// Record headers to attach to this message (preserving order and
+    /// duplicates).
+    pub headers: Vec<Header<'a>>,
 }
 
 impl<'a, K, V> Record<'a, K, V> {
@@ -190,6 +200,8 @@ impl<'a, K, V> Record<'a, K, V> {
             value,
             topic,
             partition: -1,
+            timestamp: None,
+            headers: Vec::new(),
         }
     }
 
@@ -198,6 +210,30 @@ impl<'a, K, V> Record<'a, K, V> {
     #[must_use]
     pub fn with_partition(mut self, partition: i32) -> Self {
         self.partition = partition;
+        self
+    }
+
+    /// Sets the record timestamp in milliseconds since the Unix epoch.
+    #[inline]
+    #[must_use]
+    pub fn with_timestamp(mut self, timestamp_ms: i64) -> Self {
+        self.timestamp = Some(timestamp_ms);
+        self
+    }
+
+    /// Appends a single header to this record.
+    #[inline]
+    #[must_use]
+    pub fn with_header(mut self, header: Header<'a>) -> Self {
+        self.headers.push(header);
+        self
+    }
+
+    /// Appends multiple headers to this record in iterator order.
+    #[inline]
+    #[must_use]
+    pub fn with_headers(mut self, headers: impl IntoIterator<Item = Header<'a>>) -> Self {
+        self.headers.extend(headers);
         self
     }
 }
@@ -213,17 +249,22 @@ impl<'a, V> Record<'a, (), V> {
             value,
             topic,
             partition: -1,
+            timestamp: None,
+            headers: Vec::new(),
         }
     }
 }
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Record<'_, K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Record {{ topic: {}, partition: {}, key: {:?}, value: {:?} }}",
-            self.topic, self.partition, self.key, self.value
-        )
+        f.debug_struct("Record")
+            .field("topic", &self.topic)
+            .field("partition", &self.partition)
+            .field("key", &self.key)
+            .field("value", &self.value)
+            .field("timestamp", &self.timestamp)
+            .field("headers", &self.headers)
+            .finish()
     }
 }
 
@@ -342,7 +383,19 @@ impl<P: Partitioner> Producer<P> {
         K: AsBytes,
         V: AsBytes,
     {
-        let mut resolved = self.resolve_records(recs);
+        for rec in recs {
+            if rec.timestamp.is_some_and(|ts| ts < 0) {
+                return Err(Error::Kafka(KafkaCode::InvalidTimestamp));
+            }
+        }
+        // Assign the default timestamp once for this send_all call so all
+        // `timestamp: None` records share one timestamp and retries keep it.
+        let default_ts = if recs.iter().any(|r| r.timestamp.is_none()) {
+            Some(protocol::records::now_millis()?)
+        } else {
+            None
+        };
+        let mut resolved = self.resolve_records(recs, default_ts);
 
         let mut confirms = match self.client.internal_produce_messages(
             self.config.required_acks,
@@ -356,7 +409,7 @@ impl<P: Partitioner> Producer<P> {
                 // without auto-creating missing topics, re-resolve, and retry.
                 let batch_topics = unique_topics(recs.iter().map(|r| r.topic));
                 self.refresh_topics_metadata(&batch_topics)?;
-                resolved = self.resolve_records(recs);
+                resolved = self.resolve_records(recs, default_ts);
                 self.client.internal_produce_messages(
                     self.config.required_acks,
                     self.config.ack_timeout,
@@ -433,6 +486,7 @@ impl<P: Partitioner> Producer<P> {
     fn resolve_records<'a, 'b, K, V>(
         &mut self,
         recs: &'b [Record<'a, K, V>],
+        default_ts: Option<i64>,
     ) -> Vec<client::ProduceMessage<'a, 'b>>
     where
         K: AsBytes,
@@ -447,6 +501,8 @@ impl<P: Partitioner> Producer<P> {
                     value: r.value.as_optional_bytes(),
                     topic: r.topic,
                     partition: r.partition,
+                    timestamp: r.timestamp.or(default_ts),
+                    headers: &r.headers[..],
                 };
                 partitioner.partition(Topics::new(partitions), &mut m);
                 m
@@ -909,12 +965,7 @@ mod default_partitioner_tests {
         topic: &str,
         key: &str,
     ) -> i32 {
-        let mut msg = client::ProduceMessage {
-            key: Some(key.as_bytes()),
-            value: None,
-            topic,
-            partition: -1,
-        };
+        let mut msg = client::ProduceMessage::new(topic, -1, Some(key.as_bytes()), None);
         p.partition(Topics::new(topics), &mut msg);
         let num_partitions = topics.get(topic).unwrap().num_all_partitions as i32;
         assert!(msg.partition >= 0 && msg.partition < num_partitions);
@@ -1471,5 +1522,182 @@ mod default_partitioner_tests {
         drop(producer);
 
         assert_eq!(server.join().unwrap(), (2, 2));
+    }
+
+    #[test]
+    fn producer_rejects_negative_timestamp_without_sending() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::error::{Error, KafkaCode};
+        use crate::test_support::{
+            encode_api_versions_v4, encode_single_partition_metadata_v13_with_id, read_frame,
+            write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let tid = TopicId::from_bytes([0x33; 16]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut produce_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => encode_single_partition_metadata_v13_with_id(corr, port, "t1", tid, 1),
+                    0 => {
+                        produce_calls += 1;
+                        break;
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            produce_calls
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
+            .create()
+            .unwrap();
+        let err = producer
+            .send(&super::Record::from_value("t1", b"x".as_slice()).with_timestamp(-1))
+            .unwrap_err();
+        assert!(matches!(err, Error::Kafka(KafkaCode::InvalidTimestamp)));
+        drop(producer);
+        assert_eq!(server.join().unwrap(), 0);
+    }
+
+    #[test]
+    fn producer_send_all_shares_default_timestamp_and_preserves_headers_across_retries() {
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        use crate::codecs::Writer;
+        use crate::error::KafkaCode;
+        use crate::protocol::records::decode_uncompressed_record_set;
+        use crate::protocol::zreader::Reader;
+        use crate::test_support::{
+            encode_api_versions_v4, encode_single_partition_metadata_v13_with_id, read_frame,
+            write_frame,
+        };
+        use crate::utils::{Header, TopicId};
+
+        let tid = TopicId::from_bytes([0x44; 16]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut produce_batches: Vec<Vec<u8>> = Vec::new();
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => encode_single_partition_metadata_v13_with_id(corr, port, "t1", tid, 1),
+                    0 => {
+                        // Extract the raw RecordBatch from the Produce v13 request frame.
+                        let mut r = Reader::new(&req.body, true);
+                        let _api_key = r.i16().unwrap();
+                        let _api_version = r.i16().unwrap();
+                        let _corr_id = r.i32().unwrap();
+                        // RequestHeader v2 keeps client_id as classic INT16 NULLABLE_STRING.
+                        let client_id_len = r.i16().unwrap();
+                        if client_id_len > 0 {
+                            let _ = r.read_exact(client_id_len as usize).unwrap();
+                        }
+                        r.skip_tags().unwrap();
+                        let _transactional_id = r.nullable_string().unwrap();
+                        let _acks = r.i16().unwrap();
+                        let _timeout = r.i32().unwrap();
+                        let topics_len = r.array_len().unwrap();
+                        assert_eq!(topics_len, 1);
+                        let _topic_id = r.uuid().unwrap();
+                        let parts_len = r.array_len().unwrap();
+                        assert_eq!(parts_len, 1);
+                        let _partition = r.i32().unwrap();
+                        let records = r.nullable_bytes().unwrap().unwrap().to_vec();
+                        produce_batches.push(records);
+
+                        let err_code = if produce_batches.len() == 1 {
+                            // Sleep briefly so a re-stamped retry would get a different clock tick.
+                            thread::sleep(Duration::from_millis(5));
+                            KafkaCode::NotLeaderForPartition.code()
+                        } else {
+                            0
+                        };
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.array_len(1).unwrap();
+                        w.uuid(tid);
+                        w.array_len(1).unwrap();
+                        w.i32(0);
+                        w.i16(err_code);
+                        w.i64(0);
+                        w.i64(-1);
+                        w.i64(0);
+                        w.array_len(0).unwrap();
+                        w.nullable_string(None).unwrap();
+                        w.tags();
+                        w.tags();
+                        w.i32(0);
+                        w.tags();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            produce_batches
+        });
+
+        let mut producer = super::Producer::from_hosts(vec![addr.to_string()])
+            .create()
+            .unwrap();
+        let explicit_ts = 1_700_000_123_456i64;
+        let recs = [
+            super::Record::from_value("t1", b"a".as_slice())
+                .with_partition(0)
+                .with_header(Header::new("h", b"1".as_slice()))
+                .with_header(Header::null("h")),
+            super::Record::from_value("t1", b"b".as_slice()).with_partition(0),
+            super::Record::from_value("t1", b"c".as_slice())
+                .with_partition(0)
+                .with_timestamp(explicit_ts)
+                .with_headers([Header::new("empty", &[][..])]),
+        ];
+        producer.send_all(&recs).unwrap();
+        drop(producer);
+
+        let batches = server.join().unwrap();
+        assert_eq!(batches.len(), 2);
+        let round1 = decode_uncompressed_record_set(&batches[0], 0, true).unwrap();
+        let round2 = decode_uncompressed_record_set(&batches[1], 0, true).unwrap();
+        assert_eq!(round1.len(), 3);
+        assert_eq!(round2.len(), 3);
+
+        // Both `timestamp: None` records share the exact same default timestamp.
+        assert_eq!(round1[0].timestamp, round1[1].timestamp);
+        assert_eq!(round1[2].timestamp, explicit_ts);
+
+        // Retry preserves the exact same timestamps and headers across all records.
+        for (m1, m2) in round1.iter().zip(round2.iter()) {
+            assert_eq!(m1.value, m2.value);
+            assert_eq!(m1.timestamp, m2.timestamp);
+            assert_eq!(m1.headers, m2.headers);
+        }
+        assert_eq!(
+            round2[0].headers,
+            vec![Header::new("h", b"1".as_slice()), Header::null("h")]
+        );
+        assert!(round2[1].headers.is_empty());
+        assert_eq!(round2[2].headers, vec![Header::new("empty", &[][..])]);
     }
 }
