@@ -135,7 +135,7 @@ impl FromByte for ApiVersionsResponse {
         // Per KIP-35 / KIP-511, when a broker does not support the requested
         // ApiVersions version, it replies with UNSUPPORTED_VERSION (35) using
         // the v0 response shape (which omits `throttle_time_ms`).
-        if self.error_code == KafkaCode::UnsupportedVersion as i16 {
+        if self.error_code == KafkaCode::UnsupportedVersion.code() {
             match self.throttle_time_ms.decode(buffer) {
                 Ok(()) => Ok(()),
                 Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -239,7 +239,8 @@ mod tests {
     fn test_api_versions_response_v0_fallback_on_unsupported_version() {
         let mut buf = Vec::new();
         (7i32).encode(&mut buf).unwrap(); // correlation_id
-        (crate::error::KafkaCode::UnsupportedVersion as i16)
+        crate::error::KafkaCode::UnsupportedVersion
+            .code()
             .encode(&mut buf)
             .unwrap();
         (0i32).encode(&mut buf).unwrap(); // empty api_keys, no throttle_time_ms

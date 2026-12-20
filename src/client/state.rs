@@ -798,19 +798,19 @@ mod tests {
             brokers: metadata_response_initial().brokers,
             topics: vec![
                 md::TopicMetadata {
-                    error: crate::error::KafkaCode::UnknownTopicOrPartition as i16,
+                    error: crate::error::KafkaCode::UnknownTopicOrPartition.code(),
                     topic: "missing-topic".to_owned(),
                     partitions: vec![],
                     ..Default::default()
                 },
                 md::TopicMetadata {
-                    error: crate::error::KafkaCode::LeaderNotAvailable as i16,
+                    error: crate::error::KafkaCode::LeaderNotAvailable.code(),
                     topic: "tee-one".to_owned(),
                     partitions: vec![],
                     ..Default::default()
                 },
                 md::TopicMetadata {
-                    error: crate::error::KafkaCode::TopicAuthorizationFailed as i16,
+                    error: crate::error::KafkaCode::TopicAuthorizationFailed.code(),
                     topic: "tee-two".to_owned(),
                     partitions: vec![],
                     ..Default::default()

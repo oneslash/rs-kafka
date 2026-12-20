@@ -1063,7 +1063,7 @@ mod default_partitioner_tests {
                     0 => {
                         produce_calls += 1;
                         let err_code = if produce_calls == 1 {
-                            KafkaCode::NotLeaderForPartition as i16
+                            KafkaCode::NotLeaderForPartition.code()
                         } else {
                             0
                         };

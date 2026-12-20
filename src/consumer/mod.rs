@@ -929,7 +929,7 @@ mod tests {
         encode_fetch_partition(
             &mut response,
             1,
-            KafkaCode::NotLeaderForPartition as i16,
+            KafkaCode::NotLeaderForPartition.code(),
             0,
             &[],
         );
@@ -1166,7 +1166,7 @@ mod tests {
                             encode_fetch_partition(
                                 &mut buf,
                                 0,
-                                KafkaCode::OffsetOutOfRange as i16,
+                                KafkaCode::OffsetOutOfRange.code(),
                                 6,
                                 &[],
                             );
@@ -1253,7 +1253,7 @@ mod tests {
                         encode_fetch_partition(
                             &mut buf,
                             0,
-                            KafkaCode::OffsetOutOfRange as i16,
+                            KafkaCode::OffsetOutOfRange.code(),
                             51,
                             &[],
                         );
@@ -1326,7 +1326,7 @@ mod tests {
                             encode_fetch_partition(
                                 &mut buf,
                                 0,
-                                KafkaCode::NotLeaderForPartition as i16,
+                                KafkaCode::NotLeaderForPartition.code(),
                                 1,
                                 &[],
                             );
@@ -1407,7 +1407,7 @@ mod tests {
                         encode_fetch_partition(
                             &mut buf,
                             0,
-                            KafkaCode::NotLeaderForPartition as i16,
+                            KafkaCode::NotLeaderForPartition.code(),
                             1,
                             &[],
                         );
