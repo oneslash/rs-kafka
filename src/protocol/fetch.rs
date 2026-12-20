@@ -47,6 +47,7 @@ pub struct TopicPartitionFetchRequest {
 pub struct PartitionFetchRequest {
     pub current_leader_epoch: i32,
     pub offset: i64,
+    pub last_fetched_epoch: i32,
     pub log_start_offset: i64,
     pub max_bytes: i32,
 }
@@ -109,6 +110,7 @@ impl PartitionFetchRequest {
         PartitionFetchRequest {
             current_leader_epoch: -1,
             offset,
+            last_fetched_epoch: -1,
             log_start_offset: -1,
             max_bytes,
         }
@@ -117,8 +119,8 @@ impl PartitionFetchRequest {
 
 impl Request for FetchRequest<'_, '_> {
     const API_KEY: i16 = API_KEY_FETCH;
-    const MIN_VERSION: i16 = 11;
-    const MAX_VERSION: i16 = 11;
+    const MIN_VERSION: i16 = 12;
+    const MAX_VERSION: i16 = 12;
     const FIRST_FLEXIBLE: i16 = 12;
 
     type Response = Response;
@@ -139,13 +141,17 @@ impl Request for FetchRequest<'_, '_> {
                 w.i32(pid);
                 w.i32(p.current_leader_epoch);
                 w.i64(p.offset);
+                w.i32(p.last_fetched_epoch);
                 w.i64(p.log_start_offset);
                 w.i32(p.max_bytes);
+                w.tags();
             }
+            w.tags();
         }
         // forgotten_topics_data
         w.array_len(0)?;
         w.string(self.rack_id)?;
+        w.tags();
         Ok(())
     }
 
@@ -193,8 +199,8 @@ impl Response {
         max_decompressed_bytes: usize,
     ) -> Result<Response> {
         let slice: &'static [u8] = unsafe { mem::transmute::<&[u8], &'static [u8]>(&response[..]) };
-        let mut r = Reader::new(slice, false);
-        let correlation_id = r.response_header(false)?;
+        let mut r = Reader::new(slice, true);
+        let correlation_id = r.response_header(true)?;
         // throttle_time_ms
         let _ = r.i32()?;
         // error_code, session_id
@@ -204,6 +210,7 @@ impl Response {
             return Err(err);
         }
         let topics = r.array(|r| Topic::read(r, reqs, validate_crc, max_decompressed_bytes))?;
+        r.skip_tags()?;
         Ok(Response {
             correlation_id,
             topics,
@@ -234,7 +241,7 @@ impl Response {
 /// which messages were requested.
 #[derive(Debug)]
 pub struct Topic<'a> {
-    topic: &'a str,
+    topic: String,
     partitions: Vec<Partition<'a>>,
 }
 
@@ -245,10 +252,11 @@ impl<'a> Topic<'a> {
         validate_crc: bool,
         max_decompressed_bytes: usize,
     ) -> Result<Topic<'a>> {
-        let name = r.string()?;
-        let preqs = reqs.and_then(|reqs| reqs.get(name));
+        let name = r.string()?.to_owned();
+        let preqs = reqs.and_then(|reqs| reqs.get(&name));
         let partitions =
             r.array(|r| Partition::read(r, preqs, validate_crc, max_decompressed_bytes))?;
+        r.skip_tags()?;
         Ok(Topic {
             topic: name,
             partitions,
@@ -258,8 +266,8 @@ impl<'a> Topic<'a> {
     /// Retrieves the identifier/name of the represented topic.
     #[inline]
     #[must_use]
-    pub fn topic(&self) -> &'a str {
-        self.topic
+    pub fn topic(&self) -> &str {
+        &self.topic
     }
 
     /// Provides an iterator over all the partitions of this topic for
@@ -306,17 +314,19 @@ impl<'a> Partition<'a> {
         // last_stable_offset, log_start_offset
         let _ = r.i64()?;
         let _ = r.i64()?;
-        // aborted_transactions (nullable array)
+        // aborted_transactions (nullable compact array of structs)
         if let Some(aborted_len) = r.nullable_array_len()? {
             for _ in 0..aborted_len {
                 // producer_id, first_offset
                 let _ = r.i64()?;
                 let _ = r.i64()?;
+                r.skip_tags()?;
             }
         }
         // preferred_read_replica
         let _ = r.i32()?;
         let record_set = r.nullable_bytes()?.unwrap_or(&[]);
+        r.skip_tags()?;
 
         if let Some(err) = err {
             return Ok(Partition {
@@ -498,22 +508,49 @@ mod tests {
     }
 
     #[test]
-    fn test_fetch_request_v11_header_encoding() {
-        let req = FetchRequest::new(
+    fn test_fetch_request_v12_flexible_encoding() {
+        let mut req = FetchRequest::new(
             100,
             1,
             1024 * 1024,
-            "",
+            "rack-a",
             true,
             DEFAULT_MAX_DECOMPRESSED_BYTES,
         );
-        let frame = encode_request(&req, 11, 1, "client-a").unwrap();
-        // api_key=1, api_version=11
-        assert_eq!(&frame[4..8], &[0, 1, 0, 11]);
+        req.add("topic-a", 2, 42, 65536);
+        let frame = encode_request(&req, 12, 1, "client-a").unwrap();
+
+        let mut expected = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected, true);
+            w.request_header(1, 12, 1, "client-a").unwrap();
+            w.i32(-1); // replica
+            w.i32(100); // max_wait_ms
+            w.i32(1); // min_bytes
+            w.i32(1024 * 1024); // max_bytes
+            w.i8(0); // isolation_level
+            w.i32(0); // session_id
+            w.i32(-1); // session_epoch
+            w.array_len(1).unwrap(); // topics
+            w.string("topic-a").unwrap();
+            w.array_len(1).unwrap(); // partitions
+            w.i32(2); // partition
+            w.i32(-1); // current_leader_epoch
+            w.i64(42); // fetch_offset
+            w.i32(-1); // last_fetched_epoch (added in v12)
+            w.i64(-1); // log_start_offset
+            w.i32(65536); // partition_max_bytes
+            w.tags(); // partition tags
+            w.tags(); // topic tags
+            w.array_len(0).unwrap(); // forgotten_topics_data
+            w.string("rack-a").unwrap();
+            w.tags(); // top-level tags
+        }
+        assert_eq!(&frame[4..], expected.as_slice());
     }
 
     #[test]
-    fn test_parse_fetch_response_v11_with_empty_topics() {
+    fn test_parse_fetch_response_v12_with_empty_topics() {
         let req = FetchRequest::new(
             100,
             1,
@@ -524,15 +561,17 @@ mod tests {
         );
         let mut response = Vec::new();
         {
-            let mut w = Writer::new(&mut response, false);
+            let mut w = Writer::new(&mut response, true);
             w.i32(1); // correlation_id
+            w.tags(); // ResponseHeader v1
             w.i32(0); // throttle_time_ms
             w.i16(0); // error_code
             w.i32(0); // session_id
-            w.i32(0); // responses len
+            w.array_len(0).unwrap(); // responses len
+            w.tags(); // top-level tags
         }
 
-        let parsed = req.decode(11, response).unwrap();
+        let parsed = req.decode(12, response).unwrap();
         assert_eq!(parsed.correlation_id(), 1);
         assert!(parsed.topics().is_empty());
     }
@@ -588,19 +627,21 @@ mod tests {
     }
 
     #[test]
-    fn test_fetch_response_v11_surfaces_top_level_error_code() {
+    fn test_fetch_response_v12_surfaces_top_level_error_code() {
         let req = FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         let mut response = Vec::new();
         {
-            let mut w = Writer::new(&mut response, false);
+            let mut w = Writer::new(&mut response, true);
             w.i32(1); // correlation_id
+            w.tags(); // ResponseHeader v1
             w.i32(0); // throttle_time_ms
             w.i16(KafkaCode::ClusterAuthorizationFailed.code());
             w.i32(0); // session_id
-            w.i32(0); // topics len
+            w.array_len(0).unwrap(); // topics len
+            w.tags();
         }
 
-        let err = req.decode(11, response).unwrap_err();
+        let err = req.decode(12, response).unwrap_err();
         assert!(matches!(
             err,
             Error::Kafka(KafkaCode::ClusterAuthorizationFailed)
@@ -614,27 +655,41 @@ mod tests {
 
         let mut response = Vec::new();
         {
-            let mut w = Writer::new(&mut response, false);
+            let mut w = Writer::new(&mut response, true);
             w.i32(1); // correlation_id
+            w.tags(); // ResponseHeader v1
             w.i32(0); // throttle_time_ms
             w.i16(0); // top-level error_code
             w.i32(0); // session_id
-            w.i32(1); // topics len
+            w.array_len(1).unwrap(); // topics len
             w.string("t1").unwrap();
-            w.i32(1); // partitions len
+            w.array_len(1).unwrap(); // partitions len
             w.i32(0); // partition 0
             w.i16(KafkaCode::NotLeaderForPartition.code());
             w.i64(0); // highwatermark
             w.i64(0); // last_stable_offset
             w.i64(0); // log_start_offset
-            w.i32(0); // aborted_transactions
+            // Include 1 aborted_transaction to verify per-element tags are skipped.
+            w.array_len(1).unwrap();
+            w.i64(99); // producer_id
+            w.i64(10); // first_offset
+            w.tags(); // aborted_transaction tags
             w.i32(-1); // preferred_read_replica
             // Corrupt record batch bytes (negative batch_length) must not mask the partition error.
             let corrupt = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
-            w.bytes(&corrupt).unwrap();
+            w.nullable_bytes(Some(&corrupt)).unwrap();
+            // Include a partition tagged field (tag 1: CurrentLeader) to verify skip_tags.
+            w.uvarint(1);
+            w.uvarint(1);
+            w.uvarint(9);
+            w.i32(2);
+            w.i32(3);
+            w.tags();
+            w.tags(); // topic tags
+            w.tags(); // top-level tags
         }
 
-        let parsed = req.decode(11, response).unwrap();
+        let parsed = req.decode(12, response).unwrap();
         let part_err = parsed.topics()[0].partitions()[0].data().unwrap_err();
         assert!(matches!(
             part_err.as_ref(),
@@ -647,15 +702,16 @@ mod tests {
         let req = FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         let mut response = Vec::new();
         {
-            let mut w = Writer::new(&mut response, false);
+            let mut w = Writer::new(&mut response, true);
             w.i32(1); // correlation_id
+            w.tags(); // ResponseHeader v1
             w.i32(0); // throttle_time_ms
             w.i16(0); // top-level error_code
             w.i32(0); // session_id
-            w.i32(i32::MAX); // bogus topics len
+            w.uvarint(u32::MAX); // bogus compact topics len
         }
 
-        let err = req.decode(11, response).unwrap_err();
+        let err = req.decode(12, response).unwrap_err();
         assert!(matches!(err, Error::UnexpectedEOF));
     }
 
@@ -672,29 +728,33 @@ mod tests {
 
         let mut response = Vec::new();
         {
-            let mut w = Writer::new(&mut response, false);
+            let mut w = Writer::new(&mut response, true);
             w.i32(1); // correlation_id
+            w.tags(); // ResponseHeader v1
             w.i32(0); // throttle_time_ms
             w.i16(0); // top-level error_code
             w.i32(0); // session_id
-            w.i32(1); // topics len
+            w.array_len(1).unwrap(); // topics len
             w.string("t1").unwrap();
-            w.i32(2); // partitions len
+            w.array_len(2).unwrap(); // partitions len
             for partition in [0i32, 1i32] {
                 w.i32(partition);
                 w.i16(0);
                 w.i64(1);
                 w.i64(1);
                 w.i64(0);
-                w.i32(0);
+                w.array_len(0).unwrap();
                 w.i32(-1);
-                w.bytes(&batch).unwrap();
+                w.nullable_bytes(Some(&batch)).unwrap();
+                w.tags();
             }
+            w.tags();
+            w.tags();
         }
 
         // Limit of 150 bytes is enough for each partition individually (~110 bytes
         // each) even though the sum across both partitions (~220 bytes) exceeds 150.
-        let parsed = req.decode(11, response).unwrap();
+        let parsed = req.decode(12, response).unwrap();
         assert_eq!(into_messages(&parsed).len(), 2);
     }
 }

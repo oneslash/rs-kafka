@@ -1,8 +1,5 @@
-use std::io::Write;
-
 use crate::error::{Error, Result};
 use crate::utils::TopicId;
-use byteorder::{BigEndian, WriteBytesExt};
 
 /// Slice/Vec-backed Kafka wire protocol encoder supporting both classic and
 /// KIP-482 flexible encodings.
@@ -214,69 +211,5 @@ impl<'a> Writer<'a> {
         if self.flexible {
             self.buf.push(0);
         }
-    }
-}
-
-// Legacy `ToByte` trait kept temporarily for `records.rs` and existing test helpers;
-// removed once all RPCs are on flexible versions.
-macro_rules! try_usize_to_int {
-    ($value:expr, $ttype:ident) => {{
-        let maxv = $ttype::MAX;
-        let x: usize = $value;
-        if (x as u64) <= (maxv as u64) {
-            x as $ttype
-        } else {
-            return Err(Error::CodecError);
-        }
-    }};
-}
-
-pub trait ToByte {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()>;
-}
-
-impl<'a, T: ToByte + 'a + ?Sized> ToByte for &'a T {
-    fn encode<W: Write>(&self, buffer: &mut W) -> Result<()> {
-        (*self).encode(buffer)
-    }
-}
-
-impl ToByte for i8 {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        buffer.write_i8(*self).map_err(From::from)
-    }
-}
-
-impl ToByte for i16 {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        buffer.write_i16::<BigEndian>(*self).map_err(From::from)
-    }
-}
-
-impl ToByte for i32 {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        buffer.write_i32::<BigEndian>(*self).map_err(From::from)
-    }
-}
-
-impl ToByte for i64 {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        buffer.write_i64::<BigEndian>(*self).map_err(From::from)
-    }
-}
-
-impl ToByte for str {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        let l = try_usize_to_int!(self.len(), i16);
-        buffer.write_i16::<BigEndian>(l)?;
-        buffer.write_all(self.as_bytes()).map_err(From::from)
-    }
-}
-
-impl ToByte for [u8] {
-    fn encode<T: Write>(&self, buffer: &mut T) -> Result<()> {
-        let l = try_usize_to_int!(self.len(), i32);
-        buffer.write_i32::<BigEndian>(l)?;
-        buffer.write_all(self).map_err(From::from)
     }
 }

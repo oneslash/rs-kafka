@@ -876,7 +876,7 @@ mod tests {
 
     use super::*;
     use crate::client::DEFAULT_MAX_DECOMPRESSED_BYTES;
-    use crate::codecs::ToByte;
+    use crate::codecs::Writer;
     use crate::compression::Compression;
     use crate::protocol::Request as _;
     use crate::protocol::records::encode_record_batch;
@@ -892,20 +892,44 @@ mod tests {
     }
 
     fn encode_fetch_partition(
-        response: &mut Vec<u8>,
+        w: &mut Writer<'_>,
         partition: i32,
         error_code: i16,
         highwatermark_offset: i64,
         record_set: &[u8],
     ) {
-        partition.encode(response).unwrap();
-        error_code.encode(response).unwrap();
-        highwatermark_offset.encode(response).unwrap();
-        highwatermark_offset.encode(response).unwrap(); // last_stable_offset
-        INITIAL_FETCH_OFFSET.encode(response).unwrap(); // log_start_offset
-        (0i32).encode(response).unwrap(); // aborted_transactions
-        (-1i32).encode(response).unwrap(); // preferred_read_replica
-        record_set.encode(response).unwrap();
+        w.i32(partition);
+        w.i16(error_code);
+        w.i64(highwatermark_offset);
+        w.i64(highwatermark_offset); // last_stable_offset
+        w.i64(INITIAL_FETCH_OFFSET); // log_start_offset
+        w.array_len(0).unwrap(); // aborted_transactions
+        w.i32(-1); // preferred_read_replica
+        w.nullable_bytes(Some(record_set)).unwrap();
+        w.tags();
+    }
+
+    fn encode_fetch_response_v12(
+        corr: i32,
+        topic: &str,
+        partitions: &[(i32, i16, i64, &[u8])],
+    ) -> Vec<u8> {
+        let mut response = Vec::new();
+        let mut w = Writer::new(&mut response, true);
+        w.i32(corr);
+        w.tags(); // ResponseHeader v1
+        w.i32(0); // throttle_time_ms
+        w.i16(0); // top-level error_code
+        w.i32(0); // session_id
+        w.array_len(1).unwrap(); // topics
+        w.string(topic).unwrap();
+        w.array_len(partitions.len()).unwrap();
+        for &(pid, err, hwm, records) in partitions {
+            encode_fetch_partition(&mut w, pid, err, hwm, records);
+        }
+        w.tags(); // topic tags
+        w.tags(); // top-level tags
+        response
     }
 
     fn mixed_success_and_error_response() -> fetch::Response {
@@ -918,24 +942,16 @@ mod tests {
             encode_record_batch(&[(None, Some(b"must not be skipped"))], Compression::NONE)
                 .unwrap();
 
-        let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut response).unwrap(); // top-level error_code
-        (0i32).encode(&mut response).unwrap(); // session_id
-        (1i32).encode(&mut response).unwrap(); // topics
-        TOPIC.encode(&mut response).unwrap();
-        (2i32).encode(&mut response).unwrap(); // partitions
-        encode_fetch_partition(&mut response, 0, 0, 1, &record_set);
-        encode_fetch_partition(
-            &mut response,
+        let response = encode_fetch_response_v12(
             1,
-            KafkaCode::NotLeaderForPartition.code(),
-            0,
-            &[],
+            TOPIC,
+            &[
+                (0, 0, 1, &record_set),
+                (1, KafkaCode::NotLeaderForPartition.code(), 0, &[]),
+            ],
         );
 
-        request.decode(11, response).unwrap()
+        request.decode(12, response).unwrap()
     }
 
     fn control_batch_response() -> fetch::Response {
@@ -951,17 +967,9 @@ mod tests {
         .unwrap();
         mark_as_control_batch(&mut record_set);
 
-        let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut response).unwrap(); // top-level error_code
-        (0i32).encode(&mut response).unwrap(); // session_id
-        (1i32).encode(&mut response).unwrap(); // topics
-        TOPIC.encode(&mut response).unwrap();
-        (1i32).encode(&mut response).unwrap(); // partitions
-        encode_fetch_partition(&mut response, 0, 0, 1, &record_set);
+        let response = encode_fetch_response_v12(1, TOPIC, &[(0, 0, 1, &record_set)]);
 
-        request.decode(11, response).unwrap()
+        request.decode(12, response).unwrap()
     }
 
     fn consumer_for_fetch_test(partitions: &[i32]) -> (Consumer, assignment::AssignmentRef) {
@@ -1067,18 +1075,9 @@ mod tests {
             protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
 
-        let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap(); // correlation_id
-        (0i32).encode(&mut response).unwrap(); // throttle_time_ms
-        (0i16).encode(&mut response).unwrap(); // top-level error_code
-        (0i32).encode(&mut response).unwrap(); // session_id
-        (1i32).encode(&mut response).unwrap(); // topics
-        TOPIC.encode(&mut response).unwrap();
-        (1i32).encode(&mut response).unwrap(); // partitions
         // Empty records while highwatermark > offset triggers max_bytes doubling.
-        encode_fetch_partition(&mut response, 0, 0, 5, &[]);
-
-        let parsed = request.decode(11, response).unwrap();
+        let response = encode_fetch_response_v12(1, TOPIC, &[(0, 0, 5, &[])]);
+        let parsed = request.decode(12, response).unwrap();
 
         consumer.process_fetch_responses(1, vec![parsed]).unwrap();
         assert_eq!(consumer.state.fetch_offsets[&tp].max_bytes, i32::MAX);
@@ -1091,17 +1090,8 @@ mod tests {
             protocol::FetchRequest::new(100, 1, 1024, "", true, DEFAULT_MAX_DECOMPRESSED_BYTES);
         request.add(TOPIC, 0, INITIAL_FETCH_OFFSET, 1024);
 
-        let mut response = Vec::new();
-        (1i32).encode(&mut response).unwrap();
-        (0i32).encode(&mut response).unwrap();
-        (0i16).encode(&mut response).unwrap();
-        (0i32).encode(&mut response).unwrap();
-        (1i32).encode(&mut response).unwrap();
-        TOPIC.encode(&mut response).unwrap();
-        (1i32).encode(&mut response).unwrap();
-        encode_fetch_partition(&mut response, 7, 0, 0, &[]);
-
-        let parsed = request.decode(11, response).unwrap();
+        let response = encode_fetch_response_v12(1, TOPIC, &[(7, 0, 0, &[])]);
+        let parsed = request.decode(12, response).unwrap();
 
         assert!(matches!(
             consumer.process_fetch_responses(1, vec![parsed]),
@@ -1134,22 +1124,12 @@ mod tests {
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 5),
                     1 => {
                         fetch_calls += 1;
-                        let mut buf = Vec::new();
-                        corr.encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        TOPIC.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
                         if fetch_calls == 1 {
-                            encode_fetch_partition(
-                                &mut buf,
-                                0,
-                                KafkaCode::OffsetOutOfRange.code(),
-                                6,
-                                &[],
-                            );
+                            encode_fetch_response_v12(
+                                corr,
+                                TOPIC,
+                                &[(0, KafkaCode::OffsetOutOfRange.code(), 6, &[])],
+                            )
                         } else {
                             let mut batch = encode_record_batch(
                                 &[(None, Some(b"recovered".as_slice()))],
@@ -1157,9 +1137,8 @@ mod tests {
                             )
                             .unwrap();
                             batch[0..8].copy_from_slice(&5i64.to_be_bytes());
-                            encode_fetch_partition(&mut buf, 0, 0, 6, &batch);
+                            encode_fetch_response_v12(corr, TOPIC, &[(0, 0, 6, &batch)])
                         }
-                        buf
                     }
                     _ => panic!("unexpected api_key"),
                 };
@@ -1181,7 +1160,7 @@ mod tests {
 
         let mss = consumer.poll().unwrap();
         assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
-        for ms in mss.iter() {
+        for ms in &mss {
             consumer.consume_messageset(&ms).unwrap();
         }
         assert_eq!(consumer.last_consumed_message(TOPIC, 0), Some(5));
@@ -1222,22 +1201,11 @@ mod tests {
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 50),
                     1 => {
                         fetch_calls += 1;
-                        let mut buf = Vec::new();
-                        corr.encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        TOPIC.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        encode_fetch_partition(
-                            &mut buf,
-                            0,
-                            KafkaCode::OffsetOutOfRange.code(),
-                            51,
-                            &[],
-                        );
-                        buf
+                        encode_fetch_response_v12(
+                            corr,
+                            TOPIC,
+                            &[(0, KafkaCode::OffsetOutOfRange.code(), 51, &[])],
+                        )
                     }
                     _ => panic!("unexpected api_key"),
                 };
@@ -1294,31 +1262,20 @@ mod tests {
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 0),
                     1 => {
                         fetch_calls += 1;
-                        let mut buf = Vec::new();
-                        corr.encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        TOPIC.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
                         if fetch_calls == 1 {
-                            encode_fetch_partition(
-                                &mut buf,
-                                0,
-                                KafkaCode::NotLeaderForPartition.code(),
-                                1,
-                                &[],
-                            );
+                            encode_fetch_response_v12(
+                                corr,
+                                TOPIC,
+                                &[(0, KafkaCode::NotLeaderForPartition.code(), 1, &[])],
+                            )
                         } else {
                             let batch = encode_record_batch(
                                 &[(None, Some(b"after-leader-change".as_slice()))],
                                 Compression::NONE,
                             )
                             .unwrap();
-                            encode_fetch_partition(&mut buf, 0, 0, 1, &batch);
+                            encode_fetch_response_v12(corr, TOPIC, &[(0, 0, 1, &batch)])
                         }
-                        buf
                     }
                     _ => panic!("unexpected api_key"),
                 };
@@ -1375,24 +1332,11 @@ mod tests {
                         encode_single_partition_metadata_v13(corr, port, TOPIC, leader)
                     }
                     2 => encode_list_offsets_v10(corr, TOPIC, 0, 0),
-                    1 => {
-                        let mut buf = Vec::new();
-                        corr.encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (0i16).encode(&mut buf).unwrap();
-                        (0i32).encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        TOPIC.encode(&mut buf).unwrap();
-                        (1i32).encode(&mut buf).unwrap();
-                        encode_fetch_partition(
-                            &mut buf,
-                            0,
-                            KafkaCode::NotLeaderForPartition.code(),
-                            1,
-                            &[],
-                        );
-                        buf
-                    }
+                    1 => encode_fetch_response_v12(
+                        corr,
+                        TOPIC,
+                        &[(0, KafkaCode::NotLeaderForPartition.code(), 1, &[])],
+                    ),
                     _ => panic!("unexpected api_key"),
                 };
                 write_frame(&mut stream, &resp);

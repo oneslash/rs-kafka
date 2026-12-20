@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use byteorder::{BigEndian, ReadBytesExt};
 use crc::Crc;
 
-use crate::codecs::ToByte;
 use crate::compression::Compression;
 #[cfg(feature = "gzip")]
 use crate::compression::gzip;
@@ -213,40 +212,40 @@ pub(crate) fn encode_record_batch_with_timestamp_attr(
     let mut batch = Vec::new();
 
     // BaseOffset
-    (0i64).encode(&mut batch)?;
+    batch.extend_from_slice(&0i64.to_be_bytes());
 
     // BatchLength (placeholder)
     let batch_len_pos = batch.len();
-    (0i32).encode(&mut batch)?;
+    batch.extend_from_slice(&0i32.to_be_bytes());
 
     // PartitionLeaderEpoch
-    (-1i32).encode(&mut batch)?;
+    batch.extend_from_slice(&(-1i32).to_be_bytes());
     // Magic
-    RECORD_BATCH_MAGIC.encode(&mut batch)?;
+    batch.push(RECORD_BATCH_MAGIC as u8);
 
     // CRC (placeholder)
     let crc_pos = batch.len();
-    (0i32).encode(&mut batch)?;
+    batch.extend_from_slice(&0i32.to_be_bytes());
 
     // Attributes (compression + CreateTime)
-    attributes.encode(&mut batch)?;
+    batch.extend_from_slice(&attributes.to_be_bytes());
 
     // LastOffsetDelta
     let last_offset_delta = i32::try_from(messages.len().saturating_sub(1)).unwrap_or(0);
-    last_offset_delta.encode(&mut batch)?;
+    batch.extend_from_slice(&last_offset_delta.to_be_bytes());
 
     // BaseTimestamp / MaxTimestamp
-    ts.encode(&mut batch)?;
-    ts.encode(&mut batch)?;
+    batch.extend_from_slice(&ts.to_be_bytes());
+    batch.extend_from_slice(&ts.to_be_bytes());
 
     // ProducerId / ProducerEpoch / BaseSequence (non-idempotent)
-    (-1i64).encode(&mut batch)?;
-    (-1i16).encode(&mut batch)?;
-    (-1i32).encode(&mut batch)?;
+    batch.extend_from_slice(&(-1i64).to_be_bytes());
+    batch.extend_from_slice(&(-1i16).to_be_bytes());
+    batch.extend_from_slice(&(-1i32).to_be_bytes());
 
     // RecordsCount
     let records_count = i32::try_from(messages.len()).map_err(|_| Error::CodecError)?;
-    records_count.encode(&mut batch)?;
+    batch.extend_from_slice(&records_count.to_be_bytes());
 
     // Records
     batch.extend_from_slice(&records);
@@ -254,12 +253,12 @@ pub(crate) fn encode_record_batch_with_timestamp_attr(
     // Fill BatchLength: bytes following the BatchLength field
     let batch_length =
         i32::try_from(batch.len().saturating_sub(12)).map_err(|_| Error::CodecError)?;
-    batch_length.encode(&mut &mut batch[batch_len_pos..batch_len_pos + 4])?;
+    batch[batch_len_pos..batch_len_pos + 4].copy_from_slice(&batch_length.to_be_bytes());
 
     // Fill CRC32C over bytes from Attributes to end
     let crc_start = crc_pos + 4;
     let crc = crc32c(&batch[crc_start..]);
-    (crc as i32).encode(&mut &mut batch[crc_pos..crc_pos + 4])?;
+    batch[crc_pos..crc_pos + 4].copy_from_slice(&(crc as i32).to_be_bytes());
 
     Ok(batch)
 }
