@@ -3,7 +3,7 @@ use super::*;
 use kafkang::error;
 use kafkang::producer::Record;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Tests that consuming one message works
 #[test]
@@ -58,7 +58,7 @@ fn test_consumer_poll() {
     );
 }
 
-/// Test Consumer::commit_messageset
+/// Test `Consumer::consume_messageset` and `Consumer::commit_consumed`
 #[test]
 fn test_consumer_commit_messageset() {
     let _ = tracing_subscriber::fmt::try_init();
@@ -88,6 +88,7 @@ fn test_consumer_commit_messageset() {
     send_random_messages(&mut test_producer(), TEST_TOPIC_NAME, NUM_MESSAGES as u32);
 
     let mut num_messages = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
 
     'read: loop {
         for ms in consumer.poll().unwrap().iter() {
@@ -101,6 +102,10 @@ fn test_consumer_commit_messageset() {
         if num_messages >= (NUM_MESSAGES as usize) {
             break 'read;
         }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {NUM_MESSAGES} messages (received {num_messages})"
+        );
     }
 
     assert_eq!(
@@ -170,6 +175,7 @@ fn test_consumer_commit_messageset_no_consumes() {
     send_random_messages(&mut test_producer(), TEST_TOPIC_NAME, NUM_MESSAGES as u32);
 
     let mut num_messages = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
 
     'read: loop {
         for ms in consumer.poll().unwrap().iter() {
@@ -185,6 +191,10 @@ fn test_consumer_commit_messageset_no_consumes() {
         if num_messages >= (NUM_MESSAGES as usize) {
             break 'read;
         }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {NUM_MESSAGES} messages (received {num_messages})"
+        );
     }
 
     assert_eq!(

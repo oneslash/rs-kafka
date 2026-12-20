@@ -1,9 +1,9 @@
 pub use super::*;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
-use kafkang::client::{FetchOffset, PartitionOffset};
+use kafkang::client::FetchOffset;
 use kafkang::consumer::Consumer;
 use kafkang::producer::Record;
 use kafkang::producer::{Producer, RequiredAcks};
@@ -22,10 +22,7 @@ pub fn test_producer() -> Producer {
         .unwrap()
 }
 
-/// This is to avoid copy/pasting the consumer's config, whether
-/// the consumer is built using `from_hosts` or `from_client`.
-///
-/// TODO: This can go away if we don't use the builder pattern.
+/// Shared test consumer configuration helper.
 macro_rules! test_consumer_config {
     ( $x:expr ) => {
         $x.with_topic_partitions(TEST_TOPIC_NAME.to_owned(), &TEST_TOPIC_PARTITIONS)
@@ -65,15 +62,6 @@ pub fn test_consumer_with_client(mut client: KafkaClient) -> Consumer {
                 .unwrap();
         }
     }
-
-    client.load_metadata_all().unwrap();
-    let partition_offsets: HashSet<PartitionOffset> = client
-        .fetch_group_topic_offset(TEST_GROUP_NAME, TEST_TOPIC_NAME)
-        .unwrap()
-        .into_iter()
-        .collect();
-
-    debug!("partition_offsets: {:?}", partition_offsets);
 
     test_consumer_config!(Consumer::from_client(client))
         .create()

@@ -17,7 +17,7 @@ use kafkang::producer::{AsBytes, DEFAULT_ACK_TIMEOUT_MILLIS, Producer, Record};
 /// non-empty line of standard input to a specified kafka topic; one
 /// by one (not the most efficient way, of course).
 ///
-/// Alternatively, messages can be read from an input file and sent do
+/// Alternatively, messages can be read from an input file and sent to
 /// kafka in batches (the typical use-case).
 fn main() {
     tracing_subscriber::fmt::init();
@@ -161,7 +161,6 @@ fn send_batch(producer: &mut Producer, batch: &[Record<'_, (), Trimmed>]) -> Res
     for r in rs {
         for tpc in r.partition_confirms {
             if let Err(code) = tpc.offset {
-                //return Err(Error::Kafka(kafkang::error::Error::Kafka(code)));
                 return Err(anyhow!("{:?}", code));
             }
         }
@@ -207,7 +206,7 @@ impl Config {
             "TYPE",
         );
         opts.optopt("", "ack-timeout", "Specify time to wait for acks", "MILLIS");
-        opts.optopt("", "batch-size", "Send N message in one batch.", "N");
+        opts.optopt("", "batch-size", "Send N messages in one batch.", "N");
         opts.optopt(
             "",
             "idle-timeout",
@@ -251,10 +250,7 @@ impl Config {
                 #[cfg(feature = "zstd")]
                 Some(ref s) if s.eq_ignore_ascii_case("zstd") => Compression::ZSTD,
                 Some(s) => {
-                    return Err(anyhow!(
-                        "Error {:?}",
-                        format!("Unsupported compression type: {}", s)
-                    ));
+                    return Err(anyhow!("Unsupported compression type: {s}"));
                 }
             },
             required_acks: match m.opt_str("required-acks") {
@@ -263,10 +259,7 @@ impl Config {
                 Some(ref s) if s.eq_ignore_ascii_case("one") => RequiredAcks::One,
                 Some(ref s) if s.eq_ignore_ascii_case("all") => RequiredAcks::All,
                 Some(s) => {
-                    return Err(anyhow!(
-                        "{:?}",
-                        format!("Unknown --required-acks argument: {}", s)
-                    ));
+                    return Err(anyhow!("Unknown --required-acks argument: {s}"));
                 }
             },
             batch_size: to_number(m.opt_str("batch-size"), 1)?,
@@ -287,7 +280,7 @@ fn to_number<N: FromStr>(s: Option<String>, _default: N) -> Result<N> {
         None => Ok(_default),
         Some(s) => match s.parse::<N>() {
             Ok(n) => Ok(n),
-            Err(_) => Err(anyhow!("{:?}", format!("Not a number: {}", s))),
+            Err(_) => Err(anyhow!("Not a number: {s}")),
         },
     }
 }

@@ -1,7 +1,3 @@
-/// Still to test:
-///
-/// * compression
-/// * additional compression variants (beyond the CI matrix)
 use super::*;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -12,18 +8,14 @@ use kafkang::client::{
     CommitOffset, FetchOffset, FetchPartition, PartitionOffset, ProduceMessage, RequiredAcks,
 };
 
-fn flatten_fetched_messages(resps: &Vec<Response>) -> Vec<(&str, i32, &[u8])> {
+fn flatten_fetched_messages(resps: &[Response]) -> Vec<(&str, i32, Option<&[u8]>)> {
     let mut messages = Vec::new();
 
     for resp in resps {
         for topic in resp.topics() {
             for partition in topic.partitions() {
                 for msg in partition.data().as_ref().unwrap().messages() {
-                    messages.push((
-                        topic.topic(),
-                        partition.partition(),
-                        msg.value.unwrap_or_default(),
-                    ));
+                    messages.push((topic.topic(), partition.partition(), msg.value));
                 }
             }
         }
@@ -112,10 +104,30 @@ fn test_fetch_offsets_all_topics_latest_and_earliest_issue_247() {
         .unwrap_or(1);
 
     for _ in 0..iterations {
-        client.fetch_offsets(&topics, FetchOffset::Latest).unwrap();
-        client
+        let latest = client.fetch_offsets(&topics, FetchOffset::Latest).unwrap();
+        let earliest = client
             .fetch_offsets(&topics, FetchOffset::Earliest)
             .unwrap();
+        assert_eq!(latest.len(), topics.len());
+        assert_eq!(earliest.len(), topics.len());
+        for topic in &topics {
+            let l_map: HashMap<i32, i64> = latest[topic]
+                .iter()
+                .map(|po| (po.partition, po.offset))
+                .collect();
+            let e_map: HashMap<i32, i64> = earliest[topic]
+                .iter()
+                .map(|po| (po.partition, po.offset))
+                .collect();
+            assert_eq!(l_map.len(), e_map.len());
+            for (p, e_off) in e_map {
+                assert!(
+                    e_off <= l_map[&p],
+                    "earliest ({e_off}) > latest ({}) for {topic}:{p}",
+                    l_map[&p]
+                );
+            }
+        }
     }
 }
 
@@ -182,16 +194,17 @@ fn test_produce_fetch_messages() {
     let messages = flatten_fetched_messages(&fetch_resps);
 
     let correct_messages = vec![
-        (TEST_TOPIC_NAME, 0, "a".as_bytes()),
-        (TEST_TOPIC_NAME, 1, "b".as_bytes()),
-        (TEST_TOPIC_NAME_2, 0, "c".as_bytes()),
-        (TEST_TOPIC_NAME_2, 1, "d".as_bytes()),
+        (TEST_TOPIC_NAME, 0, Some("a".as_bytes())),
+        (TEST_TOPIC_NAME, 1, Some("b".as_bytes())),
+        (TEST_TOPIC_NAME_2, 0, Some("c".as_bytes())),
+        (TEST_TOPIC_NAME_2, 1, Some("d".as_bytes())),
     ];
 
+    assert_eq!(messages.len(), correct_messages.len());
     assert!(
         correct_messages
             .into_iter()
-            .all(|c_msg| { messages.contains(&c_msg) })
+            .all(|c_msg| messages.contains(&c_msg))
     );
 
     let end_latest_offsets = client.fetch_offsets(&topics, FetchOffset::Latest).unwrap();
@@ -290,13 +303,16 @@ fn test_produce_fetch_large_frame_over_tls_c2() {
 
     let messages = flatten_fetched_messages(&fetch_resps);
     assert!(
-        messages
-            .iter()
-            .any(|(t, p, v)| *t == TEST_TOPIC_NAME && *p == partition && *v == value.as_slice()),
+        messages.iter().any(|(t, p, v)| *t == TEST_TOPIC_NAME
+            && *p == partition
+            && *v == Some(value.as_slice())),
         "the {VALUE_LEN}-byte value must round-trip byte-for-byte over TLS; \
          fetched {} message(s) with lengths {:?}",
         messages.len(),
-        messages.iter().map(|(_, _, v)| v.len()).collect::<Vec<_>>(),
+        messages
+            .iter()
+            .map(|(_, _, v)| v.map(<[u8]>::len))
+            .collect::<Vec<_>>(),
     );
 }
 
@@ -319,7 +335,7 @@ fn test_commit_offset() {
 
         let partition_offsets: HashSet<PartitionOffset> = client
             .fetch_group_topic_offset(TEST_GROUP_NAME, TEST_TOPIC_NAME)
-            .unwrap() // Already being unwrapped
+            .unwrap()
             .into_iter()
             .collect();
 
@@ -380,8 +396,6 @@ fn test_commit_offsets() {
             .unwrap()
             .into_iter()
             .collect();
-
-        println!("partition_offsets: {:?}", partition_offsets);
 
         let correct_partition_offsets: HashSet<PartitionOffset> = vec![
             PartitionOffset {

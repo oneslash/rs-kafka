@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
 
+## [Unreleased]
+
+### Added
+
+- Re-exported `TimestampedPartitionOffset` from `kafkang::client` so callers of `KafkaClient::list_offsets` can name its return type directly.
+
+### Fixed
+
+- **Fetch buffer soundness**: Replaced `mem::transmute(&vec[..])` + `Vec<u8>` moves in `fetch::Response` and `MessageSet` with a raw-pointer-backed owned byte buffer (`RawOwnedBytes`) so moving decoded fetch responses never invalidates borrowed message/header slices under Rust's aliasing rules.
+- **RecordBatch v2 decoding**: Rejected overflowing 10th-byte `u64` varlongs, overlong (> 5-byte) or overflowing 32-bit varints, and negative `base_offset` / `offset_delta` values with `Error::CodecError`.
+- **Multi-broker `Producer::send_all` retries**: Coalesced split per-broker `ProduceConfirm` entries for the same topic during retry merges so retried partitions replace stale errors without duplicating partitions, pruned emptied confirms after repartitioning, and repartitioned unpinned keyless records whose assigned partition became leaderless.
+- **Consumer startup, `poll`, and `seek`**:
+  - Cleared out-of-range startup committed offsets from `consumed_offsets` on fallback in `State::new` / `load_fetch_states` so `consume_message` and `commit_consumed` are not permanently blocked after topic recreation or truncation.
+  - Distinguished missing topics/partitions (`KafkaCode::UnknownTopicOrPartition`) from existing leaderless partitions (`KafkaCode::LeaderNotAvailable`) in `Consumer::poll`.
+  - Separated auto-reset tracking for recreated topics (`UnknownTopicId`) and out-of-range partitions (`OffsetOutOfRange`) so both can auto-reset within a single `Consumer::poll` call.
+  - Updated `Consumer::seek` to reconcile topic IDs before seeking and cleared `retry_partitions` on both `seek` and partition offset resets.
+- **Client, network, TLS & compression**:
+  - Preserved existing cached metadata when `KafkaClient::load_metadata_all` receives an invalid or errored `Metadata` response instead of wiping state before validation.
+  - Evicted pooled broker connections in `Connections::send_receive` on `UNSUPPORTED_VERSION` responses across all RPC types (not only `Fetch`), and retried `ErrorKind::Interrupted` (`EINTR`) during socket `flush()` and `rustls` handshakes.
+  - Fixed `rustls` `webpki-roots` fallback logic so disabling native roots (`with_native_roots(false)`) without custom CAs returns `TlsError::NoRootCertificates` and adding custom CAs does not suppress fallback when native roots are unavailable.
+  - Validated ALPN protocol lengths (`1..=255` bytes) consistently across both `rustls` and `openssl` backends.
+  - Rejected trailing garbage in zero-length Snappy chunks (`min_len == 0`), and switched GZIP decompression to `MultiGzDecoder` (with an explicit empty-stream check) so concatenated gzip members decode cleanly and trailing garbage is rejected.
+- **Examples & tooling**: Fixed off-by-one default lag and `-1` uncommitted offset handling in `examples/offset-monitor.rs`, defaulted `GroupOffsetStorage::Kafka` and propagated errors in `examples/console-consumer.rs`, fixed the default TLS port (`localhost:9094`) and mismatched mTLS flags in `examples/example-ssl.rs`, and updated `.vscode/launch.json` to target package `kafkang`.
+
+### Changed
+
+- Relaxed `Topics::iter`, `Topics::names`, `Topics::contains`, and `Topics::partitions` receivers from `&'a self` to `&self` so returned views borrow from the underlying `ClientState` lifetime rather than the temporary `Topics` handle.
+- Hardened CI and local integration tests: added a dedicated `MTLS` listener (`localhost:9095`, `ssl.client.auth=required`) to run mTLS tests in GitHub Actions and Docker, enforced `-- -D warnings` on all CI `cargo clippy` checks, fixed `set -e` suppression and PKCS12 permissions in `tests/run-all-tests`, and tightened assertions/timeouts across integration tests.
+- Removed proven dead legacy files and internal-only code (`tests/kafka-rust-image/`, `test-data/fetch2.mytopic.nocompression.kafka.0900`, `src/client_internals.rs`, dead `SnappyReader` and test-only unbounded codec `uncompress()` wrappers, unused `ApiVersionRange::contains`, redundant `KafkaCode::from_protocol`, test-only `MetadataRequest::new`, and dead internal `ProduceRequest` timestamp fields) while preserving and expanding unit test coverage.
+
+
 ## [0.6.0] 2026-12-20
 
 ### Added

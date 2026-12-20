@@ -28,9 +28,16 @@ fn test_sasl_plaintext_wrong_password_fails() {
     let err = client.load_metadata_all().unwrap_err();
     match err {
         kafkang::Error::Kafka(kafkang::error::KafkaCode::SaslAuthenticationFailed) => {}
-        // Some broker versions close the connection on auth failure, which can surface as an IO
-        // error instead of a protocol error.
-        kafkang::Error::Io(_) | kafkang::Error::UnexpectedEOF => {}
+        // Some broker configurations close the connection on auth failure, which surfaces
+        // as an EOF/peer-reset I/O error rather than a connection refusal or timeout.
+        kafkang::Error::UnexpectedEOF => {}
+        kafkang::Error::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
         other => panic!("expected SASL auth failure, got {other:?}"),
     }
 }

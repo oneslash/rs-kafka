@@ -1,7 +1,7 @@
 use kafkang::client::{FetchPartition, KafkaClient};
 
 /// This program demonstrates the low level api for fetching messages.
-/// Please look at examles/consume.rs for an easier to use API.
+/// Please look at examples/example-consume.rs for an easier to use API.
 fn main() {
     tracing_subscriber::fmt::init();
 

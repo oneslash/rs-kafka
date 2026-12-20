@@ -1,11 +1,9 @@
-use std::io::{self, Read};
-
 use byteorder::{BigEndian, ByteOrder};
 use snap;
 
 use crate::{Error, Result};
 
-pub fn compress(src: &[u8]) -> Result<Vec<u8>> {
+fn compress(src: &[u8]) -> Result<Vec<u8>> {
     let mut buf = vec![0; snap::raw::max_compress_len(src.len())];
 
     let len = snap::raw::Encoder::new().compress(src, &mut buf)?;
@@ -29,42 +27,44 @@ pub fn compress_xerial(src: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn uncompress_to(src: &[u8], dst: &mut Vec<u8>) -> Result<()> {
-    uncompress_to_limit(src, dst, usize::MAX)
-}
-
 fn uncompress_to_limit(src: &[u8], dst: &mut Vec<u8>, max_output_size: usize) -> Result<()> {
     let min_len = snap::raw::decompress_len(src)?;
-    if min_len > 0 {
-        let off = dst.len();
-        let max_len = off
-            .checked_add(min_len)
-            .ok_or(Error::DecompressionLimitExceeded {
-                limit: max_output_size,
-            })?;
-        if max_len > max_output_size {
-            return Err(Error::DecompressionLimitExceeded {
-                limit: max_output_size,
-            });
+    if min_len == 0 {
+        // Still validate the raw snappy block so trailing garbage after a
+        // zero-length varint (e.g. `[0x00, 0xde, 0xad]`) is rejected.
+        let uncompressed_len = snap::raw::Decoder::new().decompress(src, &mut [])?;
+        if uncompressed_len != 0 {
+            return Err(Error::InvalidSnappy(snap::Error::Header));
         }
-        dst.resize(max_len, 0);
-        let uncompressed_len = {
-            let buf = &mut dst.as_mut_slice()[off..off + min_len];
-            snap::raw::Decoder::new().decompress(src, buf)?
-        };
-        let final_len =
-            off.checked_add(uncompressed_len)
-                .ok_or(Error::DecompressionLimitExceeded {
-                    limit: max_output_size,
-                })?;
-        if final_len > max_output_size {
-            return Err(Error::DecompressionLimitExceeded {
-                limit: max_output_size,
-            });
-        }
-        dst.truncate(final_len);
+        return Ok(());
     }
+    let off = dst.len();
+    let max_len = off
+        .checked_add(min_len)
+        .ok_or(Error::DecompressionLimitExceeded {
+            limit: max_output_size,
+        })?;
+    if max_len > max_output_size {
+        return Err(Error::DecompressionLimitExceeded {
+            limit: max_output_size,
+        });
+    }
+    dst.resize(max_len, 0);
+    let uncompressed_len = {
+        let buf = &mut dst.as_mut_slice()[off..off + min_len];
+        snap::raw::Decoder::new().decompress(src, buf)?
+    };
+    let final_len = off
+        .checked_add(uncompressed_len)
+        .ok_or(Error::DecompressionLimitExceeded {
+            limit: max_output_size,
+        })?;
+    if final_len > max_output_size {
+        return Err(Error::DecompressionLimitExceeded {
+            limit: max_output_size,
+        });
+    }
+    dst.truncate(final_len);
     Ok(())
 }
 
@@ -72,7 +72,7 @@ fn uncompress_to_limit(src: &[u8], dst: &mut Vec<u8>, max_output_size: usize) ->
 
 const MAGIC: &[u8] = &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
 
-// ~ reads a i32 valud and "advances" the given slice by four bytes;
+// ~ reads an i32 value and "advances" the given slice by four bytes;
 // assumes "slice" is a mutable reference to a &[u8].
 macro_rules! next_i32 {
     ($slice:expr) => {{
@@ -117,11 +117,7 @@ pub(crate) fn uncompress_xerial_limited(src: &[u8], max_output_size: usize) -> R
     let mut stream = validate_stream(src)?;
     let mut out = Vec::new();
     while !stream.is_empty() {
-        if stream.len() < 4 {
-            return Err(Error::UnexpectedEOF);
-        }
-        let chunk_size = BigEndian::read_i32(stream);
-        stream = &stream[4..];
+        let chunk_size = next_i32!(stream);
         if chunk_size <= 0 {
             return Err(Error::InvalidSnappy(snap::Error::UnsupportedChunkLength {
                 len: u64::from(chunk_size.unsigned_abs()),
@@ -139,157 +135,69 @@ pub(crate) fn uncompress_xerial_limited(src: &[u8], max_output_size: usize) -> R
     Ok(out)
 }
 
-#[test]
-fn test_validate_stream() {
-    let header = [
-        0x82, 0x53, 0x4e, 0x41, 0x50, 0x50, 0x59, 0x00, 0, 0, 0, 1, 0, 0, 0, 1, 0x56,
-    ];
-    // ~ this must not result in a panic
-    let rest = validate_stream(&header).unwrap();
-    // ~ the rest of the input after the parsed header must be
-    // correctly delivered
-    assert_eq!(rest, &[0x56]);
-}
-
-// ~ An implementation of a reader over a stream of snappy compressed
-// chunks as produced by org.xerial.snappy.SnappyOutputStream
-// (https://github.com/xerial/snappy-java/ version: 1.1.1.*)
-#[cfg_attr(not(test), allow(dead_code))]
-pub struct SnappyReader<'a> {
-    // the compressed data itself
-    compressed_data: &'a [u8],
-
-    // a pointer into `uncompressed_chunk` indicating the next data
-    // byte to serve
-    uncompressed_pos: usize,
-    // the uncompressed chunk of data available for consumption
-    uncompressed_chunk: Vec<u8>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl SnappyReader<'_> {
-    pub fn new(mut stream: &[u8]) -> Result<SnappyReader<'_>> {
-        stream = validate_stream(stream)?;
-        Ok(SnappyReader {
-            compressed_data: stream,
-            uncompressed_pos: 0,
-            uncompressed_chunk: Vec::new(),
-        })
-    }
-
-    fn read_inner(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if self.uncompressed_pos < self.uncompressed_chunk.len() {
-            return self.read_uncompressed(buf);
-        }
-        if self.next_chunk()? {
-            self.read_uncompressed(buf)
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn read_uncompressed(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let n = (&self.uncompressed_chunk[self.uncompressed_pos..]).read(buf)?;
-        self.uncompressed_pos += n;
-        Ok(n)
-    }
-
-    fn next_chunk(&mut self) -> Result<bool> {
-        if self.compressed_data.is_empty() {
-            return Ok(false);
-        }
-        self.uncompressed_pos = 0;
-        let chunk_size = next_i32!(self.compressed_data);
-        if chunk_size <= 0 {
-            return Err(Error::InvalidSnappy(snap::Error::UnsupportedChunkLength {
-                len: u64::from(chunk_size.unsigned_abs()),
-                header: false,
-            }));
-        }
-        let chunk_size = usize::try_from(chunk_size).map_err(|_| Error::CodecError)?;
-        if chunk_size > self.compressed_data.len() {
-            return Err(Error::UnexpectedEOF);
-        }
-        self.uncompressed_chunk.clear();
-        uncompress_to(
-            &self.compressed_data[..chunk_size],
-            &mut self.uncompressed_chunk,
-        )?;
-        self.compressed_data = &self.compressed_data[chunk_size..];
-        Ok(true)
-    }
-
-    fn read_to_end_inner(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
-        let init_len = buf.len();
-        // ~ first consume already uncompressed and unconsumed data - if any
-        if self.uncompressed_pos < self.uncompressed_chunk.len() {
-            let rest = &self.uncompressed_chunk[self.uncompressed_pos..];
-            buf.extend_from_slice(rest);
-            self.uncompressed_pos += rest.len();
-        }
-        // ~ now decompress data directly to the output target
-        while !self.compressed_data.is_empty() {
-            let chunk_size = next_i32!(self.compressed_data);
-            if chunk_size <= 0 {
-                return Err(Error::InvalidSnappy(snap::Error::UnsupportedChunkLength {
-                    len: u64::from(chunk_size.unsigned_abs()),
-                    header: false,
-                }));
-            }
-            let chunk_size = usize::try_from(chunk_size).map_err(|_| Error::CodecError)?;
-            if chunk_size > self.compressed_data.len() {
-                return Err(Error::UnexpectedEOF);
-            }
-            let (c1, c2) = self.compressed_data.split_at(chunk_size);
-            uncompress_to(c1, buf)?;
-            self.compressed_data = c2;
-        }
-        Ok(buf.len() - init_len)
-    }
-}
-
-macro_rules! to_io_error {
-    ($expr:expr) => {
-        match $expr {
-            Ok(n) => Ok(n),
-            // ~ pass io errors through directly
-            Err(Error::Io(io_error)) => Err(io_error),
-            // ~ wrap our other errors
-            Err(e) => Err(io::Error::other(e.to_string())),
-        }
-    };
-}
-
-impl Read for SnappyReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        to_io_error!(self.read_inner(buf))
-    }
-
-    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        to_io_error!(self.read_to_end_inner(buf))
-    }
-}
-
-// --------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
     use std::str;
 
-    use super::{
-        SnappyReader, compress, compress_xerial, uncompress_to, uncompress_xerial_limited,
-    };
-    use crate::error::{Error, Result};
+    use super::{MAGIC, compress, compress_xerial, uncompress_xerial_limited, validate_stream};
+    use crate::error::Error;
 
-    fn uncompress(src: &[u8]) -> Result<Vec<u8>> {
-        let mut v = Vec::new();
-        uncompress_to(src, &mut v).map(|()| v)
+    static ORIGINAL: &str = include_str!("../../test-data/fetch1.txt");
+    static COMPRESSED: &[u8] = include_bytes!("../../test-data/fetch1.snappy.chunked.4k");
+
+    fn build_xerial_stream(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&1i32.to_be_bytes());
+        out.extend_from_slice(&1i32.to_be_bytes());
+        for chunk in chunks {
+            out.extend_from_slice(&(chunk.len() as i32).to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn test_validate_stream() {
+        let header = [
+            0x82, 0x53, 0x4e, 0x41, 0x50, 0x50, 0x59, 0x00, 0, 0, 0, 1, 0, 0, 0, 1, 0x56,
+        ];
+        let rest = validate_stream(&header).unwrap();
+        assert_eq!(rest, &[0x56]);
+
+        // Bad magic, version, compat, and truncated headers must fail.
+        let mut bad_magic = header;
+        bad_magic[0] = 0x00;
+        assert!(matches!(
+            validate_stream(&bad_magic),
+            Err(Error::InvalidSnappy(_))
+        ));
+
+        let mut bad_version = header;
+        bad_version[11] = 2;
+        assert!(matches!(
+            validate_stream(&bad_version),
+            Err(Error::InvalidSnappy(_))
+        ));
+
+        let mut bad_compat = header;
+        bad_compat[15] = 2;
+        assert!(matches!(
+            validate_stream(&bad_compat),
+            Err(Error::InvalidSnappy(_))
+        ));
+
+        for cut in 0..16 {
+            assert!(matches!(
+                validate_stream(&header[..cut]),
+                Err(Error::UnexpectedEOF)
+            ));
+        }
     }
 
     #[test]
     fn test_compress() {
-        let msg = "This is test".as_bytes();
+        let msg = b"This is test";
         let compressed = compress(msg).unwrap();
         let expected = &[
             12, 44, 84, 104, 105, 115, 32, 105, 115, 32, 116, 101, 115, 116,
@@ -298,66 +206,78 @@ mod tests {
     }
 
     #[test]
-    fn test_uncompress() {
-        // The vector should uncompress to "This is test"
-        let compressed = &[
-            12, 44, 84, 104, 105, 115, 32, 105, 115, 32, 116, 101, 115, 116,
-        ];
-        let uncompressed = String::from_utf8(uncompress(compressed).unwrap()).unwrap();
-        assert_eq!(&uncompressed, "This is test");
+    fn test_uncompress_xerial_limited_roundtrip_and_multi_chunk_fixture() {
+        // Real snappy-java SnappyOutputStream fixture (4 KiB chunks).
+        let decoded = uncompress_xerial_limited(COMPRESSED, ORIGINAL.len()).unwrap();
+        assert_eq!(str::from_utf8(&decoded).unwrap(), ORIGINAL);
+
+        // One byte below the fixture's uncompressed length must hit the limit.
+        assert!(matches!(
+            uncompress_xerial_limited(COMPRESSED, ORIGINAL.len() - 1),
+            Err(Error::DecompressionLimitExceeded { limit }) if limit == ORIGINAL.len() - 1
+        ));
+
+        // Roundtrip empty and small payloads through compress_xerial.
+        let empty = compress_xerial(b"").unwrap();
+        assert_eq!(uncompress_xerial_limited(&empty, 0).unwrap(), b"");
+
+        let small = compress_xerial(b"This is test").unwrap();
+        assert_eq!(
+            uncompress_xerial_limited(&small, 12).unwrap(),
+            b"This is test"
+        );
     }
 
     #[test]
-    fn test_uncompress_invalid_input() {
-        // The vector is an invalid snappy message (second byte modified on purpose)
-        let compressed = &[
+    fn test_uncompress_xerial_limited_rejects_malformed_chunks() {
+        // Invalid raw snappy payload inside a xerial chunk (second byte modified).
+        let invalid_chunk = &[
             12, 42, 84, 104, 105, 115, 32, 105, 115, 32, 116, 101, 115, 116,
         ];
-        let uncompressed = uncompress(compressed);
-        assert!(uncompressed.is_err());
-        assert!(matches!(uncompressed.err(), Some(Error::InvalidSnappy(_))));
-    }
+        let stream = build_xerial_stream(&[invalid_chunk]);
+        assert!(matches!(
+            uncompress_xerial_limited(&stream, 1024),
+            Err(Error::InvalidSnappy(_))
+        ));
 
-    static ORIGINAL: &str = include_str!("../../test-data/fetch1.txt");
-    static COMPRESSED: &[u8] = include_bytes!("../../test-data/fetch1.snappy.chunked.4k");
+        // Zero-length snappy varint followed by trailing garbage must be rejected.
+        let zero_with_garbage = build_xerial_stream(&[&[0x00, 0xde, 0xad, 0xbe, 0xef]]);
+        assert!(matches!(
+            uncompress_xerial_limited(&zero_with_garbage, 1024),
+            Err(Error::InvalidSnappy(_))
+        ));
 
-    #[test]
-    fn test_snappy_reader_read() {
-        let mut buf = Vec::new();
-        let mut r = SnappyReader::new(COMPRESSED).unwrap();
-
-        let mut tmp_buf = [0u8; 1024];
-        loop {
-            match r.read(&mut tmp_buf).unwrap() {
-                0 => break,
-                n => buf.extend_from_slice(&tmp_buf[..n]),
-            }
-        }
-        assert_eq!(ORIGINAL, str::from_utf8(&buf[..]).unwrap());
-    }
-
-    #[test]
-    fn test_snappy_reader_read_to_end() {
-        let mut buf = Vec::new();
-        let mut r = SnappyReader::new(COMPRESSED).unwrap();
-        r.read_to_end(&mut buf).unwrap();
-        assert_eq!(ORIGINAL, str::from_utf8(&buf[..]).unwrap());
-    }
-
-    #[test]
-    fn test_snappy_reader_truncated_chunk_returns_error() {
-        let malformed = [
+        // Truncated chunk body.
+        let truncated_body = [
             0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 8, 1, 2,
             3, 4,
         ];
+        assert!(matches!(
+            uncompress_xerial_limited(&truncated_body, 1024),
+            Err(Error::UnexpectedEOF)
+        ));
 
-        let mut reader = SnappyReader::new(&malformed).unwrap();
-        let mut buf = [0u8; 16];
-        assert!(reader.read(&mut buf).is_err());
+        // Truncated 4-byte chunk length prefix.
+        let truncated_len = [
+            0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0,
+        ];
+        assert!(matches!(
+            uncompress_xerial_limited(&truncated_len, 1024),
+            Err(Error::UnexpectedEOF)
+        ));
 
-        let mut reader = SnappyReader::new(&malformed).unwrap();
-        let mut out = Vec::new();
-        assert!(reader.read_to_end(&mut out).is_err());
+        // Zero and negative chunk lengths must fail.
+        for bad_len in [0i32, -1i32, i32::MIN] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(MAGIC);
+            bad.extend_from_slice(&1i32.to_be_bytes());
+            bad.extend_from_slice(&1i32.to_be_bytes());
+            bad.extend_from_slice(&bad_len.to_be_bytes());
+            assert!(matches!(
+                uncompress_xerial_limited(&bad, 1024),
+                Err(Error::InvalidSnappy(_))
+            ));
+        }
     }
 
     #[test]

@@ -48,8 +48,8 @@
 //!
 //! If the consumer is configured for a non-empty group, it helps in
 //! keeping track of already consumed messages by maintaining a map of
-//! the consumed offsets.  Messages can be told "consumed" either
-//! through `consume_message` or `consume_messages` methods.  Once
+//! the consumed offsets.  Messages can be marked "consumed" either
+//! through `consume_message` or `consume_messageset` methods.  Once
 //! these consumed messages are committed to Kafka using
 //! `commit_consumed`, the consumer will start fetching messages from
 //! here even after restart.  Since committing is a certain overhead,
@@ -57,9 +57,9 @@
 //! The consumer will *not* commit any messages to Kafka
 //! automatically.
 //!
-//! The configuration of a group is optional.  If the consumer has no
-//! group configured, it will behave as if it had one, only that
-//! committing consumed message offsets resolves into a void operation.
+//! The configuration of a group is optional. If the consumer has no
+//! group configured, polling and local consumed-offset tracking still
+//! work, while `commit_consumed` returns `Err(Error::UnsetGroupId)`.
 
 use std::collections::hash_map::{Entry, HashMap};
 use std::slice;
@@ -100,8 +100,7 @@ pub struct Consumer {
     config: config::Config,
 }
 
-// XXX 1) Allow returning to a previous offset (aka seeking)
-// XXX 2) Issue IO in a separate (background) thread and pre-fetch messagesets
+// XXX Issue IO in a separate (background) thread and pre-fetch messagesets
 
 impl Consumer {
     /// Starts building a consumer using the given kafka client.
@@ -110,7 +109,7 @@ impl Consumer {
         builder::new(Some(client), Vec::new())
     }
 
-    /// Starts building a consumer bootstraping internally a new kafka
+    /// Starts building a consumer bootstrapping internally a new kafka
     /// client from the given kafka hosts.
     #[must_use]
     pub fn from_hosts(hosts: Vec<String>) -> Builder {
@@ -166,7 +165,8 @@ impl Consumer {
     /// Polls for the next available message data.
     pub fn poll(&mut self) -> Result<MessageSets> {
         let mut refreshed_metadata = false;
-        let mut reset_offsets = false;
+        let mut reset_recreated = false;
+        let mut reset_out_of_range = false;
 
         loop {
             self.reconcile_topic_ids();
@@ -181,17 +181,17 @@ impl Consumer {
                 let Some(reset_offset) = self.config.auto_offset_reset else {
                     return Err(Error::Kafka(KafkaCode::UnknownTopicId));
                 };
-                if self.has_missing_leader_for(&pending_recreated) {
+                if let Some(err_code) = self.missing_leader_error_for(&pending_recreated) {
                     if !refreshed_metadata {
                         refreshed_metadata = true;
                         debug!("poll: refreshing metadata before resetting recreated partition(s)");
                         self.refresh_assigned_metadata()?;
                         continue;
                     }
-                    return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+                    return Err(Error::Kafka(err_code));
                 }
-                if !reset_offsets {
-                    reset_offsets = true;
+                if !reset_recreated {
+                    reset_recreated = true;
                     debug!(
                         "poll: resetting {} recreated partition(s) using {:?}",
                         pending_recreated.len(),
@@ -203,7 +203,7 @@ impl Consumer {
                 return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
             }
 
-            if self.has_missing_leader(retry_tp.as_ref()) {
+            if let Some(err_code) = self.missing_leader_error(retry_tp.as_ref()) {
                 if let Some(tp) = retry_tp {
                     self.state.retry_partitions.push_front(tp);
                 }
@@ -213,7 +213,7 @@ impl Consumer {
                     self.refresh_assigned_metadata()?;
                     continue;
                 }
-                return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
+                return Err(Error::Kafka(err_code));
             }
 
             let (n, resps) = self.fetch_messages_for(retry_tp.as_ref());
@@ -265,10 +265,10 @@ impl Consumer {
             if !other_err
                 && !stale_metadata
                 && !out_of_range.is_empty()
-                && !reset_offsets
+                && !reset_out_of_range
                 && let Some(reset_offset) = self.config.auto_offset_reset
             {
-                reset_offsets = true;
+                reset_out_of_range = true;
                 if let Some(tp) = retry_tp {
                     self.state.retry_partitions.push_front(tp);
                 }
@@ -285,28 +285,33 @@ impl Consumer {
         }
     }
 
-    fn partition_has_leader(&self, tp: &TopicPartition) -> bool {
+    fn partition_leader_error(&self, tp: &TopicPartition) -> Option<KafkaCode> {
         let topic = self.state.topic_name(tp.topic_ref);
-        self.client
+        match self
+            .client
             .topics()
             .partitions(topic)
             .and_then(|ps| ps.partition(tp.partition))
-            .is_some_and(|p| p.is_available())
+        {
+            None => Some(KafkaCode::UnknownTopicOrPartition),
+            Some(p) if !p.is_available() => Some(KafkaCode::LeaderNotAvailable),
+            Some(_) => None,
+        }
     }
 
-    fn has_missing_leader(&self, retry_tp: Option<&TopicPartition>) -> bool {
+    fn missing_leader_error(&self, retry_tp: Option<&TopicPartition>) -> Option<KafkaCode> {
         if let Some(tp) = retry_tp {
-            !self.partition_has_leader(tp)
+            self.partition_leader_error(tp)
         } else {
             self.state
                 .fetch_offsets
                 .keys()
-                .any(|tp| !self.partition_has_leader(tp))
+                .find_map(|tp| self.partition_leader_error(tp))
         }
     }
 
-    fn has_missing_leader_for(&self, tps: &[TopicPartition]) -> bool {
-        tps.iter().any(|tp| !self.partition_has_leader(tp))
+    fn missing_leader_error_for(&self, tps: &[TopicPartition]) -> Option<KafkaCode> {
+        tps.iter().find_map(|tp| self.partition_leader_error(tp))
     }
 
     fn pending_reset_partitions(&self) -> Vec<TopicPartition> {
@@ -426,6 +431,7 @@ impl Consumer {
             // reset (e.g. topic recreation/truncation) can be consumed and
             // committed instead of being ignored by `consume_message`.
             self.state.consumed_offsets.remove(tp);
+            self.state.retry_partitions.retain(|r| r != tp);
         }
         Ok(())
     }
@@ -444,9 +450,8 @@ impl Consumer {
         &self.config.group
     }
 
-    /// Convenient method to allow consumer to manually reposition to a set of
-    /// topic, partition and offset.
-    /// let mut client: KafkaClient = KafkaClient::new(vec!["kafka.test.fio.drw:9092".to_string()]);
+    /// Manually repositions the consumer to a given topic, partition, and offset.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -481,6 +486,7 @@ impl Consumer {
     /// This makes the consumer resets its fetch offsets to the nearest offsets after the
     /// timestamp.
     pub fn seek(&mut self, topic: &str, partition: i32, offset: i64) -> Result<()> {
+        self.reconcile_topic_ids();
         let topic_ref = self.state.topic_ref(topic);
         match topic_ref {
             Some(topic_ref) => {
@@ -502,6 +508,9 @@ impl Consumer {
                                 partition,
                             });
                         }
+                        self.state
+                            .retry_partitions
+                            .retain(|r| !(r.topic_ref == topic_ref && r.partition == partition));
                         Ok(())
                     }
                     Entry::Vacant(_) => Err(Error::TopicPartitionError {
@@ -1804,7 +1813,10 @@ mod tests {
         consumer.consume_message(TOPIC, 0, 49).unwrap();
 
         // Poll 1 observes deletion (`UnknownTopicOrPartition` removes topic from ClientState).
-        assert!(consumer.poll().is_err());
+        assert!(matches!(
+            consumer.poll(),
+            Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition))
+        ));
 
         // Poll 2 observes recreation (`None -> Some(new_id)` vs consumer's sticky `old_id`)
         // and MUST reset offset to 0 instead of reusing offset 50.
@@ -2023,5 +2035,362 @@ mod tests {
 
         assert_eq!(version, Some(12));
         assert_eq!(fetched, vec![b"v12-fallback".to_vec()]);
+    }
+
+    #[test]
+    fn startup_out_of_range_committed_offset_clears_stale_consumed_offset() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::client::GroupOffsetStorage;
+        use crate::codecs::Writer;
+        use crate::test_support::{
+            encode_api_versions_v4, encode_list_offsets_v10,
+            encode_single_partition_metadata_v13_with_id, read_frame, write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let tid = TopicId::from_bytes([0x55; 16]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut list_offsets_calls = 0usize;
+            let mut committed_offset = None;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => encode_single_partition_metadata_v13_with_id(corr, port, TOPIC, tid, 1),
+                    10 => {
+                        // FindCoordinator v6
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.i32(0); // throttle_time_ms
+                        w.array_len(1).unwrap();
+                        w.string("g1").unwrap();
+                        w.i32(1); // node_id
+                        w.string("127.0.0.1").unwrap();
+                        w.i32(port);
+                        w.i16(0); // error_code
+                        w.nullable_string(None).unwrap();
+                        w.tags();
+                        w.tags();
+                        buf
+                    }
+                    9 => {
+                        // OffsetFetch v10: committed offset 1000 (out of range for [0, 1])
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.i32(0); // throttle_time_ms
+                        w.array_len(1).unwrap(); // groups
+                        w.string("g1").unwrap();
+                        w.array_len(1).unwrap(); // topics
+                        w.uuid(tid);
+                        w.array_len(1).unwrap(); // partitions
+                        w.i32(0);
+                        w.i64(1000); // stale committed offset (> latest)
+                        w.i32(-1);
+                        w.nullable_string(None).unwrap();
+                        w.i16(0);
+                        w.tags();
+                        w.tags();
+                        w.i16(0); // group error
+                        w.tags();
+                        w.tags();
+                        buf
+                    }
+                    2 => {
+                        // Call 1: Latest = 1, Call 2: Earliest = 0
+                        list_offsets_calls += 1;
+                        let offset = i64::from(list_offsets_calls == 1);
+                        encode_list_offsets_v10(corr, TOPIC, 0, offset)
+                    }
+                    1 => {
+                        let batch = encode_record_batch(
+                            &[(None, Some(b"after-recreate".as_slice()))],
+                            Compression::NONE,
+                        )
+                        .unwrap();
+                        encode_fetch_response_v18(corr, tid, &[(0, 0, 1, &batch)])
+                    }
+                    8 => {
+                        // OffsetCommit v10: extract committed offset after TopicId(16) + parts_len(1) + pid(4)
+                        let pos = req
+                            .body
+                            .windows(16)
+                            .position(|w| w == tid.as_bytes())
+                            .expect("TopicId in OffsetCommit v10");
+                        let off_start = pos + 16 + 1 + 4;
+                        committed_offset = Some(i64::from_be_bytes(
+                            req.body[off_start..off_start + 8].try_into().unwrap(),
+                        ));
+                        let mut buf = Vec::new();
+                        let mut w = Writer::new(&mut buf, true);
+                        w.i32(corr);
+                        w.tags();
+                        w.i32(0);
+                        w.array_len(1).unwrap();
+                        w.uuid(tid);
+                        w.array_len(1).unwrap();
+                        w.i32(0);
+                        w.i16(0);
+                        w.tags();
+                        w.tags();
+                        w.tags();
+                        buf
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            committed_offset
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic(TOPIC.to_owned())
+            .with_group("g1".to_owned())
+            .with_offset_storage(Some(GroupOffsetStorage::Kafka))
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+
+        // Stale committed offset 1000 must NOT remain in consumed_offsets after fallback.
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
+
+        let mss = consumer.poll().unwrap();
+        for ms in &mss {
+            consumer.consume_messageset(&ms).unwrap();
+        }
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), Some(0));
+        consumer.commit_consumed().unwrap();
+
+        drop(consumer);
+        let committed = server.join().unwrap();
+        assert_eq!(committed, Some(1));
+    }
+
+    #[test]
+    fn poll_auto_resets_both_recreated_and_out_of_range_topics_in_same_poll() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::Writer;
+        use crate::test_support::{encode_api_versions_v4, read_frame, write_frame};
+        use crate::utils::TopicId;
+
+        let t1_old = TopicId::from_bytes([0x11; 16]);
+        let t1_new = TopicId::from_bytes([0x22; 16]);
+        let t2_id = TopicId::from_bytes([0x33; 16]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+
+        let encode_two_topic_md = move |corr: i32, t1_id: TopicId| {
+            let mut buf = Vec::new();
+            let mut w = Writer::new(&mut buf, true);
+            w.i32(corr);
+            w.tags();
+            w.i32(0);
+            w.array_len(1).unwrap();
+            w.i32(1);
+            w.string("127.0.0.1").unwrap();
+            w.i32(port);
+            w.nullable_string(None).unwrap();
+            w.tags();
+            w.nullable_string(Some("cluster")).unwrap();
+            w.i32(1);
+            w.array_len(2).unwrap();
+            for (name, tid) in [("t1", t1_id), ("t2", t2_id)] {
+                w.i16(0);
+                w.nullable_string(Some(name)).unwrap();
+                w.uuid(tid);
+                w.bool(false);
+                w.array_len(1).unwrap();
+                w.i16(0);
+                w.i32(0);
+                w.i32(1);
+                w.i32(1);
+                w.array_len(0).unwrap();
+                w.array_len(0).unwrap();
+                w.array_len(0).unwrap();
+                w.tags();
+                w.i32(0);
+                w.tags();
+            }
+            w.i16(0);
+            w.tags();
+            buf
+        };
+
+        let encode_list_offsets = |corr: i32, topics: &[(&str, i64)]| {
+            let mut buf = Vec::new();
+            let mut w = Writer::new(&mut buf, true);
+            w.i32(corr);
+            w.tags();
+            w.i32(0);
+            w.array_len(topics.len()).unwrap();
+            for &(topic, offset) in topics {
+                w.string(topic).unwrap();
+                w.array_len(1).unwrap();
+                w.i32(0);
+                w.i16(0);
+                w.i64(-1);
+                w.i64(offset);
+                w.i32(0);
+                w.tags();
+                w.tags();
+            }
+            w.tags();
+            buf
+        };
+
+        let encode_two_topic_fetch = |corr: i32, entries: &[(TopicId, i16, &[u8])]| {
+            let mut buf = Vec::new();
+            let mut w = Writer::new(&mut buf, true);
+            w.i32(corr);
+            w.tags();
+            w.i32(0);
+            w.i16(0);
+            w.i32(0);
+            w.array_len(entries.len()).unwrap();
+            for &(tid, err, batch) in entries {
+                w.uuid(tid);
+                w.array_len(1).unwrap();
+                w.i32(0);
+                w.i16(err);
+                w.i64(1);
+                w.i64(1);
+                w.i64(0);
+                w.array_len(0).unwrap();
+                w.i32(-1);
+                w.nullable_bytes(Some(batch)).unwrap();
+                w.tags();
+                w.tags();
+            }
+            w.tags();
+            buf
+        };
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut md_calls = 0usize;
+            let mut lo_calls = 0usize;
+            let mut fetch_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        md_calls += 1;
+                        encode_two_topic_md(corr, if md_calls == 1 { t1_old } else { t1_new })
+                    }
+                    2 => {
+                        lo_calls += 1;
+                        match lo_calls {
+                            1 => encode_list_offsets(corr, &[("t1", 0), ("t2", 0)]),
+                            2 => encode_list_offsets(corr, &[("t1", 0)]),
+                            _ => encode_list_offsets(corr, &[("t2", 0)]),
+                        }
+                    }
+                    1 => {
+                        fetch_calls += 1;
+                        match fetch_calls {
+                            // Fetch 1: t1 recreated (`UnknownTopicId`), t2 out of range.
+                            1 => encode_two_topic_fetch(
+                                corr,
+                                &[
+                                    (t1_old, KafkaCode::UnknownTopicId.code(), &[]),
+                                    (t2_id, KafkaCode::OffsetOutOfRange.code(), &[]),
+                                ],
+                            ),
+                            // Fetch 2 (after t1 reset): t1 succeeds, t2 still out of range.
+                            2 => encode_two_topic_fetch(
+                                corr,
+                                &[
+                                    (t1_new, 0, &[]),
+                                    (t2_id, KafkaCode::OffsetOutOfRange.code(), &[]),
+                                ],
+                            ),
+                            // Fetch 3 (after t2 reset): both succeed!
+                            _ => {
+                                let b1 = encode_record_batch(
+                                    &[(None, Some(b"from-t1".as_slice()))],
+                                    Compression::NONE,
+                                )
+                                .unwrap();
+                                let b2 = encode_record_batch(
+                                    &[(None, Some(b"from-t2".as_slice()))],
+                                    Compression::NONE,
+                                )
+                                .unwrap();
+                                encode_two_topic_fetch(corr, &[(t1_new, 0, &b1), (t2_id, 0, &b2)])
+                            }
+                        }
+                    }
+                    _ => panic!("unexpected api_key"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+            fetch_calls
+        });
+
+        let mut consumer = Consumer::from_hosts(vec![addr.to_string()])
+            .with_topic("t1".to_owned())
+            .with_topic("t2".to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+
+        let mss = consumer.poll().unwrap();
+        let mut values: Vec<Vec<u8>> = mss
+            .iter()
+            .flat_map(|ms| {
+                ms.messages()
+                    .iter()
+                    .map(|m| m.value.unwrap_or_default().to_vec())
+            })
+            .collect();
+        values.sort();
+        drop(consumer);
+        let fetch_calls = server.join().unwrap();
+
+        assert_eq!(fetch_calls, 3);
+        assert_eq!(values, vec![b"from-t1".to_vec(), b"from-t2".to_vec()]);
+    }
+
+    #[test]
+    fn commit_consumed_validates_group_and_storage_and_skips_clean_commits() {
+        // Without a group, commit_consumed returns UnsetGroupId.
+        let (mut no_group, _) = consumer_for_fetch_test(&[0]);
+        assert!(matches!(
+            no_group.commit_consumed(),
+            Err(Error::UnsetGroupId)
+        ));
+
+        // With a group but no offset_storage, commit_consumed returns UnsetOffsetStorage.
+        let (mut no_storage, _) = consumer_for_fetch_test(&[0]);
+        no_storage.config.group = "g1".to_owned();
+        no_storage.consume_message(TOPIC, 0, 5).unwrap();
+        assert!(matches!(
+            no_storage.commit_consumed(),
+            Err(Error::UnsetOffsetStorage)
+        ));
+
+        // With group + storage set, calling commit_consumed with no dirty offsets
+        // is a local no-op (no network call attempted).
+        let (mut clean, _) = consumer_for_fetch_test(&[0]);
+        clean.config.group = "g1".to_owned();
+        clean
+            .client
+            .set_group_offset_storage(Some(crate::client::GroupOffsetStorage::Kafka));
+        clean.commit_consumed().unwrap();
     }
 }

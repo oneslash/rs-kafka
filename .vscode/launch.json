@@ -7,16 +7,16 @@
     {
       "type": "lldb",
       "request": "launch",
-      "name": "Debug unit tests in library 'kafka'",
+      "name": "Debug unit tests in library 'kafkang'",
       "cargo": {
         "args": [
           "test",
           "--no-run",
           "--lib",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
-          "name": "kafka",
+          "name": "kafkang",
           "kind": "lib"
         }
       },
@@ -31,7 +31,7 @@
         "args": [
           "build",
           "--example=example-fetch",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-fetch",
@@ -50,7 +50,7 @@
           "test",
           "--no-run",
           "--example=example-fetch",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-fetch",
@@ -68,7 +68,7 @@
         "args": [
           "build",
           "--example=example-ssl",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-ssl",
@@ -87,7 +87,7 @@
           "test",
           "--no-run",
           "--example=example-ssl",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-ssl",
@@ -105,7 +105,7 @@
         "args": [
           "build",
           "--example=example-produce",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-produce",
@@ -124,7 +124,7 @@
           "test",
           "--no-run",
           "--example=example-produce",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-produce",
@@ -142,7 +142,7 @@
         "args": [
           "build",
           "--example=topic-metadata",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "topic-metadata",
@@ -161,7 +161,7 @@
           "test",
           "--no-run",
           "--example=topic-metadata",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "topic-metadata",
@@ -179,7 +179,7 @@
         "args": [
           "build",
           "--example=console-producer",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "console-producer",
@@ -198,7 +198,7 @@
           "test",
           "--no-run",
           "--example=console-producer",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "console-producer",
@@ -216,7 +216,7 @@
         "args": [
           "build",
           "--example=console-consumer",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "console-consumer",
@@ -235,7 +235,7 @@
           "test",
           "--no-run",
           "--example=console-consumer",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "console-consumer",
@@ -253,7 +253,7 @@
         "args": [
           "build",
           "--example=offset-monitor",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "offset-monitor",
@@ -272,7 +272,7 @@
           "test",
           "--no-run",
           "--example=offset-monitor",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "offset-monitor",
@@ -290,7 +290,7 @@
         "args": [
           "build",
           "--example=example-consume",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-consume",
@@ -309,10 +309,28 @@
           "test",
           "--no-run",
           "--example=example-consume",
-          "--package=kafka"
+          "--package=kafkang"
         ],
         "filter": {
           "name": "example-consume",
+          "kind": "example"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug example 'example-sasl-plain'",
+      "cargo": {
+        "args": [
+          "build",
+          "--example=example-sasl-plain",
+          "--package=kafkang"
+        ],
+        "filter": {
+          "name": "example-sasl-plain",
           "kind": "example"
         }
       },
@@ -328,7 +346,8 @@
           "test",
           "--no-run",
           "--test=test_kafka",
-          "--package=kafka"
+          "--features=integration_tests",
+          "--package=kafkang"
         ],
         "filter": {
           "name": "test_kafka",

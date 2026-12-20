@@ -1,5 +1,5 @@
 use crate::codecs::Writer;
-use crate::error::Result;
+use crate::error::{KafkaCode, Result};
 use crate::utils::TopicId;
 
 use super::zreader::Reader;
@@ -13,11 +13,6 @@ pub struct MetadataRequest<'a, T> {
 }
 
 impl<'a, T: AsRef<str>> MetadataRequest<'a, T> {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn new(topics: &'a [T]) -> MetadataRequest<'a, T> {
-        Self::new_with_auto_topic_creation(topics, !topics.is_empty())
-    }
-
     pub fn new_with_auto_topic_creation(
         topics: &'a [T],
         allow_auto_topic_creation: bool,
@@ -124,6 +119,10 @@ impl<T: AsRef<str>> Request for MetadataRequest<'_, T> {
             error,
         })
     }
+
+    fn is_unsupported_version(resp: &Self::Response) -> bool {
+        resp.error == KafkaCode::UnsupportedVersion.code()
+    }
 }
 
 // --------------------------------------------------------------------
@@ -184,28 +183,30 @@ mod tests {
     #[test]
     fn test_metadata_request_v12_and_v13_encoding() {
         let topics = vec!["topic-a".to_string()];
-        let req = MetadataRequest::new(&topics);
-        let frame = encode_request(&req, 13, 77, "client-a").unwrap();
+        for allow_auto in [true, false] {
+            let req = MetadataRequest::new_with_auto_topic_creation(&topics, allow_auto);
+            let frame = encode_request(&req, 13, 77, "client-a").unwrap();
 
-        let mut expected = Vec::new();
-        {
-            let mut w = Writer::new(&mut expected, true);
-            w.request_header(3, 13, 77, "client-a").unwrap();
-            w.array_len(1).unwrap();
-            w.uuid(TopicId::ZERO); // TopicId FIRST
-            w.nullable_string(Some("topic-a")).unwrap();
-            w.tags();
-            w.bool(true); // allow_auto_topic_creation
-            w.bool(false); // include_topic_authorized_operations
-            w.tags();
+            let mut expected = Vec::new();
+            {
+                let mut w = Writer::new(&mut expected, true);
+                w.request_header(3, 13, 77, "client-a").unwrap();
+                w.array_len(1).unwrap();
+                w.uuid(TopicId::ZERO); // TopicId FIRST
+                w.nullable_string(Some("topic-a")).unwrap();
+                w.tags();
+                w.bool(allow_auto); // allow_auto_topic_creation
+                w.bool(false); // include_topic_authorized_operations
+                w.tags();
+            }
+            assert_eq!(&frame[4..], expected.as_slice());
         }
-        assert_eq!(&frame[4..], expected.as_slice());
     }
 
     #[test]
     fn test_metadata_request_empty_topics_encodes_compact_null_array() {
         let topics: Vec<String> = vec![];
-        let req = MetadataRequest::new(&topics);
+        let req = MetadataRequest::new_with_auto_topic_creation(&topics, false);
         let frame = encode_request(&req, 13, 77, "client-a").unwrap();
         let buf = &frame[4..];
 
@@ -273,7 +274,7 @@ mod tests {
         };
 
         let topics: Vec<String> = vec![];
-        let r12 = MetadataRequest::new(&topics)
+        let r12 = MetadataRequest::new_with_auto_topic_creation(&topics, false)
             .decode(12, build(12, 0))
             .unwrap();
         assert_eq!(r12.correlation, 77);
@@ -286,7 +287,7 @@ mod tests {
         assert_eq!(r12.topics[0].partitions[0].leader_epoch, 5);
         assert_eq!(r12.error, 0);
 
-        let r13 = MetadataRequest::new(&topics)
+        let r13 = MetadataRequest::new_with_auto_topic_creation(&topics, false)
             .decode(13, build(13, KafkaCode::RebootstrapRequired.code()))
             .unwrap();
         assert_eq!(r13.error, KafkaCode::RebootstrapRequired.code());

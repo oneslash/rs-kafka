@@ -1,10 +1,11 @@
 //! A representation of fetched messages from Kafka.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::BuildHasherDefault;
+use std::ptr::{self, NonNull};
+use std::result;
 use std::sync::Arc;
-use std::{mem, result};
 
 use fnv::FnvHasher;
 
@@ -13,7 +14,7 @@ use crate::utils::{Header, TimestampType, TopicId};
 use crate::{Error, Result};
 
 use super::records::{
-    decode_uncompressed_record_set_with_next_offset, decompress_record_set_with_budget,
+    decode_uncompressed_record_set_with_next_offset, decompress_record_set,
     record_set_has_compressed_batches,
 };
 use super::zreader::Reader;
@@ -203,7 +204,7 @@ impl Request for FetchRequest<'_, '_> {
         Response::from_vec(
             version,
             frame,
-            Some(self),
+            self,
             self.validate_crc,
             self.max_decompressed_bytes,
         )
@@ -211,6 +212,63 @@ impl Request for FetchRequest<'_, '_> {
 }
 
 // ~ response related -------------------------------------------------
+
+/// Heap-allocated byte buffer backed by a raw pointer rather than `Vec<u8>` or
+/// `Box<[u8]>`, so moving the owning struct never asserts `Unique`/`noalias`
+/// access over the buffer and does not invalidate borrowed slices stored in
+/// earlier fields of the same struct.
+struct RawOwnedBytes {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: `RawOwnedBytes` uniquely owns its immutable heap allocation until
+// `Drop` and never mutates the underlying bytes after construction.
+unsafe impl Send for RawOwnedBytes {}
+unsafe impl Sync for RawOwnedBytes {}
+
+impl RawOwnedBytes {
+    fn from_vec(vec: Vec<u8>) -> Self {
+        let boxed: Box<[u8]> = vec.into_boxed_slice();
+        let len = boxed.len();
+        let raw_slice: *mut [u8] = Box::into_raw(boxed);
+        let ptr = NonNull::new(raw_slice.cast::<u8>()).expect("Box::into_raw is non-null");
+        Self { ptr, len }
+    }
+
+    /// Returns a shared slice over the owned bytes with an unconstrained
+    /// lifetime.
+    ///
+    /// # Safety
+    /// Any references derived from the returned slice must not outlive `self`
+    /// (for example, by storing them in fields declared before `self` so Rust
+    /// drops all borrows before `self` is dropped).
+    unsafe fn as_slice_unchecked<'a>(&self) -> &'a [u8] {
+        // SAFETY: `self.ptr` points to `self.len` initialized immutable bytes
+        // valid until `self` is dropped.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl fmt::Debug for RawOwnedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawOwnedBytes")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RawOwnedBytes {
+    fn drop(&mut self) {
+        let raw_slice = ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len);
+        // SAFETY: `raw_slice` was produced by `Box::into_raw` in `from_vec`,
+        // and all borrowing fields declared ahead of this field have been
+        // dropped before `Drop::drop` runs.
+        unsafe {
+            drop(Box::from_raw(raw_slice));
+        }
+    }
+}
 
 /// The result of a "fetch messages" request from a particular Kafka
 /// broker. Such a response can contain messages for multiple topic
@@ -224,14 +282,12 @@ pub struct Response {
     // exposed only through an accessor which binds the exposed
     // lifetime to the lifetime of the Response instance.
     //
-    // Declared BEFORE `raw_data` so references are dropped before the backing
+    // Declared BEFORE `_raw_data` so references are dropped before the backing
     // buffer is freed.
     topics: Vec<Topic<'static>>,
 
-    // used to "own" the data all other references of this struct
-    // point to.
-    #[allow(dead_code)]
-    raw_data: Vec<u8>,
+    // Owns the heap buffer backing all borrowed slices in `topics`.
+    _raw_data: RawOwnedBytes,
 }
 
 impl Response {
@@ -240,11 +296,16 @@ impl Response {
     fn from_vec(
         version: i16,
         response: Vec<u8>,
-        reqs: Option<&FetchRequest<'_, '_>>,
+        reqs: &FetchRequest<'_, '_>,
         validate_crc: bool,
         max_decompressed_bytes: usize,
     ) -> Result<Response> {
-        let slice: &'static [u8] = unsafe { mem::transmute::<&[u8], &'static [u8]>(&response[..]) };
+        let raw_data = RawOwnedBytes::from_vec(response);
+        // SAFETY: `topics` is stored before `_raw_data` in `Response` and only
+        // exposed with lifetime tied to `&self`, so all borrowed slices drop
+        // before `_raw_data` is freed (and `RawOwnedBytes` can be moved without
+        // invalidating shared slices).
+        let slice: &'static [u8] = unsafe { raw_data.as_slice_unchecked() };
         let mut r = Reader::new(slice, true);
         let correlation_id = r.response_header(true)?;
         // throttle_time_ms
@@ -261,7 +322,7 @@ impl Response {
         Ok(Response {
             correlation_id,
             topics,
-            raw_data: response,
+            _raw_data: raw_data,
         })
     }
 
@@ -296,19 +357,17 @@ impl<'a> Topic<'a> {
     fn read(
         version: i16,
         r: &mut Reader<'a>,
-        reqs: Option<&FetchRequest<'_, '_>>,
+        reqs: &FetchRequest<'_, '_>,
         validate_crc: bool,
         max_decompressed_bytes: usize,
     ) -> Result<Topic<'a>> {
         let (name, preqs) = if version >= 13 {
             let topic_id = r.uuid()?;
-            let (resolved_name, preqs) = reqs
-                .and_then(|reqs| reqs.get_by_id(topic_id))
-                .ok_or(Error::CodecError)?;
+            let (resolved_name, preqs) = reqs.get_by_id(topic_id).ok_or(Error::CodecError)?;
             (resolved_name.to_owned(), Some(preqs))
         } else {
             let name = r.string()?.to_owned();
-            let preqs = reqs.and_then(|reqs| reqs.get(&name));
+            let preqs = reqs.get(&name);
             (name, preqs)
         };
         let partitions =
@@ -395,13 +454,11 @@ impl<'a> Partition<'a> {
         // Enforce `max_decompressed_bytes` cumulatively across all batches
         // within this partition (not across unrelated partitions in the same
         // fetch response).
-        let mut remaining_decompressed_bytes = max_decompressed_bytes;
         let msgset = MessageSet::from_record_set_slice(
             record_set,
             proffs,
             validate_crc,
             max_decompressed_bytes,
-            &mut remaining_decompressed_bytes,
         )?;
 
         Ok(Partition {
@@ -467,12 +524,11 @@ impl<'a> Data<'a> {
 
 #[derive(Debug)]
 struct MessageSet<'a> {
-    // Declared BEFORE `raw_data` so borrowed message slices are dropped before
-    // any owned backing buffer is freed.
+    // Declared BEFORE `_raw_data` so borrowed message slices are dropped before
+    // any owned decompressed backing buffer is freed.
     messages: Vec<Message<'a>>,
     next_offset: i64,
-    #[allow(dead_code)]
-    raw_data: Cow<'a, [u8]>, // ~ this field is used to potentially "own" the underlying vector
+    _raw_data: Option<RawOwnedBytes>,
 }
 
 /// A fetched message from a remote Kafka broker for a particular
@@ -510,19 +566,17 @@ impl<'a> MessageSet<'a> {
         req_offset: i64,
         validate_crc: bool,
         max_decompressed_bytes: usize,
-        remaining_decompressed_bytes: &mut usize,
     ) -> Result<MessageSet<'a>> {
-        let (raw_data_cow, records) = if record_set_has_compressed_batches(raw_data)? {
-            let data = decompress_record_set_with_budget(
-                raw_data,
-                validate_crc,
-                max_decompressed_bytes,
-                remaining_decompressed_bytes,
-            )?;
-            let slice: &'a [u8] = unsafe { mem::transmute::<&[u8], &'a [u8]>(&data[..]) };
-            (Cow::Owned(data), slice)
+        let (owned_buf, records) = if record_set_has_compressed_batches(raw_data)? {
+            let data = decompress_record_set(raw_data, validate_crc, max_decompressed_bytes)?;
+            let owned = RawOwnedBytes::from_vec(data);
+            // SAFETY: `messages` is stored before `_raw_data` in `MessageSet`,
+            // so all borrowed slices drop before `_raw_data` is freed (and
+            // moving `RawOwnedBytes` does not invalidate shared slices).
+            let slice: &'a [u8] = unsafe { owned.as_slice_unchecked() };
+            (Some(owned), slice)
         } else {
-            (Cow::Borrowed(raw_data), raw_data)
+            (None, raw_data)
         };
 
         let decoded = decode_uncompressed_record_set_with_next_offset(
@@ -534,7 +588,7 @@ impl<'a> MessageSet<'a> {
         Ok(MessageSet {
             messages: decoded.messages,
             next_offset: decoded.next_offset,
-            raw_data: raw_data_cow,
+            _raw_data: owned_buf,
         })
     }
 }
@@ -786,21 +840,14 @@ mod tests {
         let batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::GZIP).unwrap();
 
-        let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
-        let msg_set = MessageSet::from_record_set_slice(
-            &batch,
-            0,
-            true,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-            &mut remaining,
-        )
-        .unwrap();
+        let msg_set =
+            MessageSet::from_record_set_slice(&batch, 0, true, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                .unwrap();
         assert_eq!(msg_set.messages.len(), 1);
         assert_eq!(msg_set.messages[0].value, Some(b"hello".as_slice()));
 
-        let mut remaining = 1;
         assert!(matches!(
-            MessageSet::from_record_set_slice(&batch, 0, true, 1, &mut remaining),
+            MessageSet::from_record_set_slice(&batch, 0, true, 1),
             Err(Error::DecompressionLimitExceeded { limit: 1 })
         ));
     }
@@ -811,21 +858,14 @@ mod tests {
         let batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::SNAPPY).unwrap();
 
-        let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
-        let msg_set = MessageSet::from_record_set_slice(
-            &batch,
-            0,
-            true,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-            &mut remaining,
-        )
-        .unwrap();
+        let msg_set =
+            MessageSet::from_record_set_slice(&batch, 0, true, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                .unwrap();
         assert_eq!(msg_set.messages.len(), 1);
         assert_eq!(msg_set.messages[0].value, Some(b"hello".as_slice()));
 
-        let mut remaining = 1;
         assert!(matches!(
-            MessageSet::from_record_set_slice(&batch, 0, true, 1, &mut remaining),
+            MessageSet::from_record_set_slice(&batch, 0, true, 1),
             Err(Error::DecompressionLimitExceeded { limit: 1 })
         ));
     }
@@ -836,21 +876,14 @@ mod tests {
         let batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::LZ4).unwrap();
 
-        let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
-        let msg_set = MessageSet::from_record_set_slice(
-            &batch,
-            0,
-            true,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-            &mut remaining,
-        )
-        .unwrap();
+        let msg_set =
+            MessageSet::from_record_set_slice(&batch, 0, true, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                .unwrap();
         assert_eq!(msg_set.messages.len(), 1);
         assert_eq!(msg_set.messages[0].value, Some(b"hello".as_slice()));
 
-        let mut remaining = 1;
         assert!(matches!(
-            MessageSet::from_record_set_slice(&batch, 0, true, 1, &mut remaining),
+            MessageSet::from_record_set_slice(&batch, 0, true, 1),
             Err(Error::DecompressionLimitExceeded { limit: 1 })
         ));
     }
@@ -861,21 +894,14 @@ mod tests {
         let batch =
             encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::ZSTD).unwrap();
 
-        let mut remaining = DEFAULT_MAX_DECOMPRESSED_BYTES;
-        let msg_set = MessageSet::from_record_set_slice(
-            &batch,
-            0,
-            true,
-            DEFAULT_MAX_DECOMPRESSED_BYTES,
-            &mut remaining,
-        )
-        .unwrap();
+        let msg_set =
+            MessageSet::from_record_set_slice(&batch, 0, true, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                .unwrap();
         assert_eq!(msg_set.messages.len(), 1);
         assert_eq!(msg_set.messages[0].value, Some(b"hello".as_slice()));
 
-        let mut remaining = 1;
         assert!(matches!(
-            MessageSet::from_record_set_slice(&batch, 0, true, 1, &mut remaining),
+            MessageSet::from_record_set_slice(&batch, 0, true, 1),
             Err(Error::DecompressionLimitExceeded { limit: 1 })
         ));
     }
@@ -1010,5 +1036,11 @@ mod tests {
         // each) even though the sum across both partitions (~220 bytes) exceeds 150.
         let parsed = req.decode(12, response).unwrap();
         assert_eq!(into_messages(&parsed).len(), 2);
+    }
+
+    #[test]
+    fn fetch_response_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::Response>();
     }
 }

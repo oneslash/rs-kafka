@@ -131,14 +131,6 @@ pub struct ApiVersionRange {
     pub max_version: i16,
 }
 
-impl ApiVersionRange {
-    #[allow(dead_code, clippy::trivially_copy_pass_by_ref)]
-    #[must_use]
-    pub fn contains(&self, version: i16) -> bool {
-        version >= self.min_version && version <= self.max_version
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct BrokerApiVersions {
     ranges: HashMap<i16, ApiVersionRange>,

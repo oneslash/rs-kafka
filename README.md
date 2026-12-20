@@ -148,13 +148,13 @@ Mid-level client providing direct control over:
 
 ### Examples
 
-Standalone, compilable example programs are provided in the [`examples/`](examples/) directory (`example-produce`, `example-consume`, `example-fetch`, `console-producer`, `console-consumer`).
+Standalone, compilable example programs are provided in the [`examples/`](examples/) directory (`example-produce`, `example-consume`, `example-fetch`, `example-ssl`, `example-sasl-plain`, `console-producer`, `console-consumer`, `offset-monitor`, `topic-metadata`).
 
 ## Testing & Contributing
 
 Issues and pull requests are welcome at https://github.com/oneslash/rs-kafka.
 
-To run the local integration test suite against containerized Apache Kafka releases, see [`tests/run-all-tests`](tests/run-all-tests) (requires Docker and `docker compose`).
+To run the local integration test suite against containerized Apache Kafka releases, see [`tests/run-all-tests`](tests/run-all-tests) (requires Docker, `docker compose`, `openssl`, and Java `keytool`).
 
 ## Alternative / Related Projects
 

@@ -1,4 +1,4 @@
-use std::io::{Cursor, ErrorKind, Read, Write};
+use std::io::{Cursor, ErrorKind, Write};
 
 use lz4_flex::frame::{BlockMode, BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
 
@@ -144,13 +144,6 @@ fn validate_single_lz4_frame(src: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn uncompress<T: Read>(mut src: T) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    src.read_to_end(&mut buf)?;
-    uncompress_limited(&buf, usize::MAX)
-}
-
 pub(crate) fn uncompress_limited(src: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
     validate_single_lz4_frame(src)?;
     let mut decoder = FrameDecoder::new(Cursor::new(src));
@@ -166,11 +159,11 @@ pub(crate) fn uncompress_limited(src: &[u8], max_output_size: usize) -> Result<V
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Write};
+    use std::io::Write;
 
     use lz4_flex::frame::{BlockMode, BlockSize, FrameEncoder, FrameInfo};
 
-    use super::{compress, uncompress, uncompress_limited};
+    use super::{compress, uncompress_limited};
     use crate::error::Error;
 
     #[test]
@@ -185,16 +178,19 @@ mod tests {
         assert_eq!(compressed[4], 0x60);
         assert_eq!(compressed[5], 0x40);
 
-        let decompressed = uncompress(Cursor::new(&compressed)).unwrap();
+        let decompressed = uncompress_limited(&compressed, payload.len()).unwrap();
         assert_eq!(decompressed, payload);
 
         // Empty payload and multi-block payload (> 64 KiB) also roundtrip cleanly.
         let empty = compress(b"").unwrap();
-        assert_eq!(uncompress(Cursor::new(&empty)).unwrap(), b"");
+        assert_eq!(uncompress_limited(&empty, 0).unwrap(), b"");
 
         let large: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
         let compressed_large = compress(&large).unwrap();
-        assert_eq!(uncompress(Cursor::new(&compressed_large)).unwrap(), large);
+        assert_eq!(
+            uncompress_limited(&compressed_large, large.len()).unwrap(),
+            large
+        );
     }
 
     #[test]
@@ -222,7 +218,7 @@ mod tests {
     fn test_uncompress_invalid_data() {
         let invalid = b"not an lz4 frame";
         assert!(matches!(
-            uncompress(Cursor::new(invalid)),
+            uncompress_limited(invalid, 1024),
             Err(Error::Io(_))
         ));
     }

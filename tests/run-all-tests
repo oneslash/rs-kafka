@@ -3,7 +3,7 @@
 # Usage: ./run-all-tests <Kafka versions separated by ':'>...
 #
 # This script will automatically set up the Docker environment for Kafka, and then
-# run all cargo tests, including integration tests, for each Kafka version specified.
+# run the integration test suite for each Kafka version specified.
 # For example, running:
 #
 # ./run-all-tests 4.3.2:4.4.0
@@ -12,39 +12,60 @@
 # should correspond to a Docker tag of the `apache/kafka` image, so any valid
 # tag will do.
 #
+# Prerequisites: Docker, `docker compose`, `openssl`, and Java `keytool`.
 # If there are no versions specified, it runs the tests on a default matrix.
 
-set -e 
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+DOCKER_STARTED=0
 
 stop_docker() {
-  docker compose down -v
+  (
+    cd "${SCRIPT_DIR}"
+    docker compose down -v
+  )
 }
 
-start_docker() {
-  docker compose pull kafka
-  docker compose up -d kafka
-
-  KAFKA_BIN="$(docker compose exec -T kafka sh -lc 'if [ -x /opt/kafka/bin/kafka-topics.sh ]; then echo /opt/kafka/bin; elif [ -x /kafka/bin/kafka-topics.sh ]; then echo /kafka/bin; else echo ""; fi')"
-  if [[ -z "${KAFKA_BIN}" ]]; then
-    echo >&2 "Could not find kafka scripts in container (expected /opt/kafka/bin or /kafka/bin)"
-    exit 1
+cleanup() {
+  if [[ "${DOCKER_STARTED}" -eq 1 ]]; then
+    DOCKER_STARTED=0
+    stop_docker || true
   fi
+}
 
-  # wait for Kafka to be ready
-  ./do_until_success "docker compose exec -T kafka ${KAFKA_BIN}/kafka-broker-api-versions.sh --bootstrap-server kafka:19092 >/dev/null 2>&1"
+trap cleanup EXIT
 
-  # create test topics (idempotent)
-  docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test --partitions 2 --replication-factor 1
-  docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test2 --partitions 2 --replication-factor 1
-  docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test-logappend --partitions 1 --replication-factor 1 --config message.timestamp.type=LogAppendTime
-  docker compose exec -T kafka ${KAFKA_BIN}/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test-bytime --partitions 1 --replication-factor 1
+start_docker() {
+  (
+    cd "${SCRIPT_DIR}"
+    if ! docker image inspect "apache/kafka:${KAFKA_VER}" >/dev/null 2>&1; then
+      docker compose pull kafka
+    fi
+    docker compose up -d kafka
+
+    KAFKA_BIN="$(docker compose exec -T kafka sh -lc 'if [ -x /opt/kafka/bin/kafka-topics.sh ]; then echo /opt/kafka/bin; elif [ -x /kafka/bin/kafka-topics.sh ]; then echo /kafka/bin; else echo ""; fi')"
+    if [[ -z "${KAFKA_BIN}" ]]; then
+      echo >&2 "Could not find kafka scripts in container (expected /opt/kafka/bin or /kafka/bin)"
+      exit 1
+    fi
+
+    # wait for Kafka to be ready
+    ./do_until_success "docker compose exec -T kafka ${KAFKA_BIN}/kafka-broker-api-versions.sh --bootstrap-server kafka:19092 >/dev/null 2>&1"
+
+    # create test topics (idempotent)
+    docker compose exec -T kafka "${KAFKA_BIN}/kafka-topics.sh" --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test --partitions 2 --replication-factor 1
+    docker compose exec -T kafka "${KAFKA_BIN}/kafka-topics.sh" --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test2 --partitions 2 --replication-factor 1
+    docker compose exec -T kafka "${KAFKA_BIN}/kafka-topics.sh" --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test-logappend --partitions 1 --replication-factor 1 --config message.timestamp.type=LogAppendTime
+    docker compose exec -T kafka "${KAFKA_BIN}/kafka-topics.sh" --bootstrap-server kafka:19092 --create --if-not-exists --topic kafka-rust-test-bytime --partitions 1 --replication-factor 1
+  )
 }
 
 setup() {
-  # use a subshell so the working directory changes back after it exits
+  stop_docker # just in case something went wrong with a previous shutdown
+
   (
-    cd "$(dirname $0)"
-    stop_docker # just in case something went wrong with a previous shutdown
+    cd "${SCRIPT_DIR}"
 
     # Generate binary TLS artifacts from the PEM fixtures (keystore/truststore).
     TLS_DIR="./fixtures/tls"
@@ -72,16 +93,17 @@ setup() {
       -storepass "${KAFKA_SSL_STORE_PASSWORD}" \
       -noprompt
 
-    start_docker
+    # Ensure non-root `appuser` inside the `apache/kafka` container on Linux can read the stores.
+    chmod 0644 "${TLS_GEN_DIR}/server.keystore.p12" "${TLS_GEN_DIR}/server.truststore.p12"
   )
+
+  DOCKER_STARTED=1
+  start_docker
 }
 
 teardown() {
-  # use a subshell so the working directory changes back after it exits
-  (
-    cd "$(dirname $0)"
-    stop_docker
-  )
+  DOCKER_STARTED=0
+  stop_docker
 }
 
 ### START TEST ###
@@ -93,74 +115,61 @@ DEFAULT_COMPRESSIONS='NONE'
 DEFAULT_SECURES=':tls:mtls:sasl_plaintext'
 DEFAULT_TLS_BACKENDS='rustls:openssl'
 
-vers=$@
-
-if [[ -z "${vers}" ]]; then
-  vers=$DEFAULT_VERS
+if [[ $# -eq 0 ]]; then
+  vers_str="${DEFAULT_VERS}"
+else
+  # Support both `4.3.2:4.4.0` and space-separated `4.3.2 4.4.0`.
+  vers_str="$(printf '%s:' "$@")"
+  vers_str="${vers_str%:}"
 fi
 
 # we want to tell the difference between explicitly set to empty vs
 # unset, so we do the +x expansion. See
 # https://stackoverflow.com/questions/3601515/how-to-check-if-a-variable-is-set-in-bash
 if [[ -z "${COMPRESSIONS+x}" ]]; then
-  COMPRESSIONS=$DEFAULT_COMPRESSIONS
+  COMPRESSIONS="${DEFAULT_COMPRESSIONS}"
 fi
 
 # if completely unset, set defaults
 if [[ -z "${SECURES+x}" ]]; then
-  SECURES=$DEFAULT_SECURES
-
-# if it is explicitly set to empty, set it to just : so the for loop will
-# yield once with the empty string
-elif [[ -z "${SECURES}" ]]; then
-  SECURES=':'
+  SECURES="${DEFAULT_SECURES}"
 fi
 
 if [[ -z "${TLS_BACKENDS+x}" ]]; then
-  TLS_BACKENDS=$DEFAULT_TLS_BACKENDS
+  TLS_BACKENDS="${DEFAULT_TLS_BACKENDS}"
 elif [[ -z "${TLS_BACKENDS}" ]]; then
   echo >&2 "TLS_BACKENDS must not be empty"
   exit 1
 fi
 
-IFS=':'
-for ver in $vers; do
-  for compression in $COMPRESSIONS; do
-    for secure in $SECURES; do
-      export KAFKA_VER=$ver
-      export KAFKA_CLIENT_COMPRESSION=$compression
-      export KAFKA_CLIENT_SECURE=$secure
-      if [[ "${secure}" == "mtls" ]]; then
-        export KAFKA_SSL_CLIENT_AUTH="required"
-      else
-        export KAFKA_SSL_CLIENT_AUTH="none"
-      fi
+IFS=':' read -r -a VER_LIST <<< "${vers_str}"
+IFS=':' read -r -a COMPRESSION_LIST <<< "${COMPRESSIONS}"
+IFS=':' read -r -a TLS_BACKEND_LIST <<< "${TLS_BACKENDS}"
+# Append a sentinel element so leading/trailing empty fields (e.g. `""`, `:tls`, `tls:`) are preserved.
+IFS=':' read -r -a SECURE_LIST <<< "${SECURES}:__END__"
+unset 'SECURE_LIST[${#SECURE_LIST[@]}-1]'
 
-      echo -n "Running tests with KAFKA_VER=$KAFKA_VER, "
-      echo -n "KAFKA_CLIENT_COMPRESSION=$compression, "
-      echo "KAFKA_CLIENT_SECURE=$secure"
+for ver in "${VER_LIST[@]}"; do
+  export KAFKA_VER="${ver}"
+  setup
 
-      setup || {
-        teardown
-        exit 1
-      }
+  for compression in "${COMPRESSION_LIST[@]}"; do
+    for secure in "${SECURE_LIST[@]}"; do
+      export KAFKA_CLIENT_COMPRESSION="${compression}"
+      export KAFKA_CLIENT_SECURE="${secure}"
+
+      echo "Running tests with KAFKA_VER=${KAFKA_VER}, KAFKA_CLIENT_COMPRESSION=${compression}, KAFKA_CLIENT_SECURE=${secure}"
 
       if [[ "${secure}" == "tls" || "${secure}" == "mtls" ]]; then
-        for tls_backend in $TLS_BACKENDS; do
-          echo "Running TLS tests with KAFKA_CLIENT_TLS_BACKEND=$tls_backend"
-          KAFKA_CLIENT_TLS_BACKEND="$tls_backend" cargo test --all-features || {
-            teardown
-            exit 1
-          }
+        for tls_backend in "${TLS_BACKEND_LIST[@]}"; do
+          echo "Running TLS tests with KAFKA_CLIENT_TLS_BACKEND=${tls_backend}"
+          KAFKA_CLIENT_TLS_BACKEND="${tls_backend}" cargo test --test test_kafka --all-features -- --test-threads=1
         done
       else
-        cargo test --all-features || {
-          teardown
-          exit 1
-        }
+        cargo test --test test_kafka --all-features -- --test-threads=1
       fi
-
-      teardown
     done
   done
+
+  teardown
 done

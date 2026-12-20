@@ -4,15 +4,11 @@ fn main() {
 
 #[cfg(any(feature = "rustls", feature = "openssl"))]
 mod example {
-    use kafkang;
-    use tracing::info;
-
     use std::env;
     use std::process;
 
-    use self::kafkang::client::{
-        FetchOffset, KafkaClient, SecurityConfig, TlsBackend, TlsConnector,
-    };
+    use kafkang::client::{FetchOffset, KafkaClient, SecurityConfig, TlsBackend, TlsConnector};
+    use tracing::info;
 
     pub fn main() {
         tracing_subscriber::fmt::init();
@@ -27,19 +23,44 @@ mod example {
         };
 
         let mut builder = TlsConnector::builder().with_backend(cfg.tls_backend);
-        if let (Some(ccert), Some(ckey)) = (cfg.client_cert, cfg.client_key) {
-            info!("loading cert-file={}, key-file={}", ccert, ckey);
+        match (cfg.client_cert, cfg.client_key) {
+            (Some(ccert), Some(ckey)) => {
+                info!("loading cert-file={}, key-file={}", ccert, ckey);
 
-            builder = builder.with_client_auth_pem_files(ccert, ckey).unwrap();
+                builder = match builder.with_client_auth_pem_files(&ccert, &ckey) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("Failed to load client auth PEM ({ccert}, {ckey}): {e}");
+                        process::exit(1);
+                    }
+                };
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                eprintln!("Both --client-cert and --client-key must be provided together.");
+                process::exit(1);
+            }
+            (None, None) => {}
         }
 
         if let Some(ca_cert) = cfg.ca_cert {
             info!("loading ca-file={}", ca_cert);
 
-            builder = builder.add_ca_certs_pem_file(ca_cert).unwrap();
+            builder = match builder.add_ca_certs_pem_file(&ca_cert) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Failed to load CA cert PEM ({ca_cert}): {e}");
+                    process::exit(1);
+                }
+            };
         }
 
-        let connector = builder.build().unwrap();
+        let connector = match builder.build() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Failed to build TLS connector: {e}");
+                process::exit(1);
+            }
+        };
         info!("using TLS backend={:?}", connector.backend());
 
         // ~ instantiate KafkaClient with the configured TLS setup
@@ -147,7 +168,7 @@ mod example {
                         .filter(|s| !s.is_empty())
                         .collect()
                 })
-                .unwrap_or_else(|| vec!["localhost:9092".into()]);
+                .unwrap_or_else(|| vec!["localhost:9094".into()]);
             if brokers.is_empty() {
                 return Err("Invalid --brokers specified!".to_owned());
             }

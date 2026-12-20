@@ -395,4 +395,52 @@ mod flexible_codec_tests {
         let mut r = Reader::new(&bogus, true);
         assert!(matches!(r.array(Reader::i32), Err(Error::UnexpectedEOF)));
     }
+
+    #[test]
+    fn classic_reader_utf8_oom_and_malformed_tags() {
+        // Classic (non-flexible) string & array decoding + negative length errors.
+        let mut buf = Vec::new();
+        {
+            let mut w = Writer::new(&mut buf, false);
+            w.i32(99); // ResponseHeader v0
+            w.string("PLAIN").unwrap();
+            w.array(&["PLAIN"], |w, &s| w.string(s)).unwrap();
+        }
+        let mut r = Reader::new(&buf, false);
+        assert_eq!(r.response_header(false).unwrap(), 99);
+        assert_eq!(r.string().unwrap(), "PLAIN");
+        assert_eq!(
+            r.array(|r| Ok(r.string()?.to_owned())).unwrap(),
+            vec!["PLAIN"]
+        );
+        assert!(r.is_empty());
+
+        // Classic negative string length -> CodecError.
+        let neg_str = (-1i16).to_be_bytes();
+        assert!(matches!(
+            Reader::new(&neg_str, false).string(),
+            Err(Error::CodecError)
+        ));
+
+        // Classic huge array length on empty buffer -> UnexpectedEOF without OOM.
+        let huge_arr = i32::MAX.to_be_bytes();
+        assert!(matches!(
+            Reader::new(&huge_arr, false).array(Reader::i32),
+            Err(Error::UnexpectedEOF)
+        ));
+
+        // Invalid UTF-8 in compact string -> StringDecodeError.
+        let bad_utf8 = [0x03u8, 0xff, 0xfe]; // compact len 2 + invalid bytes
+        assert!(matches!(
+            Reader::new(&bad_utf8, true).string(),
+            Err(Error::StringDecodeError)
+        ));
+
+        // Malformed / truncated TAG_BUFFER -> UnexpectedEOF.
+        let trunc_tag_body = [0x01u8, 0x00, 0x05, 0xaa, 0xbb]; // 1 tag, len 5, only 2 bytes
+        assert!(matches!(
+            Reader::new(&trunc_tag_body, true).skip_tags(),
+            Err(Error::UnexpectedEOF)
+        ));
+    }
 }

@@ -149,13 +149,13 @@ impl Builder {
 
     /// Configures how `Consumer::poll` handles `KafkaCode::OffsetOutOfRange`
     /// errors at runtime (for example after log retention passes the current
-    /// fetch offset).
+    /// fetch offset) as well as topic delete-and-recreate (`KafkaCode::UnknownTopicId`).
     ///
-    /// - `Some(offset)` resets the out-of-range partition to `offset` (clearing
-    ///   its cached consumed offset so subsequent commits move to the new
+    /// - `Some(offset)` resets the affected partition(s) to `offset` (clearing
+    ///   their cached consumed offsets so subsequent commits move to the new
     ///   position) and retries once.
-    /// - `None` disables automatic reset and returns `OffsetOutOfRange` to the
-    ///   caller.
+    /// - `None` disables automatic reset and returns `OffsetOutOfRange` (or
+    ///   `UnknownTopicId` until [`Consumer::seek`] is called) to the caller.
     ///
     /// When not explicitly configured, defaults to `Some(fallback_offset)` for
     /// `FetchOffset::Earliest` and `FetchOffset::Latest`, and `None` for

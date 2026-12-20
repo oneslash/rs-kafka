@@ -12,24 +12,19 @@ use tracing::debug;
 
 // pub re-export
 pub use crate::compression::Compression;
-use crate::utils::TimestampedPartitionOffset;
-pub use crate::utils::{Header, PartitionOffset, TimestampType, TopicId};
+pub use crate::utils::{
+    Header, PartitionOffset, TimestampType, TimestampedPartitionOffset, TopicId,
+};
 
 #[cfg(feature = "producer_timestamp")]
 #[allow(deprecated)]
 pub use crate::protocol::produce::ProducerTimestamp;
-
-#[cfg(not(feature = "producer_timestamp"))]
-#[allow(deprecated)]
-use crate::protocol::produce::ProducerTimestamp;
 
 #[cfg(any(feature = "rustls", feature = "openssl"))]
 pub use self::tls::{SecurityConfig, TlsBackend, TlsConnector, TlsConnectorBuilder};
 
 use crate::error::{Error, KafkaCode, Result};
 use crate::protocol;
-
-use crate::client_internals::KafkaClientInternals;
 
 pub mod metadata;
 mod network;
@@ -50,14 +45,7 @@ pub mod fetch {
     pub use crate::utils::{Header, TimestampType};
 }
 
-const DEFAULT_CONNECTION_RW_TIMEOUT_SECS: u64 = 120;
-
-fn default_conn_rw_timeout() -> Option<Duration> {
-    match DEFAULT_CONNECTION_RW_TIMEOUT_SECS {
-        0 => None,
-        n => Some(Duration::from_secs(n)),
-    }
-}
+const DEFAULT_CONNECTION_RW_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The default value for `KafkaClient::set_compression(..)`
 pub const DEFAULT_COMPRESSION: Compression = Compression::NONE;
@@ -90,10 +78,6 @@ pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 120_000 / DEFAULT_RETRY_BACKOFF_TIME
 
 /// The default value for `KafkaClient::set_connection_idle_timeout(..)`
 pub const DEFAULT_CONNECTION_IDLE_TIMEOUT_MILLIS: u64 = 540_000;
-
-/// The default value for `KafkaClient::set_producer_timestamp(..)`
-#[allow(deprecated)]
-pub(crate) const DEFAULT_PRODUCER_TIMESTAMP: Option<ProducerTimestamp> = None;
 
 /// Client struct keeping track of brokers and topic metadata.
 ///
@@ -133,8 +117,8 @@ struct ClientConfig {
     // ~ the number of repeated retry attempts; prevents endless
     // repetition of a retry attempt
     retry_max_attempts: u32,
-    // ~ producer's message timestamp option CreateTime/LogAppendTime
-    #[allow(unused)]
+    // ~ legacy producer timestamp option (kept only for deprecated getter/setter compatibility)
+    #[cfg(feature = "producer_timestamp")]
     #[allow(deprecated)]
     producer_timestamp: Option<ProducerTimestamp>,
 }
@@ -430,11 +414,12 @@ impl KafkaClient {
                 offset_storage: DEFAULT_GROUP_OFFSET_STORAGE,
                 retry_backoff_time: Duration::from_millis(DEFAULT_RETRY_BACKOFF_TIME_MILLIS),
                 retry_max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
-                producer_timestamp: DEFAULT_PRODUCER_TIMESTAMP,
+                #[cfg(feature = "producer_timestamp")]
+                producer_timestamp: None,
             },
             conn_pool: network::Connections::new(
                 String::new(),
-                default_conn_rw_timeout(),
+                Some(DEFAULT_CONNECTION_RW_TIMEOUT),
                 Duration::from_millis(DEFAULT_CONNECTION_IDLE_TIMEOUT_MILLIS),
             ),
             state: state::ClientState::new(),
@@ -471,8 +456,8 @@ impl KafkaClient {
     /// ```
     /// See also `SecurityConfig#with_hostname_verification` to disable hostname verification.
     ///
-    /// See also `KafkaClient::load_metadatata_all` and
-    /// `KafkaClient::load_metadata` methods, the creates
+    /// See also `KafkaClient::load_metadata_all` and
+    /// `KafkaClient::load_metadata` methods, and
     /// [Kafka's documentation](https://kafka.apache.org/documentation.html#security_ssl).
     #[cfg(any(feature = "rustls", feature = "openssl"))]
     #[must_use]
@@ -493,11 +478,12 @@ impl KafkaClient {
                 offset_storage: DEFAULT_GROUP_OFFSET_STORAGE,
                 retry_backoff_time: Duration::from_millis(DEFAULT_RETRY_BACKOFF_TIME_MILLIS),
                 retry_max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
-                producer_timestamp: DEFAULT_PRODUCER_TIMESTAMP,
+                #[cfg(feature = "producer_timestamp")]
+                producer_timestamp: None,
             },
             conn_pool: network::Connections::new_with_security(
                 String::new(),
-                default_conn_rw_timeout(),
+                Some(DEFAULT_CONNECTION_RW_TIMEOUT),
                 Duration::from_millis(DEFAULT_CONNECTION_IDLE_TIMEOUT_MILLIS),
                 Some(security),
             ),
@@ -864,8 +850,9 @@ impl KafkaClient {
     #[inline]
     pub fn load_metadata_all(&mut self) -> Result<()> {
         let resp = self.fetch_metadata_with_auto_create::<&str>(&[], false)?;
-        self.reset_metadata();
-        self.state.update_metadata(resp)?;
+        let mut next = state::ClientState::new();
+        next.update_metadata(resp)?;
+        self.state = next;
         Ok(())
     }
 
@@ -1439,8 +1426,8 @@ impl KafkaClient {
     }
 }
 
-impl KafkaClientInternals for KafkaClient {
-    fn internal_produce_messages<'a, 'b, I, J>(
+impl KafkaClient {
+    pub(crate) fn internal_produce_messages<'a, 'b, I, J>(
         &mut self,
         required_acks: i16,
         ack_timeout: i32,
@@ -1469,8 +1456,6 @@ impl KafkaClientInternals for KafkaClient {
                             required_acks,
                             ack_timeout,
                             config.compression,
-                            #[cfg(feature = "producer_timestamp")]
-                            config.producer_timestamp,
                         )
                     })
                     .add(state.topic_id(msg.topic), msg),
@@ -2396,5 +2381,81 @@ mod tests {
 
         assert_eq!(produce_count_b1.load(Ordering::SeqCst), 0);
         assert_eq!(produce_count_b2.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn load_metadata_all_preserves_existing_state_on_v13_error() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        use crate::codecs::Writer;
+        use crate::test_support::{
+            encode_api_versions_v4, encode_single_partition_metadata_v13_with_id, read_frame,
+            write_frame,
+        };
+        use crate::utils::TopicId;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = i32::from(addr.port());
+        let tid = TopicId::from_bytes([0x42; 16]);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut md_calls = 0usize;
+            while let Some(req) = read_frame(&mut stream) {
+                let corr = req.correlation_id;
+                let resp = match req.api_key {
+                    18 => encode_api_versions_v4(corr),
+                    3 => {
+                        md_calls += 1;
+                        if md_calls == 1 {
+                            encode_single_partition_metadata_v13_with_id(corr, port, "t1", tid, 1)
+                        } else {
+                            let mut buf = Vec::new();
+                            let mut w = Writer::new(&mut buf, true);
+                            w.i32(corr);
+                            w.tags();
+                            w.i32(0); // throttle_time_ms
+                            w.array_len(0).unwrap(); // brokers
+                            w.nullable_string(None).unwrap(); // cluster_id
+                            w.i32(-1); // controller_id
+                            w.array_len(0).unwrap(); // topics
+                            w.i16(KafkaCode::RebootstrapRequired.code());
+                            w.tags();
+                            buf
+                        }
+                    }
+                    _ => panic!("unexpected Kafka request"),
+                };
+                write_frame(&mut stream, &resp);
+            }
+        });
+
+        let mut client = KafkaClient::new(vec![addr.to_string()]);
+        client.load_metadata_all().unwrap();
+        assert_eq!(client.topics().id("t1"), Some(tid));
+
+        let err = client.load_metadata_all().unwrap_err();
+        assert!(matches!(err, Error::Kafka(KafkaCode::RebootstrapRequired)));
+        // Cached cluster metadata must survive a failed `load_metadata_all()`.
+        assert_eq!(client.topics().id("t1"), Some(tid));
+        assert!(client.topics().contains("t1"));
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "producer_timestamp")]
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_producer_timestamp_setter_and_getter_roundtrip() {
+        let mut client = KafkaClient::new(vec!["127.0.0.1:9092".to_owned()]);
+        assert!(client.producer_timestamp().is_none());
+        client.set_producer_timestamp(Some(super::ProducerTimestamp::LogAppendTime));
+        assert!(matches!(
+            client.producer_timestamp(),
+            Some(super::ProducerTimestamp::LogAppendTime)
+        ));
     }
 }

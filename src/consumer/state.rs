@@ -74,14 +74,15 @@ impl fmt::Debug for State {
         write!(
             f,
             "State {{ assignments: {:?}, fetch_offsets: {:?}, retry_partitions: {:?}, \
-                consumed_offsets: {:?} }}",
+                consumed_offsets: {:?}, known_topic_ids: {:?} }}",
             self.assignments,
             self.fetch_offsets_debug(),
             TopicPartitionsDebug {
                 state: self,
                 tps: &self.retry_partitions,
             },
-            self.consumed_offsets_debug()
+            self.consumed_offsets_debug(),
+            self.known_topic_ids,
         )
     }
 }
@@ -102,11 +103,17 @@ impl State {
                 subs
             };
             let n = subscriptions.iter().map(|s| s.partitions.len()).sum();
-            let consumed =
+            let mut consumed =
                 load_consumed_offsets(client, &config.group, &assignments, &subscriptions, n)?;
 
-            let fetch_next =
-                load_fetch_states(client, config, &assignments, &subscriptions, &consumed, n)?;
+            let fetch_next = load_fetch_states(
+                client,
+                config,
+                &assignments,
+                &subscriptions,
+                &mut consumed,
+                n,
+            )?;
             (consumed, fetch_next)
         };
         let mut known_topic_ids = HashMap::new();
@@ -285,7 +292,7 @@ fn load_consumed_offsets(
     Ok(offs)
 }
 
-pub(crate) fn load_partition_offsets(
+pub(super) fn load_partition_offsets(
     client: &mut KafkaClient,
     topics: &[&str],
     offset: FetchOffset,
@@ -353,7 +360,7 @@ fn load_fetch_states(
     config: &Config,
     assignments: &Assignments,
     subscriptions: &[Subscription<'_>],
-    consumed_offsets: &HashMap<TopicPartition, ConsumedOffset, PartitionHasher>,
+    consumed_offsets: &mut HashMap<TopicPartition, ConsumedOffset, PartitionHasher>,
     result_capacity: usize,
 ) -> Result<HashMap<TopicPartition, FetchState, PartitionHasher>> {
     let mut fetch_offsets =
@@ -446,24 +453,24 @@ fn load_fetch_states(
                     partition: p,
                 };
                 let co = consumed_offsets.get(&tp).map(|c| c.offset);
-                let by_time_offset = if committed_next_offset_in_range(co, e_off, l_off).is_none()
-                    && matches!(config.fallback_offset, FetchOffset::ByTime(_))
-                {
-                    if by_time_cache.is_none() {
-                        by_time_cache = Some(load_partition_offsets(
-                            client,
-                            &subscription_topics,
-                            config.fallback_offset,
-                        )?);
-                    }
-                    by_time_cache
-                        .as_ref()
-                        .and_then(|m| m.get(topic))
-                        .and_then(|ps| ps.get(&p))
-                        .copied()
-                } else {
-                    None
-                };
+                let in_range = committed_next_offset_in_range(co, e_off, l_off).is_some();
+                let by_time_offset =
+                    if !in_range && matches!(config.fallback_offset, FetchOffset::ByTime(_)) {
+                        if by_time_cache.is_none() {
+                            by_time_cache = Some(load_partition_offsets(
+                                client,
+                                &subscription_topics,
+                                config.fallback_offset,
+                            )?);
+                        }
+                        by_time_cache
+                            .as_ref()
+                            .and_then(|m| m.get(topic))
+                            .and_then(|ps| ps.get(&p))
+                            .copied()
+                    } else {
+                        None
+                    };
 
                 let offset = resolve_committed_or_fallback_offset(
                     co,
@@ -472,6 +479,12 @@ fn load_fetch_states(
                     config.fallback_offset,
                     by_time_offset,
                 )?;
+                if !in_range {
+                    // Drop out-of-range startup committed offsets so `consume_message`
+                    // and `commit_consumed` are not permanently blocked by a higher
+                    // stale offset (e.g. after topic recreation or truncation).
+                    consumed_offsets.remove(&tp);
+                }
                 fetch_offsets.insert(
                     tp,
                     FetchState {
@@ -515,7 +528,7 @@ impl fmt::Debug for TopicPartitionsDebug<'_> {
         write!(f, "[")?;
         for (i, tp) in self.tps.iter().enumerate() {
             if i != 0 {
-                write!(f, " ,")?;
+                write!(f, ", ")?;
             }
             write!(
                 f,
@@ -696,7 +709,6 @@ mod tests {
 
         let mut client = KafkaClient::new(vec![addr.to_string()]);
         client.load_metadata_all().unwrap();
-        drop(client.topics());
         let assignments = assignment::from_map(HashMap::from([("t1".to_owned(), vec![])]));
         let err = determine_partitions(&assignments.as_slice()[0], &client.topics())
             .err()

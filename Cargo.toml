@@ -54,4 +54,4 @@ producer_timestamp = []
 integration_tests = ["snappy", "gzip", "lz4", "zstd"]
 
 [package.metadata.docs.rs]
-features = ["openssl", "lz4", "zstd"]
+features = ["openssl"]

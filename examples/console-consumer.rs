@@ -44,7 +44,7 @@ fn process(cfg: Config) -> Result<()> {
         for topic in cfg.topics {
             cb = cb.with_topic(topic);
         }
-        cb.create().unwrap()
+        cb.create()?
     };
 
     let stdout = io::stdout();
@@ -52,7 +52,7 @@ fn process(cfg: Config) -> Result<()> {
     let mut buf = Vec::with_capacity(1024);
 
     loop {
-        for ms in c.poll().unwrap().into_iter() {
+        for ms in c.poll()?.iter() {
             for m in ms.messages() {
                 buf.clear();
                 // ~ format the message for output
@@ -64,7 +64,7 @@ fn process(cfg: Config) -> Result<()> {
                 // ~ write to output channel
                 stdout.write_all(&buf)?;
             }
-            let _ = c.consume_messageset(&ms);
+            c.consume_messageset(&ms)?;
         }
         if cfg.commit {
             c.commit_consumed()?;
@@ -155,20 +155,24 @@ impl Config {
         let brokers = required_list!("brokers");
         let topics = required_list!("topics");
 
+        let group = m.opt_str("group").unwrap_or_default();
+        let commit = m.opt_present("commit");
         let offset_storage = if let Some(s) = m.opt_str("storage") {
             if s.eq_ignore_ascii_case("kafka") {
                 Some(GroupOffsetStorage::Kafka)
             } else {
                 on_error!(format!("unknown offset store: {}", s));
             }
+        } else if !group.is_empty() || commit {
+            Some(GroupOffsetStorage::Kafka)
         } else {
             None
         };
         Ok(Config {
             brokers,
-            group: m.opt_str("group").unwrap_or_default(),
+            group,
             topics,
-            commit: m.opt_present("commit"),
+            commit,
             offset_storage,
             fallback_offset: if m.opt_present("earliest") {
                 FetchOffset::Earliest

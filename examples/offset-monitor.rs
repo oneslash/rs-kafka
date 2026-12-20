@@ -119,10 +119,13 @@ impl State {
         let latests = client.fetch_topic_offsets(topic, FetchOffset::Latest)?;
 
         for l in latests {
-            let off = self
-                .offsets
-                .get_mut(l.partition as usize)
-                .expect("[topic offset] non-existent partition");
+            let Ok(idx) = usize::try_from(l.partition) else {
+                continue;
+            };
+            if idx >= self.offsets.len() {
+                self.offsets.resize_with(idx + 1, Default::default);
+            }
+            let off = &mut self.offsets[idx];
             off.prev_latest = off.curr_latest;
             off.curr_latest = l.offset;
         }
@@ -131,16 +134,24 @@ impl State {
             // ~ get the current group offsets
             let groups = client.fetch_group_topic_offset(group, topic)?;
             for g in groups {
-                let off = self
-                    .offsets
-                    .get_mut(g.partition as usize)
-                    .expect("[group offset] non-existent partition");
+                let Ok(idx) = usize::try_from(g.partition) else {
+                    continue;
+                };
+                if idx >= self.offsets.len() {
+                    self.offsets.resize_with(idx + 1, Default::default);
+                }
+                let off = &mut self.offsets[idx];
 
-                // ~ it's quite likely that we fetched group offsets
-                // which are a bit ahead of the topic's latest offset
-                // since we issued the fetch-latest-offset request
-                // earlier than the request for the group offsets
-                off.curr_lag = cmp::max(0, off.curr_latest - g.offset - self.lag_decr);
+                if g.offset < 0 {
+                    // Uncommitted partition (`-1` sentinel from Kafka).
+                    off.curr_lag = -1;
+                } else {
+                    // ~ it's quite likely that we fetched group offsets
+                    // which are a bit ahead of the topic's latest offset
+                    // since we issued the fetch-latest-offset request
+                    // earlier than the request for the group offsets
+                    off.curr_lag = cmp::max(0, off.curr_latest - g.offset - self.lag_decr);
+                }
             }
         }
         Ok(())
@@ -321,9 +332,14 @@ impl Config {
         opts.optflag(
             "",
             "committed-not-yet-consumed",
-            "Assume committed group offsets specify \
-                      messages the group will start consuming \
-                      (including those at these offsets)",
+            "Assume committed group offsets specify the next offset to consume \
+             (default; kept for compatibility)",
+        );
+        opts.optflag(
+            "",
+            "committed-is-last-consumed",
+            "Assume committed group offsets specify the last already-consumed \
+             offset (legacy pre-0.7 kafka-rust behavior)",
         );
 
         let m = match opts.parse(&args[1..]) {
@@ -360,7 +376,7 @@ impl Config {
             group: m.opt_str("group").unwrap_or_else(String::new),
             offset_storage,
             period,
-            committed_not_consumed: m.opt_present("committed-not-yet-consumed"),
+            committed_not_consumed: !m.opt_present("committed-is-last-consumed"),
             summary: !m.opt_present("partitions"),
             diff: !m.opt_present("no-growth"),
         })
