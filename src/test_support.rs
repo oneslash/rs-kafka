@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use crate::codecs::{ToByte, Writer};
+use crate::codecs::Writer;
 use crate::utils::TopicId;
 
 pub(crate) struct RawRequest {
@@ -135,23 +135,28 @@ pub(crate) fn encode_single_partition_metadata_v13_with_id(
     buf
 }
 
-pub(crate) fn encode_list_offsets_v5(
+pub(crate) fn encode_list_offsets_v10(
     correlation_id: i32,
     topic: &str,
     partition: i32,
     offset: i64,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
-    correlation_id.encode(&mut buf).unwrap();
-    (0i32).encode(&mut buf).unwrap(); // throttle_time_ms
-    (1i32).encode(&mut buf).unwrap(); // topics len
-    topic.encode(&mut buf).unwrap();
-    (1i32).encode(&mut buf).unwrap(); // partitions len
-    partition.encode(&mut buf).unwrap();
-    (0i16).encode(&mut buf).unwrap(); // error_code
-    (0i64).encode(&mut buf).unwrap(); // timestamp
-    offset.encode(&mut buf).unwrap();
-    (0i32).encode(&mut buf).unwrap(); // leader_epoch
+    let mut w = Writer::new(&mut buf, true);
+    w.i32(correlation_id);
+    w.tags(); // ResponseHeader v1
+    w.i32(0); // throttle_time_ms
+    w.array_len(1).unwrap(); // topics
+    w.string(topic).unwrap();
+    w.array_len(1).unwrap(); // partitions
+    w.i32(partition);
+    w.i16(0); // error_code
+    w.i64(0); // timestamp
+    w.i64(offset);
+    w.i32(0); // leader_epoch
+    w.tags();
+    w.tags();
+    w.tags();
     buf
 }
 

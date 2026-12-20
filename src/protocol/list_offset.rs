@@ -11,6 +11,7 @@ pub struct ListOffsetsRequest<'a> {
     pub replica: i32,
     pub isolation_level: i8,
     pub topics: Vec<TopicListOffsetsRequest<'a>>,
+    pub timeout_ms: i32,
 }
 
 #[derive(Debug)]
@@ -27,11 +28,12 @@ pub struct PartitionListOffsetsRequest {
 }
 
 impl<'a> ListOffsetsRequest<'a> {
-    pub fn new() -> ListOffsetsRequest<'a> {
+    pub fn new(timeout_ms: i32) -> ListOffsetsRequest<'a> {
         ListOffsetsRequest {
             replica: -1,
             isolation_level: 0,
             topics: vec![],
+            timeout_ms,
         }
     }
 
@@ -73,13 +75,13 @@ impl PartitionListOffsetsRequest {
 
 impl Request for ListOffsetsRequest<'_> {
     const API_KEY: i16 = API_KEY_OFFSET;
-    const MIN_VERSION: i16 = 5;
-    const MAX_VERSION: i16 = 5;
+    const MIN_VERSION: i16 = 6;
+    const MAX_VERSION: i16 = 11;
     const FIRST_FLEXIBLE: i16 = 6;
 
     type Response = ListOffsetsResponse;
 
-    fn encode_body(&self, _version: i16, w: &mut Writer<'_>) -> Result<()> {
+    fn encode_body(&self, version: i16, w: &mut Writer<'_>) -> Result<()> {
         w.i32(self.replica);
         w.i8(self.isolation_level);
         w.array(&self.topics, |w, tp| {
@@ -88,28 +90,44 @@ impl Request for ListOffsetsRequest<'_> {
                 w.i32(p.partition);
                 w.i32(p.current_leader_epoch);
                 w.i64(p.time);
+                w.tags();
                 Ok(())
-            })
-        })
+            })?;
+            w.tags();
+            Ok(())
+        })?;
+        if version >= 10 {
+            w.i32(self.timeout_ms);
+        }
+        w.tags();
+        Ok(())
     }
 
     fn decode(&self, _version: i16, frame: Vec<u8>) -> Result<Self::Response> {
-        let mut r = Reader::new(&frame, false);
-        let correlation = r.response_header(false)?;
+        let mut r = Reader::new(&frame, true);
+        let correlation = r.response_header(true)?;
         let throttle_time_ms = r.i32()?;
         let topics = r.array(|r| {
             let topic = r.string()?.to_owned();
             let partitions = r.array(|r| {
+                let partition = r.i32()?;
+                let error_code = r.i16()?;
+                let timestamp = r.i64()?;
+                let offset = r.i64()?;
+                let leader_epoch = r.i32()?;
+                r.skip_tags()?;
                 Ok(TimestampedPartitionOffsetListOffsetsResponse {
-                    partition: r.i32()?,
-                    error_code: r.i16()?,
-                    timestamp: r.i64()?,
-                    offset: r.i64()?,
-                    leader_epoch: r.i32()?,
+                    partition,
+                    error_code,
+                    timestamp,
+                    offset,
+                    leader_epoch,
                 })
             })?;
+            r.skip_tags()?;
             Ok(TopicListOffsetsResponse { topic, partitions })
         })?;
+        r.skip_tags()?;
         Ok(ListOffsetsResponse {
             correlation,
             throttle_time_ms,
@@ -165,49 +183,72 @@ mod tests {
     use super::ListOffsetsRequest;
 
     #[test]
-    fn test_list_offsets_request_v5_encoding_includes_isolation_and_leader_epoch() {
-        let mut req = ListOffsetsRequest::new();
+    fn test_list_offsets_request_v9_vs_v10_encoding() {
+        let mut req = ListOffsetsRequest::new(15_000);
         req.add("topic-a", 2, -1);
 
-        let frame = encode_request(&req, 5, 11, "client-a").unwrap();
-        let buf = &frame[4..];
-
-        // api_key=2, api_version=5
-        assert_eq!(&buf[0..4], &[0, 2, 0, 5]);
-        let mut expected = Vec::new();
+        let frame_v9 = encode_request(&req, 9, 11, "client-a").unwrap();
+        let mut expected_v9 = Vec::new();
         {
-            let mut w = Writer::new(&mut expected, false);
-            w.request_header(2, 5, 11, "client-a").unwrap();
+            let mut w = Writer::new(&mut expected_v9, true);
+            w.request_header(2, 9, 11, "client-a").unwrap();
             w.i32(-1); // replica
             w.i8(0); // isolation_level
-            w.i32(1); // topics len
+            w.array_len(1).unwrap();
             w.string("topic-a").unwrap();
-            w.i32(1); // partitions len
+            w.array_len(1).unwrap();
             w.i32(2); // partition
             w.i32(-1); // current_leader_epoch
             w.i64(-1); // time
+            w.tags();
+            w.tags();
+            w.tags();
         }
-        assert_eq!(buf, expected.as_slice());
+        assert_eq!(&frame_v9[4..], expected_v9.as_slice());
+
+        let frame_v10 = encode_request(&req, 10, 11, "client-a").unwrap();
+        let mut expected_v10 = Vec::new();
+        {
+            let mut w = Writer::new(&mut expected_v10, true);
+            w.request_header(2, 10, 11, "client-a").unwrap();
+            w.i32(-1); // replica
+            w.i8(0); // isolation_level
+            w.array_len(1).unwrap();
+            w.string("topic-a").unwrap();
+            w.array_len(1).unwrap();
+            w.i32(2); // partition
+            w.i32(-1); // current_leader_epoch
+            w.i64(-1); // time
+            w.tags();
+            w.tags();
+            w.i32(15_000); // timeout_ms added in v10
+            w.tags();
+        }
+        assert_eq!(&frame_v10[4..], expected_v10.as_slice());
     }
 
     #[test]
-    fn test_list_offsets_response_v5_decoding() {
+    fn test_list_offsets_response_v10_decoding() {
         let mut buf = Vec::new();
         {
-            let mut w = Writer::new(&mut buf, false);
+            let mut w = Writer::new(&mut buf, true);
             w.i32(11); // correlation
+            w.tags(); // ResponseHeader v1
             w.i32(25); // throttle_time_ms
-            w.i32(1); // topics len
+            w.array_len(1).unwrap(); // topics
             w.string("topic-a").unwrap();
-            w.i32(1); // partitions len
+            w.array_len(1).unwrap(); // partitions
             w.i32(2); // partition
             w.i16(0); // error_code
             w.i64(123); // timestamp
             w.i64(456); // offset
             w.i32(9); // leader_epoch
+            w.tags();
+            w.tags();
+            w.tags();
         }
 
-        let resp = ListOffsetsRequest::new().decode(5, buf).unwrap();
+        let resp = ListOffsetsRequest::new(30_000).decode(10, buf).unwrap();
         assert_eq!(resp.correlation, 11);
         assert_eq!(resp.throttle_time_ms, 25);
         let p = &resp.topics[0].partitions[0];

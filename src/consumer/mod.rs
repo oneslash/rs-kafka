@@ -1115,7 +1115,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
+            encode_api_versions_v4, encode_list_offsets_v10, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1131,7 +1131,7 @@ mod tests {
                 let resp = match req.api_key {
                     18 => encode_api_versions_v4(corr),
                     3 => encode_single_partition_metadata_v13(corr, port, TOPIC, 1),
-                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 5),
+                    2 => encode_list_offsets_v10(corr, TOPIC, 0, 5),
                     1 => {
                         fetch_calls += 1;
                         let mut buf = Vec::new();
@@ -1203,7 +1203,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
+            encode_api_versions_v4, encode_list_offsets_v10, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1219,7 +1219,7 @@ mod tests {
                 let resp = match req.api_key {
                     18 => encode_api_versions_v4(corr),
                     3 => encode_single_partition_metadata_v13(corr, port, TOPIC, 1),
-                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 50),
+                    2 => encode_list_offsets_v10(corr, TOPIC, 0, 50),
                     1 => {
                         fetch_calls += 1;
                         let mut buf = Vec::new();
@@ -1267,7 +1267,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
+            encode_api_versions_v4, encode_list_offsets_v10, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1291,7 +1291,7 @@ mod tests {
                         }
                         encode_single_partition_metadata_v13(corr, port, TOPIC, 1)
                     }
-                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 0),
+                    2 => encode_list_offsets_v10(corr, TOPIC, 0, 0),
                     1 => {
                         fetch_calls += 1;
                         let mut buf = Vec::new();
@@ -1353,7 +1353,7 @@ mod tests {
         use std::thread;
 
         use crate::test_support::{
-            encode_api_versions_v4, encode_list_offsets_v5, encode_single_partition_metadata_v13,
+            encode_api_versions_v4, encode_list_offsets_v10, encode_single_partition_metadata_v13,
             read_frame, write_frame,
         };
 
@@ -1374,7 +1374,7 @@ mod tests {
                         let leader = if metadata_calls == 1 { 1 } else { -1 };
                         encode_single_partition_metadata_v13(corr, port, TOPIC, leader)
                     }
-                    2 => encode_list_offsets_v5(corr, TOPIC, 0, 0),
+                    2 => encode_list_offsets_v10(corr, TOPIC, 0, 0),
                     1 => {
                         let mut buf = Vec::new();
                         corr.encode(&mut buf).unwrap();
