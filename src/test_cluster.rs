@@ -45,6 +45,13 @@ pub(crate) struct State {
     /// Results of the next `Produce` requests by partition, `None` is success.
     /// A leader succeeds when nothing is left.
     pub produce_results: HashMap<i32, VecDeque<Option<KafkaCode>>>,
+    /// Error of all `Fetch` partition results.
+    pub fetch_error: Option<KafkaCode>,
+    /// Errors of the next `ListOffsets` partition results.
+    pub list_offsets_errors: VecDeque<KafkaCode>,
+    /// Append this record when a `ListOffsets` request looks for a timestamp,
+    /// after the lookup.
+    pub append_after_time_lookup: Option<Vec<u8>>,
     /// Top-level `Metadata` error by broker id.
     pub metadata_errors: HashMap<i32, KafkaCode>,
     /// Number of requests received by api key.
@@ -104,6 +111,9 @@ impl Cluster {
             leader_epoch: 1,
             logs: vec![Vec::new(); leaders.len()],
             produce_results: HashMap::new(),
+            fetch_error: None,
+            list_offsets_errors: VecDeque::new(),
+            append_after_time_lookup: None,
             metadata_errors: HashMap::new(),
             requests: HashMap::new(),
         }));
@@ -313,7 +323,10 @@ fn fetch(id: i32, state: &State, r: &mut Reader<'_>, w: &mut Writer<'_>) -> crat
         w.array(partitions, |w, &(partition, offset)| {
             let log = &state.logs[usize::try_from(partition).unwrap()];
             let high_watermark = i64::try_from(log.len()).unwrap();
-            let mut error = leader_error(id, state, partition);
+            let mut error = match state.fetch_error {
+                Some(code) => code.code(),
+                None => leader_error(id, state, partition),
+            };
             if error == 0 && !(0..=high_watermark).contains(&offset) {
                 error = KafkaCode::OffsetOutOfRange.code();
             }
@@ -346,7 +359,7 @@ fn fetch(id: i32, state: &State, r: &mut Reader<'_>, w: &mut Writer<'_>) -> crat
 
 fn list_offsets(
     id: i32,
-    state: &State,
+    state: &mut State,
     r: &mut Reader<'_>,
     w: &mut Writer<'_>,
 ) -> crate::Result<()> {
@@ -368,15 +381,22 @@ fn list_offsets(
     w.array(&topics, |w, (topic, partitions)| {
         w.string(topic)?;
         w.array(partitions, |w, &(partition, time)| {
-            let log = &state.logs[usize::try_from(partition).unwrap()];
+            let error = match state.list_offsets_errors.pop_front() {
+                Some(code) => code.code(),
+                None => leader_error(id, state, partition),
+            };
+            let log = &mut state.logs[usize::try_from(partition).unwrap()];
             w.i32(partition);
-            w.i16(leader_error(id, state, partition));
+            w.i16(error);
             w.i64(-1); // timestamp
             w.i64(match time {
                 -2 => 0,
                 -1 => i64::try_from(log.len()).unwrap(),
                 _ => -1,
             });
+            if time >= 0 {
+                log.extend(state.append_after_time_lookup.take());
+            }
             w.i32(0); // leader_epoch
             w.tags();
             Ok(())

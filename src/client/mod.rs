@@ -981,35 +981,45 @@ impl KafkaClient {
         topics: &[T],
         offset: FetchOffset,
     ) -> Result<HashMap<String, Vec<TimestampedPartitionOffset>>> {
+        let mut partitions = Vec::new();
+        for topic in topics {
+            let topic = topic.as_ref();
+            if let Some(ps) = self.state.partitions_for(topic) {
+                partitions.extend(
+                    ps.iter()
+                        .filter(|(_, p)| p.broker(&self.state).is_some())
+                        .map(|(id, _)| (topic, id)),
+                );
+            }
+        }
+        self.list_partition_offsets(&partitions, offset)
+    }
+
+    /// Like `list_offsets` but only for the given partitions. Fails if one of
+    /// them has no known leader.
+    pub(crate) fn list_partition_offsets(
+        &mut self,
+        partitions: &[(&str, i32)],
+        offset: FetchOffset,
+    ) -> Result<HashMap<String, Vec<TimestampedPartitionOffset>>> {
         let time = offset.to_kafka_value();
-        let n_topics = topics.len();
-
-        let state = &self.state;
-
         let timeout_ms = list_offsets_timeout_ms(self.conn_pool.rw_timeout());
 
         // Map topic and partition to the corresponding broker
-        let mut reqs: HashMap<&str, protocol::ListOffsetsRequest<'_>> =
-            HashMap::with_capacity(n_topics);
-        for topic in topics {
-            let topic = topic.as_ref();
-            if let Some(ps) = state.partitions_for(topic) {
-                for (id, host) in ps
-                    .iter()
-                    .filter_map(|(id, p)| p.broker(state).map(|b| (id, b.host())))
-                {
-                    let entry = reqs
-                        .entry(host)
-                        .or_insert_with(|| protocol::ListOffsetsRequest::new(timeout_ms));
-                    entry.add(topic, id, time);
-                }
-            }
+        let mut reqs: HashMap<&str, protocol::ListOffsetsRequest<'_>> = HashMap::new();
+        for &(topic, partition) in partitions {
+            let host = self
+                .state
+                .leader_host(topic, partition)
+                .map_err(Error::Kafka)?;
+            reqs.entry(host)
+                .or_insert_with(|| protocol::ListOffsetsRequest::new(timeout_ms))
+                .add(topic, partition, time);
         }
 
         // Call each broker with the request formed earlier
         let now = Instant::now();
-        let mut responses: HashMap<String, Vec<TimestampedPartitionOffset>> =
-            HashMap::with_capacity(n_topics);
+        let mut responses: HashMap<String, Vec<TimestampedPartitionOffset>> = HashMap::new();
         for (host, req) in reqs {
             let resp = self.conn_pool.send_receive(host, now, &req)?;
             for tp in resp.topics {

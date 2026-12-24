@@ -191,13 +191,15 @@ impl Consumer {
                     return Err(Error::Kafka(err_code));
                 }
                 if !reset_recreated {
-                    reset_recreated = true;
                     debug!(
                         "poll: resetting {} recreated partition(s) using {:?}",
                         pending_recreated.len(),
                         reset_offset
                     );
-                    self.reset_partition_offsets(&pending_recreated, reset_offset)?;
+                    match self.reset_partition_offsets(&pending_recreated, reset_offset) {
+                        Ok(()) => reset_recreated = true,
+                        Err(e) => self.refresh_stale_metadata(e, &mut refreshed_metadata)?,
+                    }
                     continue;
                 }
                 return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
@@ -223,16 +225,8 @@ impl Consumer {
                     if let Some(tp) = retry_tp {
                         self.state.retry_partitions.push_front(tp);
                     }
-                    // ~ the leader may be dead, look for a new one
-                    if matches!(e, Error::Io(_)) && !refreshed_metadata {
-                        refreshed_metadata = true;
-                        debug!("poll: refreshing metadata after I/O error: {}", e);
-                        match self.refresh_assigned_metadata() {
-                            Ok(()) => continue,
-                            Err(e) => warn!("poll: failed to refresh metadata: {}", e),
-                        }
-                    }
-                    return Err(e);
+                    self.refresh_stale_metadata(e, &mut refreshed_metadata)?;
+                    continue;
                 }
             };
 
@@ -277,7 +271,6 @@ impl Consumer {
                 && !reset_out_of_range
                 && let Some(reset_offset) = self.config.auto_offset_reset
             {
-                reset_out_of_range = true;
                 if let Some(tp) = retry_tp {
                     self.state.retry_partitions.push_front(tp);
                 }
@@ -286,7 +279,10 @@ impl Consumer {
                     out_of_range.len(),
                     reset_offset
                 );
-                self.reset_partition_offsets(&out_of_range, reset_offset)?;
+                match self.reset_partition_offsets(&out_of_range, reset_offset) {
+                    Ok(()) => reset_out_of_range = true,
+                    Err(e) => self.refresh_stale_metadata(e, &mut refreshed_metadata)?,
+                }
                 continue;
             }
 
@@ -370,16 +366,24 @@ impl Consumer {
     }
 
     fn refresh_assigned_metadata(&mut self) -> Result<()> {
-        let topics: Vec<String> = self
-            .state
-            .assignments
-            .as_slice()
-            .iter()
-            .map(|a| a.topic().to_owned())
-            .collect();
-        self.client.load_metadata_no_auto_create(&topics)?;
+        state::load_metadata(&mut self.client, &self.state.assignments)?;
         self.reconcile_topic_ids();
         Ok(())
+    }
+
+    /// Refreshes the metadata if this may solve the given error, e.g. because
+    /// the leader is dead. Returns the error if not, if the metadata was
+    /// already refreshed, or if the refresh fails.
+    fn refresh_stale_metadata(&mut self, err: Error, refreshed: &mut bool) -> Result<()> {
+        if *refreshed || !state::is_stale_metadata_error(&err) {
+            return Err(err);
+        }
+        *refreshed = true;
+        debug!("poll: refreshing metadata after: {}", err);
+        self.refresh_assigned_metadata().map_err(|e| {
+            warn!("poll: failed to refresh metadata: {}", e);
+            err
+        })
     }
 
     fn reset_partition_offsets(
@@ -387,50 +391,16 @@ impl Consumer {
         tps: &[TopicPartition],
         reset_offset: FetchOffset,
     ) -> Result<()> {
-        let mut topics: Vec<String> = Vec::new();
-        for tp in tps {
-            let name = self.state.topic_name(tp.topic_ref);
-            if !topics.iter().any(|t| t == name) {
-                topics.push(name.to_owned());
-            }
-        }
-        let topic_refs: Vec<&str> = topics.iter().map(String::as_str).collect();
-        let offsets = state::load_partition_offsets(&mut self.client, &topic_refs, reset_offset)?;
-        let mut latest_cache = None;
+        let partitions: Vec<(&str, i32)> = tps
+            .iter()
+            .map(|tp| (self.state.topic_name(tp.topic_ref), tp.partition))
+            .collect();
+        let offsets = state::load_start_offsets(&mut self.client, &partitions, reset_offset)?;
         let default_max_bytes = self.client.fetch_max_bytes_per_partition();
-
-        let mut resolved = Vec::with_capacity(tps.len());
-        for tp in tps {
-            let topic = self.state.topic_name(tp.topic_ref);
-            let Some(&raw_offset) = offsets.get(topic).and_then(|ps| ps.get(&tp.partition)) else {
-                return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
-            };
-            let new_offset = if raw_offset == -1 && matches!(reset_offset, FetchOffset::ByTime(_)) {
-                if latest_cache.is_none() {
-                    latest_cache = Some(state::load_partition_offsets(
-                        &mut self.client,
-                        &topic_refs,
-                        FetchOffset::Latest,
-                    )?);
-                }
-                latest_cache
-                    .as_ref()
-                    .and_then(|m| m.get(topic))
-                    .and_then(|ps| ps.get(&tp.partition))
-                    .copied()
-                    .filter(|&o| o >= 0)
-                    .ok_or(Error::Kafka(KafkaCode::LeaderNotAvailable))?
-            } else if raw_offset < 0 {
-                return Err(Error::CodecError);
-            } else {
-                raw_offset
-            };
-            resolved.push((tp, new_offset));
-        }
 
         // Apply all resolved resets atomically so a partial ListOffsets failure
         // leaves `needs_reset` intact for retry on the next poll.
-        for (tp, new_offset) in resolved {
+        for (tp, new_offset) in tps.iter().zip(offsets) {
             if let Some(fetch_state) = self.state.fetch_offsets.get_mut(tp) {
                 fetch_state.offset = new_offset;
                 fetch_state.max_bytes = default_max_bytes;
@@ -984,7 +954,10 @@ impl<'a> Iterator for MessageSetsIter<'a> {
 fn unwrap_kafka_code(mut err: &Error) -> Option<KafkaCode> {
     loop {
         match err {
-            Error::Kafka(code) => return Some(*code),
+            Error::Kafka(code)
+            | Error::TopicPartitionError {
+                error_code: code, ..
+            } => return Some(*code),
             Error::ArcSelf(inner) => err = inner.as_ref(),
             _ => return None,
         }
@@ -2457,5 +2430,188 @@ mod tests {
             state.set_leaders(&[1]);
         }
         assert!(!consumer.poll().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod offset_lookup_tests {
+    use super::Consumer;
+    use crate::client::{FetchOffset, KafkaClient};
+    use crate::error::{Error, KafkaCode};
+    use crate::test_cluster::{Cluster, LIST_OFFSETS, METADATA, TOPIC};
+
+    fn poll_offsets(consumer: &mut Consumer) -> Vec<(i32, i64)> {
+        let sets = consumer.poll().unwrap();
+        let mut offsets = Vec::new();
+        for set in &sets {
+            offsets.extend(set.messages().iter().map(|m| (set.partition(), m.offset)));
+        }
+        offsets
+    }
+
+    #[test]
+    fn unassigned_partition_with_dead_leader_does_not_matter() {
+        let cluster = Cluster::start(2, &[1, 2]);
+        {
+            let mut state = cluster.state();
+            state.logs[0].push(b"x".to_vec());
+            state.stop(2);
+        }
+        let mut consumer = Consumer::from_hosts(cluster.host(1))
+            .with_topic_partitions(TOPIC.to_owned(), &[0])
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+
+        // The same applies to the reset of an offset which is out of range.
+        consumer.seek(TOPIC, 0, 99).unwrap();
+        assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+    }
+
+    #[test]
+    fn create_finds_new_leader() {
+        // The old leader is alive or dead.
+        for stop_old_leader in [false, true] {
+            let cluster = Cluster::start(2, &[2]);
+            let mut client = KafkaClient::new(cluster.host(1));
+            client.load_metadata_all().unwrap();
+            {
+                let mut state = cluster.state();
+                state.logs[0].push(b"x".to_vec());
+                state.set_leaders(&[1]);
+                if stop_old_leader {
+                    state.stop(2);
+                }
+            }
+            let mut consumer = Consumer::from_client(client)
+                .with_topic(TOPIC.to_owned())
+                .with_fallback_offset(FetchOffset::Earliest)
+                .create()
+                .unwrap();
+            assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+        }
+    }
+
+    #[test]
+    fn offset_reset_refreshes_stale_metadata_once() {
+        let cluster = Cluster::start(1, &[1]);
+        cluster.state().logs[0].push(b"x".to_vec());
+        let mut consumer = Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+
+        consumer.seek(TOPIC, 0, 99).unwrap();
+        {
+            let mut state = cluster.state();
+            state.requests.clear();
+            state.list_offsets_errors = [KafkaCode::NotLeaderForPartition].into();
+        }
+        assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+        assert_eq!(cluster.state().requests(METADATA), 1);
+
+        consumer.seek(TOPIC, 0, 99).unwrap();
+        {
+            let mut state = cluster.state();
+            state.requests.clear();
+            state.list_offsets_errors = [KafkaCode::NotLeaderForPartition; 2].into();
+        }
+        assert!(consumer.poll().is_err());
+        assert_eq!(cluster.state().requests(METADATA), 1);
+        assert_eq!(cluster.state().requests(LIST_OFFSETS), 2);
+    }
+
+    #[test]
+    fn recreated_topic_reset_refreshes_stale_metadata() {
+        let cluster = Cluster::start(1, &[1]);
+        cluster.state().logs[0].push(b"x".to_vec());
+        let mut consumer = Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        for fetch_state in consumer.state.fetch_offsets.values_mut() {
+            fetch_state.needs_reset = true;
+        }
+        cluster.state().list_offsets_errors = [KafkaCode::NotLeaderForPartition].into();
+        assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+    }
+
+    #[test]
+    fn offset_reset_happens_once_per_poll() {
+        let cluster = Cluster::start(1, &[1]);
+        let mut consumer = Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        {
+            let mut state = cluster.state();
+            state.requests.clear();
+            state.fetch_error = Some(KafkaCode::OffsetOutOfRange);
+        }
+        assert!(consumer.poll().is_err());
+        assert_eq!(cluster.state().requests(LIST_OFFSETS), 1);
+    }
+
+    #[test]
+    fn failed_refresh_returns_the_error_of_the_reset() {
+        let cluster = Cluster::start(1, &[1]);
+        cluster.state().logs[0].push(b"x".to_vec());
+        let mut consumer = Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        consumer.seek(TOPIC, 0, 99).unwrap();
+        {
+            let mut state = cluster.state();
+            state.list_offsets_errors = [KafkaCode::NotLeaderForPartition].into();
+            state
+                .metadata_errors
+                .insert(1, KafkaCode::RebootstrapRequired);
+        }
+        let err = consumer.poll().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::TopicPartitionError {
+                    error_code: KafkaCode::NotLeaderForPartition,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        cluster.state().metadata_errors.clear();
+        assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+    }
+
+    #[test]
+    fn reset_by_time_does_not_skip_record_which_arrives_during_lookup() {
+        let cluster = Cluster::start(1, &[1]);
+        let mut consumer = Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .with_auto_offset_reset(Some(FetchOffset::ByTime(0)))
+            .create()
+            .unwrap();
+        consumer.seek(TOPIC, 0, 99).unwrap();
+        cluster.state().append_after_time_lookup = Some(b"new".to_vec());
+        assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+    }
+
+    #[test]
+    fn start_by_time_does_not_skip_record_which_arrives_during_lookup() {
+        let cluster = Cluster::start(1, &[1]);
+        cluster.state().append_after_time_lookup = Some(b"new".to_vec());
+        let mut consumer = Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::ByTime(0))
+            .create()
+            .unwrap();
+        assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
     }
 }

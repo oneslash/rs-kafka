@@ -4,7 +4,7 @@ use std::fmt;
 use std::hash::BuildHasherDefault;
 
 use fnv::FnvHasher;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::client::metadata::Topics;
 use crate::client::{FetchGroupOffset, FetchOffset, KafkaClient};
@@ -13,6 +13,7 @@ use crate::utils::TopicId;
 
 use super::assignment::{Assignment, AssignmentRef, Assignments};
 use super::config::Config;
+use super::unwrap_kafka_code;
 
 pub type PartitionHasher = BuildHasherDefault<FnvHasher>;
 
@@ -93,28 +94,17 @@ impl State {
         config: &Config,
         assignments: Assignments,
     ) -> Result<State> {
-        let (consumed_offsets, fetch_offsets) = {
-            let subscriptions = {
-                let xs = assignments.as_slice();
-                let mut subs = Vec::with_capacity(xs.len());
-                for x in xs {
-                    subs.push(determine_partitions(x, &client.topics())?);
+        let (consumed_offsets, fetch_offsets) = match load_offsets(client, config, &assignments) {
+            // ~ the metadata of the given client may be old
+            Err(e) if is_stale_metadata_error(&e) => {
+                debug!("State::new: refreshing metadata after: {}", e);
+                if let Err(refresh_err) = load_metadata(client, &assignments) {
+                    warn!("State::new: failed to refresh metadata: {}", refresh_err);
+                    return Err(e);
                 }
-                subs
-            };
-            let n = subscriptions.iter().map(|s| s.partitions.len()).sum();
-            let mut consumed =
-                load_consumed_offsets(client, &config.group, &assignments, &subscriptions, n)?;
-
-            let fetch_next = load_fetch_states(
-                client,
-                config,
-                &assignments,
-                &subscriptions,
-                &mut consumed,
-                n,
-            )?;
-            (consumed, fetch_next)
+                load_offsets(client, config, &assignments)?
+            }
+            res => res?,
         };
         let mut known_topic_ids = HashMap::new();
         {
@@ -159,6 +149,42 @@ impl State {
             offsets: &self.consumed_offsets,
         }
     }
+}
+
+/// Whether new metadata may solve the error, e.g. because it tells the new
+/// leader of a partition.
+pub(super) fn is_stale_metadata_error(err: &Error) -> bool {
+    matches!(err, Error::Io(_))
+        || unwrap_kafka_code(err).is_some_and(KafkaCode::invalidates_metadata)
+}
+
+/// Loads the current metadata of the assigned topics.
+pub(super) fn load_metadata(client: &mut KafkaClient, assignments: &Assignments) -> Result<()> {
+    let topics: Vec<&str> = assignments
+        .as_slice()
+        .iter()
+        .map(Assignment::topic)
+        .collect();
+    client.load_metadata_no_auto_create(&topics)
+}
+
+type PartitionMap<T> = HashMap<TopicPartition, T, PartitionHasher>;
+
+/// Loads the consumed offsets of the group and the offsets to fetch from.
+fn load_offsets(
+    client: &mut KafkaClient,
+    config: &Config,
+    assignments: &Assignments,
+) -> Result<(PartitionMap<ConsumedOffset>, PartitionMap<FetchState>)> {
+    let mut subscriptions = Vec::with_capacity(assignments.as_slice().len());
+    for a in assignments.as_slice() {
+        subscriptions.push(determine_partitions(a, &client.topics())?);
+    }
+    let n = subscriptions.iter().map(|s| s.partitions.len()).sum();
+    let mut consumed =
+        load_consumed_offsets(client, &config.group, assignments, &subscriptions, n)?;
+    let fetch_next = load_fetch_states(client, config, assignments, &subscriptions, &mut consumed)?;
+    Ok((consumed, fetch_next))
 }
 
 // Specifies the actual partitions of a topic to be consumed
@@ -292,23 +318,50 @@ fn load_consumed_offsets(
     Ok(offs)
 }
 
-pub(super) fn load_partition_offsets(
+/// Loads the offset of each given partition, in the same order.
+fn load_partition_offsets(
     client: &mut KafkaClient,
-    topics: &[&str],
+    partitions: &[(&str, i32)],
     offset: FetchOffset,
-) -> Result<HashMap<String, HashMap<i32, i64, PartitionHasher>>> {
-    let toffs = client.fetch_offsets(topics, offset)?;
-    let mut m = HashMap::with_capacity(toffs.len());
-    for (topic, poffs) in toffs {
-        let mut pidx = HashMap::with_capacity_and_hasher(poffs.len(), PartitionHasher::default());
+) -> Result<Vec<i64>> {
+    let loaded = client.list_partition_offsets(partitions, offset)?;
+    let loaded: HashMap<(&str, i32), i64> = loaded
+        .iter()
+        .flat_map(|(t, ps)| {
+            ps.iter()
+                .map(move |p| ((t.as_str(), p.partition), p.offset))
+        })
+        .collect();
+    partitions
+        .iter()
+        .map(|tp| loaded.get(tp).copied())
+        .collect::<Option<_>>()
+        .ok_or(Error::Kafka(KafkaCode::LeaderNotAvailable))
+}
 
-        for poff in poffs {
-            pidx.insert(poff.partition, poff.offset);
+/// Loads the offset to start from for each given partition, in the same order.
+pub(super) fn load_start_offsets(
+    client: &mut KafkaClient,
+    partitions: &[(&str, i32)],
+    offset: FetchOffset,
+) -> Result<Vec<i64>> {
+    // ~ Kafka returns -1 when no record has the requested time or a later one;
+    // start from the latest offset then. Load it before the lookup, otherwise
+    // records which arrive in between are skipped.
+    let latest = match offset {
+        FetchOffset::ByTime(_) => load_partition_offsets(client, partitions, FetchOffset::Latest)?,
+        FetchOffset::Earliest | FetchOffset::Latest => Vec::new(),
+    };
+    let mut offsets = load_partition_offsets(client, partitions, offset)?;
+    for (offset, latest) in offsets.iter_mut().zip(latest) {
+        if *offset == -1 {
+            *offset = latest;
         }
-
-        m.insert(topic, pidx);
     }
-    Ok(m)
+    if offsets.iter().any(|&o| o < 0) {
+        return Err(Error::CodecError);
+    }
+    Ok(offsets)
 }
 
 fn committed_next_offset_in_range(
@@ -360,141 +413,73 @@ fn load_fetch_states(
     config: &Config,
     assignments: &Assignments,
     subscriptions: &[Subscription<'_>],
-    consumed_offsets: &mut HashMap<TopicPartition, ConsumedOffset, PartitionHasher>,
-    result_capacity: usize,
-) -> Result<HashMap<TopicPartition, FetchState, PartitionHasher>> {
-    let mut fetch_offsets =
-        HashMap::with_capacity_and_hasher(result_capacity, PartitionHasher::default());
+    consumed_offsets: &mut PartitionMap<ConsumedOffset>,
+) -> Result<PartitionMap<FetchState>> {
     let max_bytes = client.fetch_max_bytes_per_partition();
-    let subscription_topics: Vec<_> = subscriptions.iter().map(|s| s.assignment.topic()).collect();
+    let partitions: Vec<(&str, i32)> = subscriptions
+        .iter()
+        .flat_map(|s| s.partitions.iter().map(|&p| (s.assignment.topic(), p)))
+        .collect();
+    let tps = partitions.iter().map(|&(topic, partition)| TopicPartition {
+        topic_ref: assignments
+            .topic_ref(topic)
+            .expect("unassigned subscription"),
+        partition,
+    });
+    let fetch_state = |offset| FetchState {
+        offset,
+        max_bytes,
+        needs_reset: false,
+    };
+
     if consumed_offsets.is_empty() {
         // ~ if there are no offsets on behalf of the consumer
         // group - if any - we can directly use the fallback offsets.
-        let offsets = load_partition_offsets(client, &subscription_topics, config.fallback_offset)?;
-        let mut latest_cache = None;
-        for s in subscriptions {
-            let topic = s.assignment.topic();
-            let topic_ref = assignments
-                .topic_ref(topic)
-                .expect("unassigned subscription");
-            let Some(topic_offsets) = offsets.get(topic) else {
-                debug!(
-                    "load_fetch_states: failed to load fallback offsets for: {}",
-                    topic
-                );
-                return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
-            };
-            for &p in &s.partitions {
-                let Some(&raw_offset) = topic_offsets.get(&p) else {
-                    return Err(Error::Kafka(KafkaCode::LeaderNotAvailable));
-                };
-                let offset = if raw_offset == -1
-                    && matches!(config.fallback_offset, FetchOffset::ByTime(_))
-                {
-                    if latest_cache.is_none() {
-                        latest_cache = Some(load_partition_offsets(
-                            client,
-                            &subscription_topics,
-                            FetchOffset::Latest,
-                        )?);
-                    }
-                    latest_cache
-                        .as_ref()
-                        .and_then(|m| m.get(topic))
-                        .and_then(|ps| ps.get(&p))
-                        .copied()
-                        .filter(|&o| o >= 0)
-                        .ok_or(Error::Kafka(KafkaCode::LeaderNotAvailable))?
-                } else if raw_offset < 0 {
-                    return Err(Error::CodecError);
-                } else {
-                    raw_offset
-                };
-                fetch_offsets.insert(
-                    TopicPartition {
-                        topic_ref,
-                        partition: p,
-                    },
-                    FetchState {
-                        offset,
-                        max_bytes,
-                        needs_reset: false,
-                    },
-                );
-            }
-        }
-    } else {
-        // fetch the earliest and latest available offsets
-        let latest = load_partition_offsets(client, &subscription_topics, FetchOffset::Latest)?;
-        let earliest = load_partition_offsets(client, &subscription_topics, FetchOffset::Earliest)?;
-        let mut by_time_cache = None;
-        // ~ for each subscribed partition if we have a
-        // consumed_offset verify its next offset (consumed_offset + 1)
-        // is in the [earliest, latest] range and use it.
-        for s in subscriptions {
-            let topic = s.assignment.topic();
-            let topic_ref = assignments
-                .topic_ref(topic)
-                .expect("unassigned subscription");
-            for &p in &s.partitions {
-                let l_off = latest
-                    .get(topic)
-                    .and_then(|ps| ps.get(&p))
-                    .copied()
-                    .unwrap_or(-1);
-                let e_off = earliest
-                    .get(topic)
-                    .and_then(|ps| ps.get(&p))
-                    .copied()
-                    .unwrap_or(-1);
+        let offsets = load_start_offsets(client, &partitions, config.fallback_offset)?;
+        return Ok(tps.zip(offsets.into_iter().map(fetch_state)).collect());
+    }
 
-                let tp = TopicPartition {
-                    topic_ref,
-                    partition: p,
-                };
-                let co = consumed_offsets.get(&tp).map(|c| c.offset);
-                let in_range = committed_next_offset_in_range(co, e_off, l_off).is_some();
-                let by_time_offset =
-                    if !in_range && matches!(config.fallback_offset, FetchOffset::ByTime(_)) {
-                        if by_time_cache.is_none() {
-                            by_time_cache = Some(load_partition_offsets(
-                                client,
-                                &subscription_topics,
-                                config.fallback_offset,
-                            )?);
-                        }
-                        by_time_cache
-                            .as_ref()
-                            .and_then(|m| m.get(topic))
-                            .and_then(|ps| ps.get(&p))
-                            .copied()
-                    } else {
-                        None
-                    };
-
-                let offset = resolve_committed_or_fallback_offset(
-                    co,
-                    e_off,
-                    l_off,
-                    config.fallback_offset,
-                    by_time_offset,
-                )?;
-                if !in_range {
-                    // Drop out-of-range startup committed offsets so `consume_message`
-                    // and `commit_consumed` are not permanently blocked by a higher
-                    // stale offset (e.g. after topic recreation or truncation).
-                    consumed_offsets.remove(&tp);
+    // fetch the earliest and latest available offsets
+    let latest = load_partition_offsets(client, &partitions, FetchOffset::Latest)?;
+    let earliest = load_partition_offsets(client, &partitions, FetchOffset::Earliest)?;
+    let mut by_time = None;
+    let mut fetch_offsets =
+        HashMap::with_capacity_and_hasher(partitions.len(), PartitionHasher::default());
+    // ~ for each subscribed partition if we have a
+    // consumed_offset verify its next offset (consumed_offset + 1)
+    // is in the [earliest, latest] range and use it.
+    for (i, tp) in tps.enumerate() {
+        let (e_off, l_off) = (earliest[i], latest[i]);
+        let co = consumed_offsets.get(&tp).map(|c| c.offset);
+        let in_range = committed_next_offset_in_range(co, e_off, l_off).is_some();
+        let by_time_offset =
+            if !in_range && matches!(config.fallback_offset, FetchOffset::ByTime(_)) {
+                if by_time.is_none() {
+                    by_time = Some(load_partition_offsets(
+                        client,
+                        &partitions,
+                        config.fallback_offset,
+                    )?);
                 }
-                fetch_offsets.insert(
-                    tp,
-                    FetchState {
-                        offset,
-                        max_bytes,
-                        needs_reset: false,
-                    },
-                );
-            }
+                by_time.as_ref().map(|offsets| offsets[i])
+            } else {
+                None
+            };
+
+        let offset = resolve_committed_or_fallback_offset(
+            co,
+            e_off,
+            l_off,
+            config.fallback_offset,
+            by_time_offset,
+        )?;
+        if !in_range {
+            // Drop out-of-range startup committed offsets so `consume_message`
+            // and `commit_consumed` are not permanently blocked by a higher
+            // stale offset (e.g. after topic recreation or truncation).
+            consumed_offsets.remove(&tp);
         }
+        fetch_offsets.insert(tp, fetch_state(offset));
     }
     Ok(fetch_offsets)
 }

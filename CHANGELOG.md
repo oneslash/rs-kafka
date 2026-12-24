@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - **Dead partition leader**: The client no longer stays on a dead broker after the partition gets a new leader.
   - `Consumer::poll` refreshes metadata and fetches again after an I/O error.
   - `Producer::send` / `send_all` still return the I/O error without sending the records again, because the broker may have stored them. The next send refreshes metadata first.
+- **Consumer offset lookup**:
+  - The consumer asks only for the offsets of its own partitions, so a problem with another partition of the topic no longer blocks `create()` and offset resets.
+  - `create()` and offset resets in `poll()` refresh metadata once and try again when a partition leader moved or its broker is not reachable.
+  - `FetchOffset::ByTime` no longer skips records which arrive during the lookup when no record matches the time.
 - **`Producer::send_all` results**: A retry after a partition leader moved no longer hides results.
   - When the metadata refresh or the retry fails, the results of the other partitions are returned, and the failed partitions report an error. `KafkaCode::NetworkException` means that it is unknown whether the records are stored.
   - When a keyless record moves to another partition, its result no longer overwrites an error of that partition.
