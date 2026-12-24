@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - **Dead partition leader**: The client no longer stays on a dead broker after the partition gets a new leader.
   - `Consumer::poll` refreshes metadata and fetches again after an I/O error.
   - `Producer::send` / `send_all` still return the I/O error without sending the records again, because the broker may have stored them. The next send refreshes metadata first.
+- **`Producer::send_all` results**: A retry after a partition leader moved no longer hides results.
+  - When the metadata refresh or the retry fails, the results of the other partitions are returned, and the failed partitions report an error. `KafkaCode::NetworkException` means that it is unknown whether the records are stored.
+  - When a keyless record moves to another partition, its result no longer overwrites an error of that partition.
+- **Partitions without a leader**: `KafkaClient::produce_messages` and `Producer` return `LeaderNotAvailable`, not `UnknownTopicOrPartition`, when the partition exists.
 - **Broker connections**: Limited each TCP connection attempt to 10 seconds instead of the timeout of the operating system.
 - **Metadata requests**: Asked already connected brokers before the bootstrap hosts, and continued with the next broker when one returns a top-level `Metadata` error.
 

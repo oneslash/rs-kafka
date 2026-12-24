@@ -1429,6 +1429,11 @@ impl KafkaClient {
 }
 
 impl KafkaClient {
+    /// The reason why the partition has no known leader, if so.
+    pub(crate) fn leader_error(&self, topic: &str, partition: i32) -> Option<KafkaCode> {
+        self.state.leader_host(topic, partition).err()
+    }
+
     pub(crate) fn internal_produce_messages<'a, 'b, I, J>(
         &mut self,
         required_acks: i16,
@@ -1449,19 +1454,14 @@ impl KafkaClient {
             if msg.timestamp.is_some_and(|ts| ts < 0) {
                 return Err(Error::Kafka(KafkaCode::InvalidTimestamp));
             }
-            match state.find_broker(msg.topic, msg.partition) {
-                None => return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)),
-                Some(broker) => reqs
-                    .entry(broker)
-                    .or_insert_with(|| {
-                        protocol::ProduceRequest::new(
-                            required_acks,
-                            ack_timeout,
-                            config.compression,
-                        )
-                    })
-                    .add(state.topic_id(msg.topic), msg),
-            }
+            let broker = state
+                .leader_host(msg.topic, msg.partition)
+                .map_err(Error::Kafka)?;
+            reqs.entry(broker)
+                .or_insert_with(|| {
+                    protocol::ProduceRequest::new(required_acks, ack_timeout, config.compression)
+                })
+                .add(state.topic_id(msg.topic), msg);
         }
         __produce_messages(&mut self.conn_pool, reqs, required_acks == 0)
     }

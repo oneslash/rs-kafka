@@ -258,6 +258,21 @@ impl ClientState {
         self.topic_partitions.contains_key(topic)
     }
 
+    /// The host of the partition leader, or why there is none.
+    pub fn leader_host(
+        &self,
+        topic: &str,
+        partition_id: i32,
+    ) -> std::result::Result<&str, KafkaCode> {
+        self.find_broker(topic, partition_id).ok_or_else(|| {
+            if self.contains_topic_partition(topic, partition_id) {
+                KafkaCode::LeaderNotAvailable
+            } else {
+                KafkaCode::UnknownTopicOrPartition
+            }
+        })
+    }
+
     pub fn contains_topic_partition(&self, topic: &str, partition_id: i32) -> bool {
         self.topic_partitions
             .get(topic)
