@@ -41,6 +41,8 @@ pub(crate) struct State {
     /// The leader's broker id for each partition.
     leaders: Vec<i32>,
     leader_epoch: i32,
+    /// How often the topic was created.
+    generation: u8,
     topic_id: TopicId,
     /// The record values stored in each partition.
     pub logs: Vec<Vec<Vec<u8>>>,
@@ -72,7 +74,8 @@ impl State {
 
     /// Deletes the topic and creates an empty one with the same name.
     pub fn recreate_topic(&mut self) {
-        self.topic_id = TopicId::from_bytes([2; 16]);
+        self.generation += 1;
+        self.topic_id = TopicId::from_bytes([self.generation; 16]);
         self.logs.iter_mut().for_each(Vec::clear);
         self.committed.clear();
     }
@@ -122,6 +125,7 @@ impl Cluster {
                 .collect(),
             leaders: leaders.to_vec(),
             leader_epoch: 1,
+            generation: 1,
             topic_id: TopicId::from_bytes([1; 16]),
             logs: vec![Vec::new(); leaders.len()],
             produce_results: HashMap::new(),
@@ -513,11 +517,16 @@ fn offset_fetch(state: &State, r: &mut Reader<'_>, w: &mut Writer<'_>) -> crate:
         w.array(topics, |w, (topic_id, partitions)| {
             w.uuid(*topic_id);
             w.array(partitions, |w, partition| {
+                let (offset, error) = if *topic_id == state.topic_id {
+                    (state.committed.get(partition).copied().unwrap_or(-1), 0)
+                } else {
+                    (-1, KafkaCode::UnknownTopicId.code())
+                };
                 w.i32(*partition);
-                w.i64(state.committed.get(partition).copied().unwrap_or(-1));
+                w.i64(offset);
                 w.i32(-1); // committed_leader_epoch
                 w.nullable_string(None)?; // metadata
-                w.i16(0); // error_code
+                w.i16(error);
                 w.tags();
                 Ok(())
             })?;

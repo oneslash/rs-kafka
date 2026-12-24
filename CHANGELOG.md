@@ -25,8 +25,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   - `FetchOffset::ByTime` no longer skips records which arrive during the lookup when no record matches the time.
 - **Recreated topics**: The consumer no longer commits the offsets of a deleted topic to a new topic with the same name, which made it skip messages.
   - `Consumer::commit_consumed` returns `KafkaCode::UnknownTopicId` for them. The next `poll` continues with the new topic as before. With brokers before Kafka 4.2 this works only after `poll` noticed the new topic, because they identify the topic of a commit by its name.
-  - `Consumer::consume_messageset` returns `KafkaCode::UnknownTopicId` for a message set of the old topic after `poll` moved to the new one.
-- **Negative offsets**: `Consumer::seek` and `Consumer::consume_message` return `KafkaCode::OffsetOutOfRange` for a negative offset. Before, `seek` with the -1 which `list_offsets` returns for no match moved the consumer to its fallback offset.
+  - `Consumer::consume_messageset` returns `KafkaCode::UnknownTopicId` for a message set of the old topic once the consumer noticed the new one.
+- **Negative offsets**: `Consumer::seek` and `Consumer::consume_message` return `KafkaCode::OffsetOutOfRange` for a negative offset. Before, `seek` with the -1 which `list_offsets` returns for no match made the next `poll` reset the position (see `with_auto_offset_reset`).
 - **`Consumer::last_consumed_message`**: Returns `None`, not `Some(-1)`, when the committed offset is 0.
 - **`Producer::send_all` results**: A retry after a partition leader moved no longer hides results.
   - When the metadata refresh or the retry fails, the results of the other partitions are returned, and the failed partitions report an error. `KafkaCode::NetworkException` means that it is unknown whether the records are stored.
