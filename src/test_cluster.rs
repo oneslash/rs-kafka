@@ -22,9 +22,10 @@ pub(crate) const PRODUCE: i16 = 0;
 pub(crate) const FETCH: i16 = 1;
 pub(crate) const LIST_OFFSETS: i16 = 2;
 pub(crate) const METADATA: i16 = 3;
+pub(crate) const OFFSET_COMMIT: i16 = 8;
+const OFFSET_FETCH: i16 = 9;
+const FIND_COORDINATOR: i16 = 10;
 const API_VERSIONS: i16 = 18;
-
-const TOPIC_ID: [u8; 16] = [1; 16];
 
 #[derive(Default)]
 struct Broker {
@@ -40,6 +41,9 @@ pub(crate) struct State {
     /// The leader's broker id for each partition.
     leaders: Vec<i32>,
     leader_epoch: i32,
+    /// How often the topic was created.
+    generation: u8,
+    topic_id: TopicId,
     /// The record values stored in each partition.
     pub logs: Vec<Vec<Vec<u8>>>,
     /// Results of the next `Produce` requests by partition, `None` is success.
@@ -52,6 +56,10 @@ pub(crate) struct State {
     /// Append this record when a `ListOffsets` request looks for a timestamp,
     /// after the lookup.
     pub append_after_time_lookup: Option<Vec<u8>>,
+    /// The committed offset by partition, for all groups.
+    pub committed: HashMap<i32, i64>,
+    /// Errors of the next `OffsetCommit` partition results.
+    pub commit_errors: VecDeque<KafkaCode>,
     /// Top-level `Metadata` error by broker id.
     pub metadata_errors: HashMap<i32, KafkaCode>,
     /// Number of requests received by api key.
@@ -62,6 +70,14 @@ impl State {
     pub fn set_leaders(&mut self, leaders: &[i32]) {
         self.leaders = leaders.to_vec();
         self.leader_epoch += 1;
+    }
+
+    /// Deletes the topic and creates an empty one with the same name.
+    pub fn recreate_topic(&mut self) {
+        self.generation += 1;
+        self.topic_id = TopicId::from_bytes([self.generation; 16]);
+        self.logs.iter_mut().for_each(Vec::clear);
+        self.committed.clear();
     }
 
     pub fn requests(&self, api_key: i16) -> usize {
@@ -109,11 +125,15 @@ impl Cluster {
                 .collect(),
             leaders: leaders.to_vec(),
             leader_epoch: 1,
+            generation: 1,
+            topic_id: TopicId::from_bytes([1; 16]),
             logs: vec![Vec::new(); leaders.len()],
             produce_results: HashMap::new(),
             fetch_error: None,
             list_offsets_errors: VecDeque::new(),
             append_after_time_lookup: None,
+            committed: HashMap::new(),
+            commit_errors: VecDeque::new(),
             metadata_errors: HashMap::new(),
             requests: HashMap::new(),
         }));
@@ -185,6 +205,9 @@ fn respond(id: i32, state: &mut State, req: &RawRequest) -> Vec<u8> {
         (PRODUCE, 13) => produce(id, state, &mut r, &mut w),
         (FETCH, 18) => fetch(id, state, &mut r, &mut w),
         (LIST_OFFSETS, _) => list_offsets(id, state, &mut r, &mut w),
+        (OFFSET_COMMIT, 10) => offset_commit(state, &mut r, &mut w),
+        (OFFSET_FETCH, 10) => offset_fetch(state, &mut r, &mut w),
+        (FIND_COORDINATOR, _) => find_coordinator(id, state, &mut r, &mut w),
         (METADATA, 13) => metadata(id, state, &mut w),
         other => panic!("unexpected request (api_key, version): {other:?}"),
     }
@@ -217,7 +240,7 @@ fn metadata(id: i32, state: &State, w: &mut Writer<'_>) -> crate::Result<()> {
     w.array_len(1)?;
     w.i16(0); // topic error_code
     w.nullable_string(Some(TOPIC))?;
-    w.uuid(TopicId::from_bytes(TOPIC_ID));
+    w.uuid(state.topic_id);
     w.bool(false); // is_internal
     let partitions: Vec<_> = (0..).zip(&state.leaders).collect();
     w.array(&partitions, |w, &(partition, &leader)| {
@@ -259,7 +282,7 @@ fn produce(
         Ok(partitions)
     })?;
     w.array(&topics, |w, partitions| {
-        w.uuid(TopicId::from_bytes(TOPIC_ID));
+        w.uuid(state.topic_id);
         w.array(partitions, |w, &partition| {
             let mut error = leader_error(id, state, partition);
             if error == 0
@@ -301,7 +324,7 @@ fn fetch(id: i32, state: &State, r: &mut Reader<'_>, w: &mut Writer<'_>) -> crat
     r.i32()?; // session_id
     r.i32()?; // session_epoch
     let topics = r.array(|r| {
-        r.uuid()?;
+        let topic_id = r.uuid()?;
         let partitions = r.array(|r| {
             let partition = r.i32()?;
             r.i32()?; // current_leader_epoch
@@ -313,18 +336,19 @@ fn fetch(id: i32, state: &State, r: &mut Reader<'_>, w: &mut Writer<'_>) -> crat
             Ok((partition, offset))
         })?;
         r.skip_tags()?;
-        Ok(partitions)
+        Ok((topic_id, partitions))
     })?;
     w.i32(0); // throttle_time_ms
     w.i16(0); // error_code
     w.i32(0); // session_id
-    w.array(&topics, |w, partitions| {
-        w.uuid(TopicId::from_bytes(TOPIC_ID));
+    w.array(&topics, |w, (topic_id, partitions)| {
+        w.uuid(*topic_id);
         w.array(partitions, |w, &(partition, offset)| {
             let log = &state.logs[usize::try_from(partition).unwrap()];
             let high_watermark = i64::try_from(log.len()).unwrap();
             let mut error = match state.fetch_error {
                 Some(code) => code.code(),
+                None if *topic_id != state.topic_id => KafkaCode::UnknownTopicId.code(),
                 None => leader_error(id, state, partition),
             };
             if error == 0 && !(0..=high_watermark).contains(&offset) {
@@ -401,6 +425,115 @@ fn list_offsets(
             w.tags();
             Ok(())
         })?;
+        w.tags();
+        Ok(())
+    })?;
+    w.tags();
+    Ok(())
+}
+
+fn find_coordinator(
+    id: i32,
+    state: &State,
+    r: &mut Reader<'_>,
+    w: &mut Writer<'_>,
+) -> crate::Result<()> {
+    r.read_exact(1)?; // key_type
+    let groups = r.array(|r| Ok(r.string()?.to_owned()))?;
+    w.i32(0); // throttle_time_ms
+    w.array(&groups, |w, group| {
+        w.string(group)?;
+        w.i32(id);
+        w.string("127.0.0.1")?;
+        w.i32(state.brokers[index(id)].port);
+        w.i16(0); // error_code
+        w.nullable_string(None)?; // error_message
+        w.tags();
+        Ok(())
+    })?;
+    w.tags();
+    Ok(())
+}
+
+fn offset_commit(state: &mut State, r: &mut Reader<'_>, w: &mut Writer<'_>) -> crate::Result<()> {
+    r.string()?; // group_id
+    r.i32()?; // generation_id_or_member_epoch
+    r.string()?; // member_id
+    r.nullable_string()?; // group_instance_id
+    let topics = r.array(|r| {
+        let topic_id = r.uuid()?;
+        let partitions = r.array(|r| {
+            let partition = r.i32()?;
+            let offset = r.i64()?;
+            r.i32()?; // committed_leader_epoch
+            r.nullable_string()?; // metadata
+            r.skip_tags()?;
+            Ok((partition, offset))
+        })?;
+        r.skip_tags()?;
+        Ok((topic_id, partitions))
+    })?;
+    w.i32(0); // throttle_time_ms
+    w.array(&topics, |w, (topic_id, partitions)| {
+        w.uuid(*topic_id);
+        w.array(partitions, |w, &(partition, offset)| {
+            let error = if *topic_id == state.topic_id {
+                state.commit_errors.pop_front()
+            } else {
+                Some(KafkaCode::UnknownTopicId)
+            };
+            if error.is_none() {
+                state.committed.insert(partition, offset);
+            }
+            w.i32(partition);
+            w.i16(error.map_or(0, KafkaCode::code));
+            w.tags();
+            Ok(())
+        })?;
+        w.tags();
+        Ok(())
+    })?;
+    w.tags();
+    Ok(())
+}
+
+fn offset_fetch(state: &State, r: &mut Reader<'_>, w: &mut Writer<'_>) -> crate::Result<()> {
+    let groups = r.array(|r| {
+        let group = r.string()?.to_owned();
+        r.nullable_string()?; // member_id
+        r.i32()?; // member_epoch
+        let topics = r.array(|r| {
+            let topic_id = r.uuid()?;
+            let partitions = r.array(Reader::i32)?;
+            r.skip_tags()?;
+            Ok((topic_id, partitions))
+        })?;
+        r.skip_tags()?;
+        Ok((group, topics))
+    })?;
+    w.i32(0); // throttle_time_ms
+    w.array(&groups, |w, (group, topics)| {
+        w.string(group)?;
+        w.array(topics, |w, (topic_id, partitions)| {
+            w.uuid(*topic_id);
+            w.array(partitions, |w, partition| {
+                let (offset, error) = if *topic_id == state.topic_id {
+                    (state.committed.get(partition).copied().unwrap_or(-1), 0)
+                } else {
+                    (-1, KafkaCode::UnknownTopicId.code())
+                };
+                w.i32(*partition);
+                w.i64(offset);
+                w.i32(-1); // committed_leader_epoch
+                w.nullable_string(None)?; // metadata
+                w.i16(error);
+                w.tags();
+                Ok(())
+            })?;
+            w.tags();
+            Ok(())
+        })?;
+        w.i16(0); // error_code
         w.tags();
         Ok(())
     })?;

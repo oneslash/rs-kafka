@@ -1298,6 +1298,22 @@ impl KafkaClient {
         J: AsRef<CommitOffset<'a>>,
         I: IntoIterator<Item = J>,
     {
+        self.internal_commit_offsets(group, offsets, true)
+    }
+
+    /// Like `commit_offsets`. Without `allow_recreated` it fails with
+    /// `UnknownTopicId` when a topic was recreated, instead of committing the
+    /// offsets to the new topic.
+    pub(crate) fn internal_commit_offsets<'a, J, I>(
+        &mut self,
+        group: &str,
+        offsets: I,
+        allow_recreated: bool,
+    ) -> Result<()>
+    where
+        J: AsRef<CommitOffset<'a>>,
+        I: IntoIterator<Item = J>,
+    {
         match self.config.offset_storage {
             Some(GroupOffsetStorage::Kafka) => {
                 let mut req = protocol::OffsetCommitRequest::new(group);
@@ -1319,7 +1335,13 @@ impl KafkaClient {
                     debug!("commit_offsets: no offsets provided");
                     Ok(())
                 } else {
-                    __commit_offsets(&mut req, &mut self.state, &mut self.conn_pool, &self.config)
+                    __commit_offsets(
+                        &mut req,
+                        allow_recreated,
+                        &mut self.state,
+                        &mut self.conn_pool,
+                        &self.config,
+                    )
                 }
             }
             None => Err(Error::UnsetOffsetStorage),
@@ -1597,6 +1619,7 @@ fn __refresh_metadata_no_auto_create<T: AsRef<str>>(
 
 fn __commit_offsets(
     req: &mut protocol::OffsetCommitRequest<'_, '_>,
+    allow_recreated: bool,
     state: &mut state::ClientState,
     conn_pool: &mut network::Connections,
     config: &ClientConfig,
@@ -1667,6 +1690,13 @@ fn __commit_offsets(
             );
             __refresh_metadata_no_auto_create(&topics, state, conn_pool, config)?;
             for tp in &mut req.topic_partitions {
+                if !allow_recreated
+                    && state
+                        .topic_id(tp.topic)
+                        .is_some_and(|id| tp.topic_id != Some(id))
+                {
+                    return Err(Error::Kafka(code));
+                }
                 for p in &tp.partitions {
                     if !state.contains_topic_partition(tp.topic, p.partition) {
                         return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
