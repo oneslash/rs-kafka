@@ -27,6 +27,8 @@ pub mod error;
 pub mod producer;
 mod protocol;
 #[cfg(test)]
+mod test_cluster;
+#[cfg(test)]
 mod test_support;
 mod utils;
 

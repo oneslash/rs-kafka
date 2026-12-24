@@ -63,7 +63,7 @@ use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::slice::from_ref;
 use std::time::Duration;
-use tracing::debug;
+use tracing::{debug, warn};
 use twox_hash::XxHash32;
 
 #[cfg(feature = "producer_timestamp")]
@@ -278,6 +278,9 @@ pub struct Producer<P = DefaultPartitioner> {
     client: KafkaClient,
     state: State<P>,
     config: Config,
+    /// A send failed with an I/O error, so a partition leader may be dead.
+    /// The next send refreshes the metadata first.
+    metadata_stale: bool,
 }
 
 struct State<P> {
@@ -334,6 +337,7 @@ impl<P> Producer<P> {
     pub fn refresh_metadata(&mut self) -> Result<()> {
         self.client.load_metadata_all()?;
         self.state.refresh_partitions(&self.client);
+        self.metadata_stale = false;
         Ok(())
     }
 
@@ -342,10 +346,38 @@ impl<P> Producer<P> {
         self.state.refresh_partitions(&self.client);
         Ok(())
     }
+
+    fn refresh_stale_metadata(&mut self) {
+        let topics: Vec<String> = self.state.partitions.keys().cloned().collect();
+        let topics: Vec<&str> = topics.iter().map(String::as_str).collect();
+        match self.refresh_topics_metadata(&topics) {
+            Ok(()) => self.metadata_stale = false,
+            // ~ not fatal: the known leaders may be reachable again
+            Err(e) => warn!("failed to refresh metadata after an I/O error: {}", e),
+        }
+    }
+
+    /// Sends the messages once. An I/O error is not retried, because the
+    /// broker may have stored the messages before the connection failed.
+    fn produce(&mut self, msgs: &[client::ProduceMessage<'_, '_>]) -> Result<Vec<ProduceConfirm>> {
+        let res = self.client.internal_produce_messages(
+            self.config.required_acks,
+            self.config.ack_timeout,
+            msgs,
+        );
+        if matches!(res, Err(Error::Io(_))) {
+            self.metadata_stale = true;
+        }
+        res
+    }
 }
 
 impl<P: Partitioner> Producer<P> {
     /// Synchronously send the specified message to Kafka.
+    ///
+    /// After an [`Error::Io`] it is unknown whether Kafka stored the message.
+    /// The producer does not send it again, but it looks for a new partition
+    /// leader at the start of the next send.
     pub fn send<K, V>(&mut self, rec: &Record<K, V>) -> Result<()>
     where
         K: AsBytes,
@@ -379,6 +411,8 @@ impl<P: Partitioner> Producer<P> {
     /// Synchronously send all of the specified messages to Kafka. To validate
     /// that all of the specified records have been successfully delivered,
     /// inspection of the offsets on the returned confirms is necessary.
+    ///
+    /// See [`Producer::send`] about [`Error::Io`].
     pub fn send_all<K, V>(&mut self, recs: &[Record<'_, K, V>]) -> Result<Vec<ProduceConfirm>>
     where
         K: AsBytes,
@@ -396,13 +430,12 @@ impl<P: Partitioner> Producer<P> {
         } else {
             None
         };
+        if self.metadata_stale {
+            self.refresh_stale_metadata();
+        }
         let mut resolved = self.resolve_records(recs, default_ts);
 
-        let mut confirms = match self.client.internal_produce_messages(
-            self.config.required_acks,
-            self.config.ack_timeout,
-            &resolved,
-        ) {
+        let mut confirms = match self.produce(&resolved) {
             Ok(confirms) => confirms,
             Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)) => {
                 // Topic or partition leader may have appeared or moved since
@@ -411,11 +444,7 @@ impl<P: Partitioner> Producer<P> {
                 let batch_topics = unique_topics(recs.iter().map(|r| r.topic));
                 self.refresh_topics_metadata(&batch_topics)?;
                 resolved = self.resolve_records(recs, default_ts);
-                self.client.internal_produce_messages(
-                    self.config.required_acks,
-                    self.config.ack_timeout,
-                    &resolved,
-                )?
+                self.produce(&resolved)?
             }
             Err(e) => return Err(e),
         };
@@ -471,11 +500,7 @@ impl<P: Partitioner> Producer<P> {
                 })
                 .collect();
             if !retry_msgs.is_empty() {
-                let retry_confirms = self.client.internal_produce_messages(
-                    self.config.required_acks,
-                    self.config.ack_timeout,
-                    &retry_msgs,
-                )?;
+                let retry_confirms = self.produce(&retry_msgs)?;
                 if !repartitioned.is_empty() {
                     for confirm in &mut confirms {
                         confirm.partition_confirms.retain(|pc| {
@@ -791,6 +816,7 @@ impl<P> Builder<P> {
             client,
             state,
             config: producer_config,
+            metadata_stale: false,
         })
     }
 }
@@ -1967,5 +1993,68 @@ mod default_partitioner_tests {
         let mut unknown = client::ProduceMessage::new("missing", -1, None, Some(b"v"));
         partitioner.partition(Topics::new(&topics), &mut unknown);
         assert_eq!(unknown.partition, -1);
+    }
+}
+
+#[cfg(test)]
+mod dead_leader_tests {
+    use super::{Producer, Record};
+    use crate::error::{Error, KafkaCode};
+    use crate::test_cluster::{Cluster, METADATA, PRODUCE, TOPIC};
+
+    #[test]
+    fn next_send_refreshes_metadata_after_leader_dies() {
+        let cluster = Cluster::start(2, &[2]);
+        let record = Record::from_value(TOPIC, "x");
+        let mut producer = Producer::from_hosts(cluster.host(1)).create().unwrap();
+        producer.send(&record).unwrap();
+
+        {
+            let mut state = cluster.state();
+            state.stop(2);
+            state.set_leaders(&[1]);
+            state.requests.clear();
+        }
+        // The broker may have stored the record, so it must not be sent again.
+        assert!(matches!(producer.send(&record), Err(Error::Io(_))));
+        assert_eq!(cluster.state().requests(PRODUCE), 0);
+        assert_eq!(cluster.state().requests(METADATA), 0);
+
+        producer.send(&record).unwrap();
+        producer.send(&record).unwrap();
+        assert_eq!(cluster.state().requests(PRODUCE), 2);
+        assert_eq!(cluster.state().requests(METADATA), 1);
+    }
+
+    #[test]
+    fn failed_metadata_refresh_is_repeated_on_next_send() {
+        let cluster = Cluster::start(2, &[2]);
+        let record = Record::from_value(TOPIC, "x");
+        let mut producer = Producer::from_hosts(cluster.host(1)).create().unwrap();
+
+        {
+            let mut state = cluster.state();
+            state.stop(2);
+            for broker in [1, 2] {
+                state
+                    .metadata_errors
+                    .insert(broker, KafkaCode::BrokerNotAvailable);
+            }
+        }
+        assert!(matches!(producer.send(&record), Err(Error::Io(_))));
+        assert!(matches!(producer.send(&record), Err(Error::Io(_))));
+
+        // The same leader comes back: no metadata is necessary to reach it.
+        cluster.state().restart(2);
+        producer.send(&record).unwrap();
+
+        {
+            let mut state = cluster.state();
+            state.metadata_errors.clear();
+            state.requests.clear();
+        }
+        producer.send(&record).unwrap();
+        producer.send(&record).unwrap();
+        assert_eq!(cluster.state().requests(METADATA), 1);
     }
 }

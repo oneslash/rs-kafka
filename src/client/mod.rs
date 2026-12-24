@@ -1547,6 +1547,8 @@ fn __fetch_metadata_with_auto_create<T: AsRef<str>>(
             hosts.push(host);
         }
     }
+    // ~ prefer brokers we are connected to, a bootstrap host may be dead
+    hosts.sort_by_key(|host| !conn_pool.is_connected(host));
 
     let req =
         protocol::MetadataRequest::new_with_auto_topic_creation(topics, allow_auto_topic_creation);
@@ -1554,7 +1556,13 @@ fn __fetch_metadata_with_auto_create<T: AsRef<str>>(
         debug!("fetch_metadata: requesting metadata from {}", host);
         let now = Instant::now();
         match conn_pool.send_receive(host, now, &req) {
-            Ok(response) => return Ok(response),
+            Ok(response) => match KafkaCode::from_code(response.error) {
+                None => return Ok(response),
+                Some(code) => {
+                    debug!("fetch_metadata: {} returned {:?}", host, code);
+                    last_error = Some(Error::Kafka(code));
+                }
+            },
             Err(e) => {
                 debug!(
                     "fetch_metadata: failed to request metadata from {}: {}",
@@ -2458,6 +2466,49 @@ mod tests {
         assert!(matches!(
             client.producer_timestamp(),
             Some(super::ProducerTimestamp::LogAppendTime)
+        ));
+    }
+
+    #[test]
+    fn metadata_refresh_uses_connected_brokers_first() {
+        use crate::client::FetchPartition;
+        use crate::test_cluster::{Cluster, TOPIC};
+
+        let cluster = Cluster::start(2, &[2]);
+        let mut client = KafkaClient::new(cluster.host(1));
+        client.load_metadata_all().unwrap();
+        client
+            .fetch_messages([FetchPartition::new(TOPIC, 0, 0)])
+            .unwrap();
+
+        // The bootstrap broker is dead and has no pooled connection any more.
+        cluster.state().stop(1);
+        client.conn_pool.invalidate(&cluster.host(1)[0]);
+        client.load_metadata_all().unwrap();
+        assert_eq!(cluster.state().connects(1), 1);
+    }
+
+    #[test]
+    fn metadata_refresh_tries_next_broker_after_top_level_error() {
+        use crate::test_cluster::Cluster;
+
+        let cluster = Cluster::start(2, &[2]);
+        let mut client = KafkaClient::new(cluster.host(1));
+        client.load_metadata_all().unwrap();
+
+        cluster
+            .state()
+            .metadata_errors
+            .insert(1, KafkaCode::RebootstrapRequired);
+        client.load_metadata_all().unwrap();
+
+        cluster
+            .state()
+            .metadata_errors
+            .insert(2, KafkaCode::RebootstrapRequired);
+        assert!(matches!(
+            client.load_metadata_all(),
+            Err(Error::Kafka(KafkaCode::RebootstrapRequired))
         ));
     }
 }

@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, trace, warn};
@@ -22,6 +22,27 @@ use crate::protocol::{
     self, ApiVersionsRequest, BrokerApiVersions, Request, SaslAuthenticateRequest,
     SaslHandshakeRequest,
 };
+
+/// The time to wait for a TCP connection to one resolved address of a broker.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Like `TcpStream::connect`, but does not wait for the much longer timeout of
+/// the operating system when an address does not answer.
+fn connect_tcp(host: &str) -> io::Result<TcpStream> {
+    let mut last_error = None;
+    for addr in host.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "could not resolve to any addresses",
+        )
+    }))
+}
 
 // --------------------------------------------------------------------
 
@@ -255,6 +276,10 @@ impl Connections {
         }
     }
 
+    pub(crate) fn is_connected(&self, host: &str) -> bool {
+        self.conns.contains_key(host)
+    }
+
     /// Attempts `send_receive` across pooled hosts first, then `fallback_hosts`.
     pub(crate) fn send_receive_any<R: Request>(
         &mut self,
@@ -301,7 +326,7 @@ impl Connections {
         Ok(())
     }
 
-    fn invalidate(&mut self, host: &str) {
+    pub(crate) fn invalidate(&mut self, host: &str) {
         if let Some(mut conn) = self.conns.remove(host) {
             debug!("Evicting failed connection: {:?}", conn.item);
             let _ = conn.item.shutdown();
@@ -614,7 +639,7 @@ impl KafkaConnection {
 
     #[cfg(not(any(feature = "rustls", feature = "openssl")))]
     fn new(id: u32, host: &str, rw_timeout: Option<Duration>) -> Result<KafkaConnection> {
-        KafkaConnection::from_stream(TcpStream::connect(host)?, id, host, rw_timeout)
+        KafkaConnection::from_stream(connect_tcp(host)?, id, host, rw_timeout)
     }
 
     #[cfg(any(feature = "rustls", feature = "openssl"))]
@@ -624,7 +649,7 @@ impl KafkaConnection {
         rw_timeout: Option<Duration>,
         security: Option<&SecurityConfig>,
     ) -> Result<KafkaConnection> {
-        let stream = TcpStream::connect(host)?;
+        let stream = connect_tcp(host)?;
         let stream = match security {
             Some(security) => KafkaStream::Tls(tls::connect(host, stream, rw_timeout, security)?),
             None => KafkaStream::Plain(stream),
