@@ -278,8 +278,9 @@ pub struct Producer<P = DefaultPartitioner> {
     client: KafkaClient,
     state: State<P>,
     config: Config,
-    /// A send failed with an I/O error, so a partition leader may be dead, or
-    /// a metadata refresh failed. The next send refreshes the metadata first.
+    /// The known partition leaders may be wrong: a send failed with an I/O
+    /// error, a metadata refresh failed, or a leader moved again during a
+    /// retry. The next send refreshes the metadata first.
     metadata_stale: bool,
 }
 
@@ -505,7 +506,7 @@ impl<P: Partitioner> Producer<P> {
         // ~ the partition each of `retry_msgs` was sent to before
         let mut old_partitions = Vec::new();
         // ~ the errors of the retry by old partition
-        let mut errors = HashMap::new();
+        let mut errors = BTreeMap::new();
         for (rec, msg) in recs.iter().zip(sent) {
             let old_partition = (msg.topic.to_owned(), msg.partition);
             if !stale.contains(&old_partition) {
@@ -546,6 +547,13 @@ impl<P: Partitioner> Producer<P> {
             }
             Err(e) => return Err(e),
         };
+
+        if retried
+            .values()
+            .any(|result| result.is_err_and(KafkaCode::invalidates_metadata))
+        {
+            self.metadata_stale = true;
+        }
 
         for (msg, old_partition) in retry_msgs.iter().zip(old_partitions) {
             results.remove(&old_partition);
@@ -970,7 +978,7 @@ pub type DefaultHasher = XxHash32;
 ///   the multiple partitions.  In particular, it tries to distribute
 ///   such messages across the "available" partitions in a round robin
 ///   fashion.  "Available" it this context means partitions with a
-///   known leader.
+///   known leader.  If no partition is available, it picks partition 0.
 ///
 /// This behavior may not suffice every workload.  If your application
 /// is dependent on a particular distribution scheme different from
@@ -1050,6 +1058,10 @@ impl<H: BuildHasher> Partitioner for DefaultPartitioner<H> {
                 // ~ update internal state so that the next time we choose
                 // a different partition
                 self.cntr = self.cntr.wrapping_add(1);
+            } else if partitions.num_all() > 0 {
+                // ~ the topic exists, so let the send fail with
+                // `LeaderNotAvailable` for a real partition
+                rec.partition = 0;
             }
         }
     }
@@ -2119,6 +2131,30 @@ mod retry_results_tests {
     }
 
     #[test]
+    fn next_send_refreshes_metadata_when_leader_moves_again_during_retry() {
+        let cluster = Cluster::start(3, &[1, 1]);
+        let mut producer = producer(&cluster);
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, 2]);
+            state
+                .produce_results
+                .insert(1, [Some(KafkaCode::NotLeaderForPartition)].into());
+        }
+        assert_eq!(
+            send_all(&mut producer, &pinned()),
+            [(0, Ok(0)), (1, Err(KafkaCode::NotLeaderForPartition))]
+        );
+
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, 3]);
+            state.stop(2);
+        }
+        assert_eq!(send_all(&mut producer, &pinned()), [(0, Ok(1)), (1, Ok(0))]);
+    }
+
+    #[test]
     fn keeps_results_when_a_partition_has_no_leader() {
         let cluster = Cluster::start(1, &[1, 1]);
         let mut producer = producer(&cluster);
@@ -2269,11 +2305,15 @@ mod retry_results_tests {
     #[test]
     fn reports_leader_not_available_for_partition_without_leader() {
         let cluster = Cluster::start(1, &[-1]);
-        let result = producer(&cluster).send(&Record::from_value(TOPIC, "x").with_partition(0));
-        assert!(matches!(
-            result,
-            Err(Error::Kafka(KafkaCode::LeaderNotAvailable))
-        ));
+        for record in [
+            Record::from_value(TOPIC, "x"),
+            Record::from_value(TOPIC, "x").with_partition(0),
+        ] {
+            assert!(matches!(
+                producer(&cluster).send(&record),
+                Err(Error::Kafka(KafkaCode::LeaderNotAvailable))
+            ));
+        }
         assert_eq!(cluster.state().requests(PRODUCE), 0);
     }
 }
