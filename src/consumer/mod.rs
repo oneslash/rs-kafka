@@ -70,6 +70,7 @@ use crate::client::fetch;
 use crate::client::{CommitOffset, FetchPartition, KafkaClient};
 use crate::error::{Error, KafkaCode, Result};
 use crate::protocol;
+use crate::utils::TopicId;
 
 // public re-exports
 pub use self::builder::Builder;
@@ -464,10 +465,25 @@ impl Consumer {
     ///
     /// This makes the consumer resets its fetch offsets to the nearest offsets after the
     /// timestamp.
+    ///
+    /// A negative offset is an error and leaves the position unchanged. Note
+    /// that `list_offsets` returns the offset -1 for a partition without a
+    /// message at or after the given timestamp.
+    ///
+    /// This changes only the position to fetch from, not the offsets marked as
+    /// consumed. After a seek backward, `commit_consumed` commits nothing for
+    /// this partition until a message later than the last consumed one is
+    /// marked as consumed. To move the committed offset backward use
+    /// `KafkaClient::commit_offset` and create a new consumer.
     pub fn seek(&mut self, topic: &str, partition: i32, offset: i64) -> Result<()> {
         self.reconcile_topic_ids();
         let topic_ref = self.state.topic_ref(topic);
         match topic_ref {
+            Some(_) if offset < 0 => Err(Error::TopicPartitionError {
+                topic_name: topic.to_string(),
+                partition_id: partition,
+                error_code: KafkaCode::OffsetOutOfRange,
+            }),
             Some(topic_ref) => {
                 let tp = TopicPartition {
                     topic_ref,
@@ -727,6 +743,8 @@ impl Consumer {
                 })
             })
             .map(|co| co.offset)
+            // ~ -1 stands for the committed offset 0: nothing is consumed yet
+            .filter(|&offset| offset >= 0)
     }
 
     /// Marks the message at the specified offset in the specified
@@ -739,7 +757,11 @@ impl Consumer {
     /// every consumed message.
     ///
     /// Results in an error if the specified topic partition is not
-    /// being consumed by this consumer.
+    /// being consumed by this consumer, or if the offset is negative.
+    ///
+    /// Note: this method can't know whether the offset belongs to a
+    /// topic which was deleted and recreated since the message was
+    /// fetched. `Consumer::consume_messageset` detects this.
     pub fn consume_message(&mut self, topic: &str, partition: i32, offset: i64) -> Result<()> {
         let topic_ref = self
             .state
@@ -752,6 +774,9 @@ impl Consumer {
         };
         if !self.state.fetch_offsets.contains_key(&tp) {
             return Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition));
+        }
+        if offset < 0 {
+            return Err(Error::Kafka(KafkaCode::OffsetOutOfRange));
         }
         match self.state.consumed_offsets.entry(tp) {
             Entry::Vacant(v) => {
@@ -774,8 +799,20 @@ impl Consumer {
     /// A convenience method to mark the given message set consumed as a
     /// whole by the caller. This is equivalent to marking the last
     /// message of the given set as consumed.
+    ///
+    /// Results in `KafkaCode::UnknownTopicId` if the topic was deleted
+    /// and recreated since the message set was fetched.
     pub fn consume_messageset(&mut self, msgs: &MessageSet<'_>) -> Result<()> {
         if let Some(last) = msgs.messages().last() {
+            let current_id = self
+                .state
+                .topic_ref(msgs.topic())
+                .and_then(|topic_ref| self.state.known_topic_ids.get(&topic_ref));
+            if let (Some(id), Some(current_id)) = (&msgs.topic_id, current_id)
+                && id != current_id
+            {
+                return Err(Error::Kafka(KafkaCode::UnknownTopicId));
+            }
             self.consume_message(msgs.topic(), msgs.partition(), last.offset)
         } else {
             Ok(())
@@ -784,6 +821,15 @@ impl Consumer {
 
     /// Persists the so-far "marked as consumed" messages (on behalf
     /// of this consumer's group for the underlying topic - if any.)
+    ///
+    /// Results in `KafkaCode::UnknownTopicId` if a topic was deleted
+    /// and recreated: the messages consumed from the old topic are not
+    /// committed to the new one. `Consumer::poll` continues with the
+    /// new topic according to `Builder::with_auto_offset_reset`.
+    ///
+    /// Note: brokers before Kafka 4.2 identify the topic of a commit only
+    /// by its name. With them, a recreated topic is detected only once
+    /// `Consumer::poll` has noticed it.
     ///
     /// See also `Consumer::consume_message` and
     /// `Consumer::consume_messageset`.
@@ -796,13 +842,19 @@ impl Consumer {
             self.config.group,
             self.state.consumed_offsets_debug()
         );
+        self.reconcile_topic_ids();
         let (client, state) = (&mut self.client, &mut self.state);
-        client.commit_offsets(
+        // ~ until its reset, the offsets of a recreated topic are the ones of
+        // the old topic
+        let fetch_offsets = &state.fetch_offsets;
+        let is_current =
+            |tp: &TopicPartition| fetch_offsets.get(tp).is_some_and(|fs| !fs.needs_reset);
+        client.internal_commit_offsets(
             &self.config.group,
             state
                 .consumed_offsets
                 .iter()
-                .filter(|&(_, o)| o.dirty)
+                .filter(|&(tp, o)| o.dirty && is_current(tp))
                 .map(|(tp, o)| {
                     let topic = state.topic_name(tp.topic_ref);
 
@@ -813,11 +865,18 @@ impl Consumer {
                     // https://kafka.apache.org/090/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html
                     CommitOffset::new(topic, tp.partition, o.offset.saturating_add(1))
                 }),
+            false,
         )?;
-        for co in state.consumed_offsets.values_mut() {
-            if co.dirty {
+        let mut recreated = false;
+        for (tp, co) in &mut state.consumed_offsets {
+            if is_current(tp) {
                 co.dirty = false;
+            } else {
+                recreated |= co.dirty;
             }
+        }
+        if recreated {
+            return Err(Error::Kafka(KafkaCode::UnknownTopicId));
         }
         Ok(())
     }
@@ -859,17 +918,12 @@ impl<'a> IntoIterator for &'a MessageSets {
     type IntoIter = MessageSetsIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let mut responses = self.responses.iter();
-        let mut topics = responses.next().map(|r| r.topics().iter());
-        let (curr_topic, partitions) = topics
-            .as_mut()
-            .and_then(Iterator::next)
-            .map_or(("", None), |t| (t.topic(), Some(t.partitions().iter())));
         MessageSetsIter {
-            responses,
-            topics,
-            curr_topic,
-            partitions,
+            responses: self.responses.iter(),
+            topics: None,
+            curr_topic: "",
+            curr_topic_id: None,
+            partitions: None,
         }
     }
 }
@@ -878,6 +932,7 @@ impl<'a> IntoIterator for &'a MessageSets {
 /// partition.
 pub struct MessageSet<'a> {
     topic: &'a str,
+    topic_id: Option<TopicId>,
     partition: i32,
     messages: &'a [Message<'a>],
 }
@@ -907,6 +962,7 @@ pub struct MessageSetsIter<'a> {
     responses: slice::Iter<'a, fetch::Response>,
     topics: Option<slice::Iter<'a, fetch::Topic<'a>>>,
     curr_topic: &'a str,
+    curr_topic_id: Option<TopicId>,
     partitions: Option<slice::Iter<'a, fetch::Partition<'a>>>,
 }
 
@@ -927,6 +983,7 @@ impl<'a> Iterator for MessageSetsIter<'a> {
                 {
                     return Some(MessageSet {
                         topic: self.curr_topic,
+                        topic_id: self.curr_topic_id,
                         partition: p.partition(),
                         messages,
                     });
@@ -936,12 +993,12 @@ impl<'a> Iterator for MessageSetsIter<'a> {
             // ~ then the next available topic
             if let Some(t) = self.topics.as_mut().and_then(Iterator::next) {
                 self.curr_topic = t.topic();
+                self.curr_topic_id = t.id;
                 self.partitions = Some(t.partitions().iter());
                 continue;
             }
             // ~ then the next available response
             if let Some(r) = self.responses.next() {
-                self.curr_topic = "";
                 self.topics = Some(r.topics().iter());
                 continue;
             }
@@ -2613,5 +2670,160 @@ mod offset_lookup_tests {
             .create()
             .unwrap();
         assert_eq!(poll_offsets(&mut consumer), [(0, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod consumed_offset_tests {
+    use super::Consumer;
+    use crate::client::{FetchOffset, GroupOffsetStorage};
+    use crate::error::{Error, KafkaCode};
+    use crate::test_cluster::{Cluster, OFFSET_COMMIT, TOPIC};
+
+    /// A cluster with one partition of `num_records` records.
+    fn cluster(num_records: usize) -> Cluster {
+        let cluster = Cluster::start(1, &[1]);
+        cluster.state().logs[0] = vec![b"x".to_vec(); num_records];
+        cluster
+    }
+
+    fn consumer(cluster: &Cluster, auto_offset_reset: Option<FetchOffset>) -> Consumer {
+        Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_group("g".to_owned())
+            .with_offset_storage(Some(GroupOffsetStorage::Kafka))
+            .with_fallback_offset(FetchOffset::Earliest)
+            .with_auto_offset_reset(auto_offset_reset)
+            .create()
+            .unwrap()
+    }
+
+    fn assert_code(result: crate::Result<()>, expected: KafkaCode) {
+        let err = result.unwrap_err();
+        assert_eq!(super::unwrap_kafka_code(&err), Some(expected), "{err:?}");
+    }
+
+    #[test]
+    fn negative_offsets_are_rejected() {
+        let cluster = cluster(1);
+        let mut consumer = consumer(&cluster, Some(FetchOffset::Earliest));
+
+        // -1 is what `KafkaClient::list_offsets` returns for no match.
+        assert_code(consumer.seek(TOPIC, 0, -1), KafkaCode::OffsetOutOfRange);
+        assert_code(
+            consumer.consume_message(TOPIC, 0, -1),
+            KafkaCode::OffsetOutOfRange,
+        );
+        // The position is unchanged and there is nothing to commit.
+        assert!(!consumer.poll().unwrap().is_empty());
+        consumer.commit_consumed().unwrap();
+        assert_eq!(cluster.state().requests(OFFSET_COMMIT), 0);
+    }
+
+    #[test]
+    fn committed_offset_zero_means_nothing_consumed() {
+        let cluster = cluster(1);
+        cluster.state().committed.insert(0, 0);
+        let mut consumer = consumer(&cluster, None);
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
+
+        consumer.consume_message(TOPIC, 0, 0).unwrap();
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), Some(0));
+        consumer.commit_consumed().unwrap();
+        assert_eq!(cluster.state().committed[&0], 1);
+    }
+
+    #[test]
+    fn progress_is_not_committed_to_a_recreated_topic() {
+        let cluster = cluster(5);
+        let mut consumer = consumer(&cluster, Some(FetchOffset::Earliest));
+        consumer.consume_message(TOPIC, 0, 4).unwrap();
+        cluster.state().recreate_topic();
+
+        // The first commit finds the new topic, the second one knows it.
+        for _ in 0..2 {
+            assert_code(consumer.commit_consumed(), KafkaCode::UnknownTopicId);
+            assert!(cluster.state().committed.is_empty());
+        }
+
+        // The next poll starts to read the new topic.
+        cluster.state().logs[0].push(b"new".to_vec());
+        for ms in &consumer.poll().unwrap() {
+            consumer.consume_messageset(&ms).unwrap();
+        }
+        consumer.commit_consumed().unwrap();
+        assert_eq!(cluster.state().committed[&0], 1);
+    }
+
+    #[test]
+    fn progress_is_not_committed_while_a_reset_is_pending() {
+        let cluster = cluster(5);
+        let mut consumer = consumer(&cluster, None);
+        consumer.consume_message(TOPIC, 0, 4).unwrap();
+        cluster.state().recreate_topic();
+
+        assert!(matches!(
+            consumer.poll(),
+            Err(Error::Kafka(KafkaCode::UnknownTopicId))
+        ));
+        assert_code(consumer.commit_consumed(), KafkaCode::UnknownTopicId);
+        assert!(cluster.state().committed.is_empty());
+
+        consumer.seek(TOPIC, 0, 0).unwrap();
+        consumer.commit_consumed().unwrap();
+        assert!(cluster.state().committed.is_empty());
+    }
+
+    #[test]
+    fn a_pending_reset_does_not_block_other_partitions() {
+        let cluster = Cluster::start(1, &[1, 1]);
+        cluster.state().logs = vec![vec![b"x".to_vec(); 5]; 2];
+        let mut consumer = consumer(&cluster, None);
+        consumer.consume_message(TOPIC, 0, 4).unwrap();
+        consumer.consume_message(TOPIC, 1, 4).unwrap();
+        cluster.state().recreate_topic();
+        consumer.poll().unwrap_err();
+
+        consumer.seek(TOPIC, 0, 0).unwrap();
+        consumer.consume_message(TOPIC, 0, 0).unwrap();
+        assert_code(consumer.commit_consumed(), KafkaCode::UnknownTopicId);
+        assert_eq!(cluster.state().committed, [(0, 1)].into());
+
+        // Only the progress of the old topic is left.
+        assert_code(consumer.commit_consumed(), KafkaCode::UnknownTopicId);
+        assert_eq!(cluster.state().requests(OFFSET_COMMIT), 1);
+    }
+
+    #[test]
+    fn old_messages_are_not_consumed_on_a_recreated_topic() {
+        let cluster = cluster(5);
+        let mut consumer = consumer(&cluster, Some(FetchOffset::Earliest));
+        let old = consumer.poll().unwrap();
+        {
+            let mut state = cluster.state();
+            state.recreate_topic();
+            state.logs[0].push(b"new".to_vec());
+        }
+        let new = consumer.poll().unwrap();
+
+        for ms in &old {
+            assert_code(consumer.consume_messageset(&ms), KafkaCode::UnknownTopicId);
+        }
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), None);
+        for ms in &new {
+            consumer.consume_messageset(&ms).unwrap();
+        }
+        assert_eq!(consumer.last_consumed_message(TOPIC, 0), Some(0));
+    }
+
+    #[test]
+    fn commit_is_retried_when_the_topic_is_the_same() {
+        let cluster = cluster(5);
+        let mut consumer = consumer(&cluster, None);
+        consumer.consume_message(TOPIC, 0, 4).unwrap();
+        // The coordinator doesn't know the topic id yet.
+        cluster.state().commit_errors = [KafkaCode::UnknownTopicId].into();
+        consumer.commit_consumed().unwrap();
+        assert_eq!(cluster.state().committed[&0], 5);
     }
 }

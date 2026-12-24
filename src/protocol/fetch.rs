@@ -349,7 +349,9 @@ impl Response {
 /// which messages were requested.
 #[derive(Debug)]
 pub struct Topic<'a> {
-    topic: String,
+    name: String,
+    /// The id sent by the broker, `None` before v13.
+    pub(crate) id: Option<TopicId>,
     partitions: Vec<Partition<'a>>,
 }
 
@@ -361,20 +363,21 @@ impl<'a> Topic<'a> {
         validate_crc: bool,
         max_decompressed_bytes: usize,
     ) -> Result<Topic<'a>> {
-        let (name, preqs) = if version >= 13 {
+        let (name, id, preqs) = if version >= 13 {
             let topic_id = r.uuid()?;
             let (resolved_name, preqs) = reqs.get_by_id(topic_id).ok_or(Error::CodecError)?;
-            (resolved_name.to_owned(), Some(preqs))
+            (resolved_name.to_owned(), Some(topic_id), Some(preqs))
         } else {
             let name = r.string()?.to_owned();
             let preqs = reqs.get(&name);
-            (name, preqs)
+            (name, None, preqs)
         };
         let partitions =
             r.array(|r| Partition::read(r, preqs, validate_crc, max_decompressed_bytes))?;
         r.skip_tags()?;
         Ok(Topic {
-            topic: name,
+            name,
+            id,
             partitions,
         })
     }
@@ -383,7 +386,7 @@ impl<'a> Topic<'a> {
     #[inline]
     #[must_use]
     pub fn topic(&self) -> &str {
-        &self.topic
+        &self.name
     }
 
     /// Provides an iterator over all the partitions of this topic for

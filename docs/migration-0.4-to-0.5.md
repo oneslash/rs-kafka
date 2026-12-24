@@ -77,7 +77,7 @@ When a subscribed topic is deleted and recreated while a `Consumer` is running, 
 
 For lower-level `KafkaClient` usage:
 
-- `KafkaClient::commit_offsets`, `fetch_group_offsets`, and `fetch_group_topic_offset` automatically refresh metadata and retry once on `UnknownTopicId` / `InconsistentTopicId`. Note: if offsets accumulated from a deleted topic are committed before `Consumer::poll()` observes the recreation, the retry can commit those old offsets against the recreated topic's new `TopicId`.
+- `KafkaClient::commit_offsets`, `fetch_group_offsets`, and `fetch_group_topic_offset` automatically refresh metadata and retry once on `UnknownTopicId` / `InconsistentTopicId`. Note: if offsets accumulated from a deleted topic are committed before `Consumer::poll()` observes the recreation, the retry can commit those old offsets against the recreated topic's new `TopicId`. Since 0.6.2 this applies only to direct `KafkaClient` calls: `Consumer::commit_consumed` returns `UnknownTopicId` instead (with brokers before Kafka 4.2 only after `Consumer::poll()` observed the recreation).
 - `KafkaClient::fetch_messages` is a low-level single-shot RPC and surfaces per-partition `UnknownTopicId` directly; callers should refresh metadata with `load_metadata` before retrying.
 
 ## New metadata APIs
