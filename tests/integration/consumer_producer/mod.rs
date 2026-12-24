@@ -8,8 +8,6 @@ use kafkang::consumer::Consumer;
 use kafkang::producer::Record;
 use kafkang::producer::{Producer, RequiredAcks};
 
-use rand::RngCore;
-
 const RANDOM_MESSAGE_SIZE: usize = 32;
 
 pub fn test_producer() -> Producer {
@@ -72,10 +70,9 @@ pub fn test_consumer_with_client(mut client: KafkaClient) -> Consumer {
 /// the given producer.
 fn send_random_messages(producer: &mut Producer, topic: &str, num_messages: u32) {
     let mut random_message_buf = [0u8; RANDOM_MESSAGE_SIZE];
-    let mut rng = rand::thread_rng();
 
     for _ in 0..num_messages {
-        rng.fill_bytes(&mut random_message_buf);
+        rand::fill(&mut random_message_buf);
         producer
             .send(&Record::from_value(topic, &random_message_buf[..]))
             .unwrap();

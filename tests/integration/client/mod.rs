@@ -247,8 +247,6 @@ fn test_produce_fetch_messages() {
 /// socket path does not exhibit the same per-write plaintext cap.
 #[test]
 fn test_produce_fetch_large_frame_over_tls_c2() {
-    use rand::RngCore;
-
     let _ = tracing_subscriber::fmt::try_init();
 
     let mode = secure_mode();
@@ -260,7 +258,7 @@ fn test_produce_fetch_large_frame_over_tls_c2() {
     // under the broker's default ~1 MiB `max.message.bytes`.
     const VALUE_LEN: usize = 256 * 1024;
     let mut value = vec![0u8; VALUE_LEN];
-    rand::thread_rng().fill_bytes(&mut value);
+    rand::fill(&mut value);
 
     let partition = TEST_TOPIC_PARTITIONS[0];
     let mut client = new_ready_kafka_client();
