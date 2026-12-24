@@ -443,8 +443,8 @@ impl<P: Partitioner> Producer<P> {
                 .zip(resolved.iter())
                 .filter(|(_, m)| stale_partitions.contains(&(m.topic.to_owned(), m.partition)))
                 .map(|(r, m)| {
-                    let needs_repartition = if r.partition < 0 {
-                        match self.client.topics().partitions(m.topic) {
+                    let needs_repartition = r.partition < 0
+                        && match self.client.topics().partitions(m.topic) {
                             None => true,
                             Some(ps) => match ps.partition(m.partition) {
                                 None => true,
@@ -454,10 +454,7 @@ impl<P: Partitioner> Producer<P> {
                                         && !ps.available_ids().is_empty()
                                 }
                             },
-                        }
-                    } else {
-                        false
-                    };
+                        };
                     if needs_repartition {
                         repartitioned.insert((m.topic, m.partition));
                         let mut re_resolved = client::ProduceMessage {
@@ -714,6 +711,7 @@ impl<P> Builder<P> {
 
     #[cfg(feature = "producer_timestamp")]
     #[deprecated(
+        since = "0.6.0",
         note = "Kafka brokers assign LogAppendTime via topic config `message.timestamp.type`; outgoing v2 batches are always encoded as CreateTime. Use `Record::with_timestamp` for per-record timestamps."
     )]
     #[allow(deprecated)]

@@ -113,7 +113,21 @@ fn validate_stream(mut stream: &[u8]) -> Result<&[u8]> {
     Ok(stream)
 }
 
-pub(crate) fn uncompress_xerial_limited(src: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
+/// Decompresses the snappy records of a batch. Java clients use the xerial
+/// framing; librdkafka writes a single raw snappy block without a header.
+///
+/// `MAGIC` cannot start a valid raw block (its first element is a copy with
+/// nothing to copy from), so the two formats cannot be confused.
+pub(crate) fn uncompress_limited(src: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
+    if src.starts_with(MAGIC) {
+        return uncompress_xerial_limited(src, max_output_size);
+    }
+    let mut out = Vec::new();
+    uncompress_to_limit(src, &mut out, max_output_size)?;
+    Ok(out)
+}
+
+fn uncompress_xerial_limited(src: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
     let mut stream = validate_stream(src)?;
     let mut out = Vec::new();
     while !stream.is_empty() {
@@ -139,7 +153,10 @@ pub(crate) fn uncompress_xerial_limited(src: &[u8], max_output_size: usize) -> R
 mod tests {
     use std::str;
 
-    use super::{MAGIC, compress, compress_xerial, uncompress_xerial_limited, validate_stream};
+    use super::{
+        MAGIC, compress, compress_xerial, uncompress_limited, uncompress_xerial_limited,
+        validate_stream,
+    };
     use crate::error::Error;
 
     static ORIGINAL: &str = include_str!("../../test-data/fetch1.txt");
@@ -275,6 +292,56 @@ mod tests {
             bad.extend_from_slice(&bad_len.to_be_bytes());
             assert!(matches!(
                 uncompress_xerial_limited(&bad, 1024),
+                Err(Error::InvalidSnappy(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_uncompress_limited_accepts_raw_block_and_xerial_framing() {
+        let raw = compress(ORIGINAL.as_bytes()).unwrap();
+        for src in [raw.as_slice(), COMPRESSED] {
+            let decoded = uncompress_limited(src, ORIGINAL.len()).unwrap();
+            assert_eq!(str::from_utf8(&decoded).unwrap(), ORIGINAL);
+
+            assert!(matches!(
+                uncompress_limited(src, ORIGINAL.len() - 1),
+                Err(Error::DecompressionLimitExceeded { limit }) if limit == ORIGINAL.len() - 1
+            ));
+        }
+    }
+
+    #[test]
+    fn test_uncompress_limited_rejects_malformed_data() {
+        let raw = compress(b"This is test").unwrap();
+        let mut trailing_garbage = raw.clone();
+        trailing_garbage.extend_from_slice(&[0xde, 0xad]);
+        for bad in [&[][..], &raw[..raw.len() - 1], &trailing_garbage] {
+            assert!(matches!(
+                uncompress_limited(bad, 1024),
+                Err(Error::InvalidSnappy(_))
+            ));
+        }
+
+        // With the magic, a bad header must not fall back to the raw path.
+        let framed = compress_xerial(b"This is test").unwrap();
+        for cut in MAGIC.len()..16 {
+            assert!(matches!(
+                uncompress_limited(&framed[..cut], 1024),
+                Err(Error::UnexpectedEOF)
+            ));
+        }
+        let mut bad_version = framed.clone();
+        bad_version[11] = 2;
+        assert!(matches!(
+            uncompress_limited(&bad_version, 1024),
+            Err(Error::InvalidSnappy(snap::Error::Header))
+        ));
+
+        // A cut magic is not a valid raw block. The limit is above the length it declares.
+        for cut in 0..MAGIC.len() {
+            assert!(matches!(
+                uncompress_limited(&framed[..cut], 64 * 1024),
                 Err(Error::InvalidSnappy(_))
             ));
         }

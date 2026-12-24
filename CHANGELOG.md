@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Fixed
 
 - **RecordBatch v2 decoding**: Rejected records whose `offset_delta` is greater than the batch's `last_offset_delta` with `Error::CodecError`, so a malformed batch can no longer move the consumer's fetch offset past the end of the batch and skip messages.
+- **Snappy decompression**: Accepted batches whose records are one raw snappy block without the Xerial framing, as librdkafka-based producers write them. The producer still writes the Xerial framing.
 
 
 ## [0.6.1] 2026-12-20

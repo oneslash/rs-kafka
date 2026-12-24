@@ -558,8 +558,7 @@ pub(crate) fn decompress_record_set(
                 #[cfg(feature = "gzip")]
                 1 => gzip::uncompress_limited(records_bytes, batch_budget).map_err(map_limit)?,
                 #[cfg(feature = "snappy")]
-                2 => snappy::uncompress_xerial_limited(records_bytes, batch_budget)
-                    .map_err(map_limit)?,
+                2 => snappy::uncompress_limited(records_bytes, batch_budget).map_err(map_limit)?,
                 #[cfg(feature = "lz4")]
                 3 => lz4::uncompress_limited(records_bytes, batch_budget).map_err(map_limit)?,
                 #[cfg(feature = "zstd")]
@@ -1213,6 +1212,35 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].value, Some(b"world".as_slice()));
         assert_eq!(msgs[1].value, Some(b"hello".as_slice()));
+    }
+
+    /// librdkafka writes snappy records as one raw block, without the xerial framing.
+    #[cfg(feature = "snappy")]
+    #[test]
+    fn test_decompress_record_set_accepts_raw_snappy_block() {
+        let plain =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::NONE).unwrap();
+        let records = &plain[61..];
+        let raw = snap::raw::Encoder::new().compress_vec(records).unwrap();
+
+        let mut batch = plain[..61].to_vec();
+        batch.extend_from_slice(&raw);
+        let batch_length = (batch.len() - 12) as i32;
+        batch[8..12].copy_from_slice(&batch_length.to_be_bytes());
+        batch[21..23].copy_from_slice(&(Compression::SNAPPY as i16).to_be_bytes());
+        let crc = crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+
+        let decompressed = decompress_record_set(&batch, true, records.len()).unwrap();
+        let msgs = decode_uncompressed_record_set(&decompressed, 0, true).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].value, Some(b"hello".as_slice()));
+
+        let limit = records.len() - 1;
+        assert!(matches!(
+            decompress_record_set(&batch, true, limit),
+            Err(Error::DecompressionLimitExceeded { limit: l }) if l == limit
+        ));
     }
 
     #[test]

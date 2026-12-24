@@ -7,7 +7,7 @@
 Key capabilities:
 
 - **Modern Kafka wire protocol:** KIP-482 flexible encodings, KIP-516 Topic IDs, dynamic per-broker `ApiVersions` (v3–v4) negotiation, topic delete-and-recreate recovery, and the full Apache Kafka 4.4 error table.
-- **Full compression codec support (all enabled by default):** `NONE`, `GZIP`, `SNAPPY` (Xerial), `LZ4`, and `ZSTD`, with configurable per-partition `max_decompressed_bytes` limits (default 64 MiB) to guard against decompression bombs.
+- **Full compression codec support (all enabled by default):** `NONE`, `GZIP`, `SNAPPY` (Xerial; raw blocks are also decoded), `LZ4`, and `ZSTD`, with configurable per-partition `max_decompressed_bytes` limits (default 64 MiB) to guard against decompression bombs.
 - **Complete RecordBatch v2 data-plane interoperability:**
   - Record headers (KIP-82) on produce and consume, preserving wire order, duplicate keys, and `null` vs empty values.
   - Per-record timestamps on produce and consume (`CreateTime` and broker-assigned `LogAppendTime`), plus `ListOffsets` timestamp queries (`FetchOffset::ByTime`).
@@ -36,7 +36,7 @@ kafkang = "0.6.1"
 | Feature | Default | Description |
 | --- | :---: | --- |
 | `gzip` | Yes | GZIP compression and decompression (`flate2`) |
-| `snappy` | Yes | Snappy (Xerial) compression and decompression (`snap`) |
+| `snappy` | Yes | Snappy compression (Xerial) and decompression (Xerial and raw blocks) (`snap`) |
 | `lz4` | Yes | LZ4 frame compression and decompression (`lz4_flex`) |
 | `zstd` | Yes | Zstandard compression and decompression (`zstd`) |
 | `security` | Yes | Alias for `rustls` TLS support |
