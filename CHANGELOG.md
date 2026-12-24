@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - Raised the minimum version of all dependencies to the latest stable release, and moved the `rand` dev-dependency from 0.8 to 0.10.
 
+### Fixed
+
+- **RecordBatch v2 decoding**: Rejected records whose `offset_delta` is greater than the batch's `last_offset_delta` with `Error::CodecError`, so a malformed batch can no longer move the consumer's fetch offset past the end of the batch and skip messages.
+
 
 ## [0.6.1] 2026-12-20
 

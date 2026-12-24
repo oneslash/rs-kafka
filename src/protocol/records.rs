@@ -806,14 +806,13 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
             let _record_attributes = rec_r.read_u8().map_err(|_| Error::UnexpectedEOF)?;
             let timestamp_delta = read_varlong_i64(&mut rec_r)?;
             let offset_delta = read_varint_i32(&mut rec_r)?;
-            if offset_delta < 0 {
+            if offset_delta < 0 || offset_delta > last_offset_delta {
                 return Err(Error::CodecError);
             }
 
             let abs_offset = base_offset
                 .checked_add(i64::from(offset_delta))
                 .ok_or(Error::CodecError)?;
-            let record_next_offset = abs_offset.checked_add(1).ok_or(Error::CodecError)?;
             let keep_record = abs_offset >= req_offset;
 
             let key_len = read_varint_i32(&mut rec_r)?;
@@ -950,7 +949,6 @@ pub(crate) fn decode_uncompressed_record_set_with_next_offset(
                 return Err(Error::CodecError);
             }
 
-            next_offset = next_offset.max(record_next_offset);
             if keep_record {
                 let timestamp = match timestamp_type {
                     TimestampType::LogAppendTime => max_timestamp,
@@ -1229,6 +1227,35 @@ mod tests {
             decode_uncompressed_record_set(&batch, 0, true),
             Err(crate::Error::CodecError)
         ));
+    }
+
+    #[test]
+    fn test_decode_rejects_offset_delta_after_last_offset_delta() {
+        let mut batch =
+            encode_record_batch(&[(None, Some(b"hello".as_slice()))], Compression::NONE).unwrap();
+        // Record starts at 61: length, attributes, timestamp_delta, offset_delta.
+        assert_eq!(batch[64], 0);
+        batch[64] = 10; // zigzag varint for 5
+
+        for (last_offset_delta, valid) in [(0i32, false), (4, false), (5, true), (9, true)] {
+            batch[23..27].copy_from_slice(&last_offset_delta.to_be_bytes());
+            let crc = crc32c(&batch[21..]);
+            batch[17..21].copy_from_slice(&crc.to_be_bytes());
+
+            let result = decode_uncompressed_record_set_with_next_offset(&batch, 0, true, 1024);
+            if valid {
+                // Compaction gaps are valid; next_offset still moves past the whole batch.
+                let decoded = result.unwrap();
+                assert_eq!(decoded.messages[0].offset, 5);
+                assert_eq!(decoded.next_offset, i64::from(last_offset_delta) + 1);
+            } else {
+                assert!(
+                    matches!(result, Err(crate::Error::CodecError)),
+                    "last_offset_delta {last_offset_delta}: {:?}",
+                    result.map(|d| d.next_offset)
+                );
+            }
+        }
     }
 
     #[cfg(feature = "gzip")]
