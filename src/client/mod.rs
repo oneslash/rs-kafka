@@ -766,6 +766,7 @@ impl KafkaClient {
 
     #[cfg(feature = "producer_timestamp")]
     #[deprecated(
+        since = "0.6.0",
         note = "Kafka brokers assign LogAppendTime via topic config `message.timestamp.type`; outgoing v2 batches are always encoded as CreateTime. Use `ProduceMessage::with_timestamp` for per-record timestamps."
     )]
     #[allow(deprecated)]
@@ -791,6 +792,7 @@ impl KafkaClient {
 
     #[cfg(feature = "producer_timestamp")]
     #[deprecated(
+        since = "0.6.0",
         note = "Kafka brokers assign LogAppendTime via topic config `message.timestamp.type`; use `ProduceMessage::with_timestamp` for per-record timestamps."
     )]
     #[allow(deprecated)]

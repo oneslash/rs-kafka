@@ -34,6 +34,7 @@ pub struct PartitionProduceRequest<'b> {
 
 #[cfg(feature = "producer_timestamp")]
 #[deprecated(
+    since = "0.6.0",
     note = "Kafka brokers own LogAppendTime via topic config `message.timestamp.type` and reject v2 Produce batches with the LogAppendTime attribute bit set. Outgoing batches are always encoded as CreateTime; use Record::with_timestamp / ProduceMessage::with_timestamp for per-record timestamps."
 )]
 #[derive(Debug, Copy, Clone)]
