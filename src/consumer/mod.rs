@@ -223,6 +223,15 @@ impl Consumer {
                     if let Some(tp) = retry_tp {
                         self.state.retry_partitions.push_front(tp);
                     }
+                    // ~ the leader may be dead, look for a new one
+                    if matches!(e, Error::Io(_)) && !refreshed_metadata {
+                        refreshed_metadata = true;
+                        debug!("poll: refreshing metadata after I/O error: {}", e);
+                        match self.refresh_assigned_metadata() {
+                            Ok(()) => continue,
+                            Err(e) => warn!("poll: failed to refresh metadata: {}", e),
+                        }
+                    }
                     return Err(e);
                 }
             };
@@ -2392,5 +2401,61 @@ mod tests {
             .client
             .set_group_offset_storage(Some(crate::client::GroupOffsetStorage::Kafka));
         clean.commit_consumed().unwrap();
+    }
+
+    #[test]
+    fn poll_refreshes_metadata_after_leader_dies() {
+        use crate::client::FetchOffset;
+        use crate::test_cluster::{Cluster, METADATA, TOPIC};
+
+        let cluster = Cluster::start(2, &[2]);
+        let mut consumer = super::Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        assert!(consumer.poll().unwrap().is_empty());
+
+        {
+            let mut state = cluster.state();
+            state.stop(2);
+            state.set_leaders(&[1]);
+            state.logs[0].push(b"new".to_vec());
+            state.requests.clear();
+        }
+        let sets = consumer.poll().unwrap();
+        let set = sets.iter().next().unwrap();
+        assert_eq!(set.messages()[0].value, Some(&b"new"[..]));
+        assert_eq!(cluster.state().requests(METADATA), 1);
+    }
+
+    #[test]
+    fn poll_returns_io_error_when_metadata_refresh_fails_and_recovers_later() {
+        use crate::client::FetchOffset;
+        use crate::error::Error;
+        use crate::test_cluster::{Cluster, TOPIC};
+
+        let cluster = Cluster::start(2, &[2]);
+        let mut consumer = super::Consumer::from_hosts(cluster.host(1))
+            .with_topic(TOPIC.to_owned())
+            .with_fallback_offset(FetchOffset::Earliest)
+            .create()
+            .unwrap();
+        {
+            let mut state = cluster.state();
+            state.stop(2);
+            state
+                .metadata_errors
+                .insert(1, KafkaCode::BrokerNotAvailable);
+            state.logs[0].push(b"new".to_vec());
+        }
+        assert!(matches!(consumer.poll(), Err(Error::Io(_))));
+
+        {
+            let mut state = cluster.state();
+            state.metadata_errors.clear();
+            state.set_leaders(&[1]);
+        }
+        assert!(!consumer.poll().unwrap().is_empty());
     }
 }

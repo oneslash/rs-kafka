@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - **RecordBatch v2 decoding**: Rejected records whose `offset_delta` is greater than the batch's `last_offset_delta` with `Error::CodecError`, so a malformed batch can no longer move the consumer's fetch offset past the end of the batch and skip messages.
 - **Snappy decompression**: Accepted batches whose records are one raw snappy block without the Xerial framing, as librdkafka-based producers write them. The producer still writes the Xerial framing.
+- **Dead partition leader**: The client no longer stays on a dead broker after the partition gets a new leader.
+  - `Consumer::poll` refreshes metadata and fetches again after an I/O error.
+  - `Producer::send` / `send_all` still return the I/O error without sending the records again, because the broker may have stored them. The next send refreshes metadata first.
+- **Broker connections**: Limited each TCP connection attempt to 10 seconds instead of the timeout of the operating system.
+- **Metadata requests**: Asked already connected brokers before the bootstrap hosts, and continued with the next broker when one returns a top-level `Metadata` error.
 
 
 ## [0.6.1] 2026-12-20

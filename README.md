@@ -135,7 +135,7 @@ Higher-level consumer API providing partition offset tracking, configurable `Fet
 
 ### Producer (`kafkang::producer`)
 
-Higher-level synchronous producer API supporting single and batched sends (`send` / `send_all`), pluggable `Partitioner`s (`DefaultPartitioner` hashes keys with **xxHash32** and distributes keyless records round-robin), headers, per-record timestamps, compression, and automatic metadata refresh and retry on stale leader or `TopicId` errors.
+Higher-level synchronous producer API supporting single and batched sends (`send` / `send_all`), pluggable `Partitioner`s (`DefaultPartitioner` hashes keys with **xxHash32** and distributes keyless records round-robin), headers, per-record timestamps, compression, automatic metadata refresh and retry on stale leader or `TopicId` errors, and a metadata refresh on the next send after an I/O error.
 
 ### KafkaClient (`kafkang::client`)
 
