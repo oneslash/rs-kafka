@@ -3,7 +3,7 @@
 //! It serves one topic. All brokers share one [`State`], which a test changes
 //! to move leaders, append records, or make requests fail.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -42,6 +42,9 @@ pub(crate) struct State {
     leader_epoch: i32,
     /// The record values stored in each partition.
     pub logs: Vec<Vec<Vec<u8>>>,
+    /// Results of the next `Produce` requests by partition, `None` is success.
+    /// A leader succeeds when nothing is left.
+    pub produce_results: HashMap<i32, VecDeque<Option<KafkaCode>>>,
     /// Top-level `Metadata` error by broker id.
     pub metadata_errors: HashMap<i32, KafkaCode>,
     /// Number of requests received by api key.
@@ -100,6 +103,7 @@ impl Cluster {
             leaders: leaders.to_vec(),
             leader_epoch: 1,
             logs: vec![Vec::new(); leaders.len()],
+            produce_results: HashMap::new(),
             metadata_errors: HashMap::new(),
             requests: HashMap::new(),
         }));
@@ -247,7 +251,13 @@ fn produce(
     w.array(&topics, |w, partitions| {
         w.uuid(TopicId::from_bytes(TOPIC_ID));
         w.array(partitions, |w, &partition| {
-            let error = leader_error(id, state, partition);
+            let mut error = leader_error(id, state, partition);
+            if error == 0
+                && let Some(results) = state.produce_results.get_mut(&partition)
+                && let Some(Some(code)) = results.pop_front()
+            {
+                error = code.code();
+            }
             let log = &mut state.logs[usize::try_from(partition).unwrap()];
             let base_offset = if error == 0 {
                 log.push(b"produced".to_vec());

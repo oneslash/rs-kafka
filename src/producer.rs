@@ -58,7 +58,7 @@
 
 use crate::client::{self, KafkaClient};
 use crate::error::{Error, KafkaCode, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::slice::from_ref;
@@ -278,8 +278,9 @@ pub struct Producer<P = DefaultPartitioner> {
     client: KafkaClient,
     state: State<P>,
     config: Config,
-    /// A send failed with an I/O error, so a partition leader may be dead.
-    /// The next send refreshes the metadata first.
+    /// The known partition leaders may be wrong: a send failed with an I/O
+    /// error, a metadata refresh failed, or a leader moved again during a
+    /// retry. The next send refreshes the metadata first.
     metadata_stale: bool,
 }
 
@@ -342,7 +343,10 @@ impl<P> Producer<P> {
     }
 
     fn refresh_topics_metadata(&mut self, topics: &[&str]) -> Result<()> {
-        self.client.load_metadata_no_auto_create(topics)?;
+        if let Err(e) = self.client.load_metadata_no_auto_create(topics) {
+            self.metadata_stale = true;
+            return Err(e);
+        }
         self.state.refresh_partitions(&self.client);
         Ok(())
     }
@@ -353,7 +357,7 @@ impl<P> Producer<P> {
         match self.refresh_topics_metadata(&topics) {
             Ok(()) => self.metadata_stale = false,
             // ~ not fatal: the known leaders may be reachable again
-            Err(e) => warn!("failed to refresh metadata after an I/O error: {}", e),
+            Err(e) => warn!("failed to refresh stale metadata: {}", e),
         }
     }
 
@@ -412,6 +416,15 @@ impl<P: Partitioner> Producer<P> {
     /// that all of the specified records have been successfully delivered,
     /// inspection of the offsets on the returned confirms is necessary.
     ///
+    /// If a partition leader moved, the producer refreshes the metadata and
+    /// sends the records of that partition once more. A later failure does not
+    /// hide the results of other partitions: it is reported as the error of
+    /// the partition, and [`KafkaCode::NetworkException`] means that it is
+    /// unknown whether the records are stored.
+    ///
+    /// The producer is not idempotent. A broker can store records and still
+    /// report an error, so a retry can store them twice.
+    ///
     /// See [`Producer::send`] about [`Error::Io`].
     pub fn send_all<K, V>(&mut self, recs: &[Record<'_, K, V>]) -> Result<Vec<ProduceConfirm>>
     where
@@ -435,9 +448,11 @@ impl<P: Partitioner> Producer<P> {
         }
         let mut resolved = self.resolve_records(recs, default_ts);
 
-        let mut confirms = match self.produce(&resolved) {
+        let confirms = match self.produce(&resolved) {
             Ok(confirms) => confirms,
-            Err(Error::Kafka(KafkaCode::UnknownTopicOrPartition)) => {
+            Err(Error::Kafka(
+                KafkaCode::UnknownTopicOrPartition | KafkaCode::LeaderNotAvailable,
+            )) => {
                 // Topic or partition leader may have appeared or moved since
                 // metadata was last loaded. Refresh only the batch's topics
                 // without auto-creating missing topics, re-resolve, and retry.
@@ -449,71 +464,131 @@ impl<P: Partitioner> Producer<P> {
             Err(e) => return Err(e),
         };
 
-        let stale_partitions: HashSet<(String, i32)> = confirms
-            .iter()
-            .flat_map(|c| {
-                c.partition_confirms
-                    .iter()
-                    .filter(|pc| is_stale_metadata_code(pc.offset.err()))
-                    .map(move |pc| (c.topic.clone(), pc.partition))
-            })
-            .collect();
+        self.retry_stale_partitions(recs, &resolved, confirms)
+    }
 
-        if !stale_partitions.is_empty() {
-            debug!(
-                "send_all: refreshing metadata and retrying {} stale partition(s)",
-                stale_partitions.len()
-            );
-            let stale_topics = unique_topics(stale_partitions.iter().map(|(t, _)| t.as_str()));
-            self.refresh_topics_metadata(&stale_topics)?;
-            let mut repartitioned: HashSet<(&str, i32)> = HashSet::new();
-            let retry_msgs: Vec<client::ProduceMessage<'_, '_>> = recs
-                .iter()
-                .zip(resolved.iter())
-                .filter(|(_, m)| stale_partitions.contains(&(m.topic.to_owned(), m.partition)))
-                .map(|(r, m)| {
-                    let needs_repartition = r.partition < 0
-                        && match self.client.topics().partitions(m.topic) {
-                            None => true,
-                            Some(ps) => match ps.partition(m.partition) {
-                                None => true,
-                                Some(p) => {
-                                    m.key.is_none()
-                                        && !p.is_available()
-                                        && !ps.available_ids().is_empty()
-                                }
-                            },
-                        };
-                    if needs_repartition {
-                        repartitioned.insert((m.topic, m.partition));
-                        let mut re_resolved = client::ProduceMessage {
-                            partition: r.partition,
-                            ..*m
-                        };
-                        self.state
-                            .partitioner
-                            .partition(Topics::new(&self.state.partitions), &mut re_resolved);
-                        re_resolved
-                    } else {
-                        *m
-                    }
-                })
-                .collect();
-            if !retry_msgs.is_empty() {
-                let retry_confirms = self.produce(&retry_msgs)?;
-                if !repartitioned.is_empty() {
-                    for confirm in &mut confirms {
-                        confirm.partition_confirms.retain(|pc| {
-                            !repartitioned.contains(&(confirm.topic.as_str(), pc.partition))
-                        });
-                    }
-                    confirms.retain(|c| !c.partition_confirms.is_empty());
-                }
-                merge_produce_confirms(&mut confirms, retry_confirms);
+    /// Sends the records of partitions which failed with a stale metadata
+    /// error once more, and adds the results to `confirms`.
+    ///
+    /// Fails only when there are no other results, because the caller must
+    /// know which records are already stored.
+    fn retry_stale_partitions<K, V>(
+        &mut self,
+        recs: &[Record<'_, K, V>],
+        sent: &[client::ProduceMessage<'_, '_>],
+        confirms: Vec<ProduceConfirm>,
+    ) -> Result<Vec<ProduceConfirm>> {
+        let mut results = to_results(&confirms);
+        let stale: HashSet<(String, i32)> = results
+            .iter()
+            .filter(|(_, result)| result.is_err_and(KafkaCode::invalidates_metadata))
+            .map(|(partition, _)| partition.clone())
+            .collect();
+        if stale.is_empty() {
+            return Ok(confirms);
+        }
+        let has_other_results = stale.len() < results.len();
+
+        debug!(
+            "send_all: refreshing metadata and retrying {} stale partition(s)",
+            stale.len()
+        );
+        let stale_topics = unique_topics(stale.iter().map(|(t, _)| t.as_str()));
+        if let Err(e) = self.refresh_topics_metadata(&stale_topics) {
+            if has_other_results {
+                warn!("send_all: failed to refresh metadata: {}", e);
+                return Ok(confirms);
+            }
+            return Err(e);
+        }
+
+        let mut retry_msgs = Vec::new();
+        // ~ the partition each of `retry_msgs` was sent to before
+        let mut old_partitions = Vec::new();
+        // ~ the errors of the retry by old partition
+        let mut errors = BTreeMap::new();
+        for (rec, msg) in recs.iter().zip(sent) {
+            let old_partition = (msg.topic.to_owned(), msg.partition);
+            if !stale.contains(&old_partition) {
+                continue;
+            }
+            let mut msg = *msg;
+            if rec.partition < 0 && self.needs_repartition(&msg) {
+                msg.partition = rec.partition;
+                self.state
+                    .partitioner
+                    .partition(Topics::new(&self.state.partitions), &mut msg);
+            }
+            if let Some(code) = self.client.leader_error(msg.topic, msg.partition) {
+                errors.insert(old_partition, code);
+            } else {
+                retry_msgs.push(msg);
+                old_partitions.push(old_partition);
             }
         }
 
-        Ok(confirms)
+        if !has_other_results
+            && retry_msgs.is_empty()
+            && let Some(&code) = errors.values().next()
+        {
+            return Err(Error::Kafka(code));
+        }
+
+        let (retried, missing_code) = match self.produce(&retry_msgs) {
+            Ok(confirms) => (to_results(&confirms), KafkaCode::NetworkException),
+            Err(e) if has_other_results => {
+                warn!("send_all: failed to retry stale partition(s): {}", e);
+                let code = match e {
+                    Error::Kafka(code) => code,
+                    Error::Io(_) => KafkaCode::NetworkException,
+                    _ => KafkaCode::Unknown,
+                };
+                (PartitionResults::new(), code)
+            }
+            Err(e) => return Err(e),
+        };
+
+        if retried
+            .values()
+            .any(|result| result.is_err_and(KafkaCode::invalidates_metadata))
+        {
+            self.metadata_stale = true;
+        }
+
+        for (msg, old_partition) in retry_msgs.iter().zip(old_partitions) {
+            results.remove(&old_partition);
+            match retried.get(&(msg.topic.to_owned(), msg.partition)) {
+                Some(Ok(_)) => {}
+                Some(&Err(code)) => {
+                    errors.insert(old_partition, code);
+                }
+                None => {
+                    errors.insert(old_partition, missing_code);
+                }
+            }
+        }
+        // ~ A partition can also have records which were not retried, or which
+        // moved to another partition: a success must not replace any error.
+        for (partition, result) in retried {
+            if result.is_ok() && !matches!(results.get(&partition), Some(Err(_))) {
+                results.insert(partition, result);
+            }
+        }
+        results.extend(errors.into_iter().map(|(p, code)| (p, Err(code))));
+        Ok(to_confirms(results))
+    }
+
+    /// Whether the partition chosen by the partitioner can no longer be used.
+    fn needs_repartition(&self, msg: &client::ProduceMessage<'_, '_>) -> bool {
+        let Some(partitions) = self.client.topics().partitions(msg.topic) else {
+            return true;
+        };
+        match partitions.partition(msg.partition) {
+            None => true,
+            Some(p) => {
+                msg.key.is_none() && !p.is_available() && !partitions.available_ids().is_empty()
+            }
+        }
     }
 
     fn resolve_records<'a, 'b, K, V>(
@@ -554,51 +629,33 @@ fn unique_topics<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     topics
 }
 
-fn is_stale_metadata_code(code: Option<KafkaCode>) -> bool {
-    code.is_some_and(KafkaCode::invalidates_metadata)
+/// The results of a send by topic and partition.
+type PartitionResults = BTreeMap<(String, i32), std::result::Result<i64, KafkaCode>>;
+
+fn to_results(confirms: &[ProduceConfirm]) -> PartitionResults {
+    confirms
+        .iter()
+        .flat_map(|c| {
+            c.partition_confirms
+                .iter()
+                .map(|pc| ((c.topic.clone(), pc.partition), pc.offset))
+        })
+        .collect()
 }
 
-fn merge_produce_confirms(base: &mut Vec<ProduceConfirm>, updates: Vec<ProduceConfirm>) {
-    // Coalesce any per-broker split entries for the same topic in `base` first
-    // so replacing a retried partition cannot leave a stale error behind in a
-    // second `ProduceConfirm` entry for that same topic.
-    let mut coalesced: Vec<ProduceConfirm> = Vec::with_capacity(base.len());
-    for confirm in base.drain(..) {
-        if let Some(existing) = coalesced.iter_mut().find(|c| c.topic == confirm.topic) {
-            for pc in confirm.partition_confirms {
-                if let Some(existing_pc) = existing
-                    .partition_confirms
-                    .iter_mut()
-                    .find(|ep| ep.partition == pc.partition)
-                {
-                    *existing_pc = pc;
-                } else {
-                    existing.partition_confirms.push(pc);
-                }
-            }
-        } else {
-            coalesced.push(confirm);
+fn to_confirms(results: PartitionResults) -> Vec<ProduceConfirm> {
+    let mut confirms: Vec<ProduceConfirm> = Vec::new();
+    for ((topic, partition), offset) in results {
+        let confirm = ProducePartitionConfirm { offset, partition };
+        match confirms.last_mut() {
+            Some(last) if last.topic == topic => last.partition_confirms.push(confirm),
+            _ => confirms.push(ProduceConfirm {
+                topic,
+                partition_confirms: vec![confirm],
+            }),
         }
     }
-    *base = coalesced;
-
-    for update in updates {
-        if let Some(existing_topic) = base.iter_mut().find(|c| c.topic == update.topic) {
-            for pc in update.partition_confirms {
-                if let Some(existing_pc) = existing_topic
-                    .partition_confirms
-                    .iter_mut()
-                    .find(|ep| ep.partition == pc.partition)
-                {
-                    *existing_pc = pc;
-                } else {
-                    existing_topic.partition_confirms.push(pc);
-                }
-            }
-        } else {
-            base.push(update);
-        }
-    }
+    confirms
 }
 
 // --------------------------------------------------------------------
@@ -921,7 +978,7 @@ pub type DefaultHasher = XxHash32;
 ///   the multiple partitions.  In particular, it tries to distribute
 ///   such messages across the "available" partitions in a round robin
 ///   fashion.  "Available" it this context means partitions with a
-///   known leader.
+///   known leader.  If no partition is available, it picks partition 0.
 ///
 /// This behavior may not suffice every workload.  If your application
 /// is dependent on a particular distribution scheme different from
@@ -1001,6 +1058,10 @@ impl<H: BuildHasher> Partitioner for DefaultPartitioner<H> {
                 // ~ update internal state so that the next time we choose
                 // a different partition
                 self.cntr = self.cntr.wrapping_add(1);
+            } else if partitions.num_all() > 0 {
+                // ~ the topic exists, so let the send fail with
+                // `LeaderNotAvailable` for a real partition
+                rec.partition = 0;
             }
         }
     }
@@ -1767,56 +1828,6 @@ mod default_partitioner_tests {
     }
 
     #[test]
-    fn merge_produce_confirms_replaces_stale_error_across_split_multi_broker_entries() {
-        use crate::client::{ProduceConfirm, ProducePartitionConfirm};
-        use crate::error::KafkaCode;
-
-        // `__produce_messages` produces one `ProduceConfirm` per broker, so a
-        // topic whose partitions are led by two brokers yields two entries with
-        // the same topic name.
-        let mut base = vec![
-            ProduceConfirm {
-                topic: "t1".to_owned(),
-                partition_confirms: vec![ProducePartitionConfirm {
-                    partition: 0,
-                    offset: Ok(10),
-                }],
-            },
-            ProduceConfirm {
-                topic: "t1".to_owned(),
-                partition_confirms: vec![ProducePartitionConfirm {
-                    partition: 1,
-                    offset: Err(KafkaCode::NotLeaderForPartition),
-                }],
-            },
-        ];
-        let updates = vec![ProduceConfirm {
-            topic: "t1".to_owned(),
-            partition_confirms: vec![ProducePartitionConfirm {
-                partition: 1,
-                offset: Ok(20),
-            }],
-        }];
-
-        super::merge_produce_confirms(&mut base, updates);
-        assert_eq!(base.len(), 1);
-        assert_eq!(base[0].topic, "t1");
-        assert_eq!(base[0].partition_confirms.len(), 2);
-        let p0 = base[0]
-            .partition_confirms
-            .iter()
-            .find(|pc| pc.partition == 0)
-            .unwrap();
-        let p1 = base[0]
-            .partition_confirms
-            .iter()
-            .find(|pc| pc.partition == 1)
-            .unwrap();
-        assert_eq!(p0.offset, Ok(10));
-        assert_eq!(p1.offset, Ok(20));
-    }
-
-    #[test]
     fn producer_send_all_multi_broker_partial_retry_merges_cleanly() {
         use std::net::TcpListener;
         use std::thread;
@@ -2056,5 +2067,253 @@ mod dead_leader_tests {
         producer.send(&record).unwrap();
         producer.send(&record).unwrap();
         assert_eq!(cluster.state().requests(METADATA), 1);
+    }
+}
+
+#[cfg(test)]
+mod retry_results_tests {
+    use super::{Producer, Record};
+    use crate::error::{Error, KafkaCode};
+    use crate::test_cluster::{Cluster, METADATA, PRODUCE, TOPIC};
+
+    type Results = Vec<(i32, Result<i64, KafkaCode>)>;
+
+    fn producer(cluster: &Cluster) -> Producer {
+        Producer::from_hosts(cluster.host(1)).create().unwrap()
+    }
+
+    fn send_all(producer: &mut Producer, records: &[Record<'_, (), &str>]) -> Results {
+        let mut results: Results = producer
+            .send_all(records)
+            .unwrap()
+            .iter()
+            .flat_map(|c| &c.partition_confirms)
+            .map(|pc| (pc.partition, pc.offset))
+            .collect();
+        results.sort_by_key(|&(partition, _)| partition);
+        results
+    }
+
+    fn pinned() -> [Record<'static, (), &'static str>; 2] {
+        [0, 1].map(|p| Record::from_value(TOPIC, "x").with_partition(p))
+    }
+
+    fn keyless() -> [Record<'static, (), &'static str>; 2] {
+        [0, 1].map(|_| Record::from_value(TOPIC, "x"))
+    }
+
+    #[test]
+    fn keeps_results_when_metadata_refresh_fails() {
+        let cluster = Cluster::start(3, &[1, 2]);
+        let mut producer = producer(&cluster);
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, 3]);
+            for broker in [1, 2, 3] {
+                state
+                    .metadata_errors
+                    .insert(broker, KafkaCode::BrokerNotAvailable);
+            }
+        }
+        assert_eq!(
+            send_all(&mut producer, &pinned()),
+            [(0, Ok(0)), (1, Err(KafkaCode::NotLeaderForPartition))]
+        );
+
+        // The next send must refresh the metadata before it sends anything,
+        // because the old leader can be dead now.
+        {
+            let mut state = cluster.state();
+            state.metadata_errors.clear();
+            state.stop(2);
+        }
+        assert_eq!(send_all(&mut producer, &pinned()), [(0, Ok(1)), (1, Ok(0))]);
+    }
+
+    #[test]
+    fn next_send_refreshes_metadata_when_leader_moves_again_during_retry() {
+        let cluster = Cluster::start(3, &[1, 1]);
+        let mut producer = producer(&cluster);
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, 2]);
+            state
+                .produce_results
+                .insert(1, [Some(KafkaCode::NotLeaderForPartition)].into());
+        }
+        assert_eq!(
+            send_all(&mut producer, &pinned()),
+            [(0, Ok(0)), (1, Err(KafkaCode::NotLeaderForPartition))]
+        );
+
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, 3]);
+            state.stop(2);
+        }
+        assert_eq!(send_all(&mut producer, &pinned()), [(0, Ok(1)), (1, Ok(0))]);
+    }
+
+    #[test]
+    fn keeps_results_when_a_partition_has_no_leader() {
+        let cluster = Cluster::start(1, &[1, 1]);
+        let mut producer = producer(&cluster);
+        cluster.state().set_leaders(&[1, -1]);
+        assert_eq!(
+            send_all(&mut producer, &pinned()),
+            [(0, Ok(0)), (1, Err(KafkaCode::LeaderNotAvailable))]
+        );
+    }
+
+    #[test]
+    fn keeps_results_when_retry_fails_with_io_error() {
+        let cluster = Cluster::start(2, &[1, 1]);
+        let mut producer = producer(&cluster);
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, 2]);
+            state.stop(2);
+        }
+        assert_eq!(
+            send_all(&mut producer, &pinned()),
+            [(0, Ok(0)), (1, Err(KafkaCode::NetworkException))]
+        );
+
+        // The I/O error still causes a metadata refresh at the next send.
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, 1]);
+            state.requests.clear();
+        }
+        assert_eq!(send_all(&mut producer, &pinned()), [(0, Ok(1)), (1, Ok(0))]);
+        assert_eq!(cluster.state().requests(METADATA), 1);
+    }
+
+    #[test]
+    fn returns_io_error_of_retry_when_there_are_no_other_results() {
+        let cluster = Cluster::start(2, &[1]);
+        let mut producer = producer(&cluster);
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[2]);
+            state.stop(2);
+        }
+        let result = producer.send(&Record::from_value(TOPIC, "x"));
+        assert!(matches!(result, Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn moved_record_does_not_hide_error_of_its_new_partition() {
+        let cluster = Cluster::start(1, &[1, 1]);
+        let mut producer = producer(&cluster);
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, -1]);
+            state
+                .produce_results
+                .insert(0, [Some(KafkaCode::InvalidTimestamp)].into());
+        }
+        // The record of partition 1 moves to partition 0 and is stored there.
+        assert_eq!(
+            send_all(&mut producer, &keyless()),
+            [(0, Err(KafkaCode::InvalidTimestamp))]
+        );
+        assert_eq!(cluster.state().logs[0].len(), 1);
+    }
+
+    #[test]
+    fn failed_moved_record_does_not_hide_success_of_its_new_partition() {
+        let cluster = Cluster::start(1, &[1, 1]);
+        let mut producer = producer(&cluster);
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, -1]);
+            state
+                .produce_results
+                .insert(0, [None, Some(KafkaCode::MessageSizeTooLarge)].into());
+        }
+        assert_eq!(
+            send_all(&mut producer, &keyless()),
+            [(0, Ok(0)), (1, Err(KafkaCode::MessageSizeTooLarge))]
+        );
+    }
+
+    #[test]
+    fn returns_error_when_the_only_partition_has_no_leader() {
+        let cluster = Cluster::start(1, &[1]);
+        let mut producer = producer(&cluster);
+        cluster.state().set_leaders(&[-1]);
+        assert!(matches!(
+            producer.send_all(&[Record::from_value(TOPIC, "x").with_partition(0)]),
+            Err(Error::Kafka(KafkaCode::LeaderNotAvailable))
+        ));
+    }
+
+    #[test]
+    fn stored_moved_record_does_not_hide_failed_record_of_its_old_partition() {
+        let cluster = Cluster::start(1, &[1, 1]);
+        let mut producer = producer(&cluster);
+        cluster.state().set_leaders(&[1, -1]);
+        let [first, second] = keyless();
+        let [_, pinned] = pinned();
+        // Partition 1 gets `second`, which can move, and `pinned`, which cannot.
+        assert_eq!(
+            send_all(&mut producer, &[first, second, pinned]),
+            [(0, Ok(1)), (1, Err(KafkaCode::LeaderNotAvailable))]
+        );
+    }
+
+    #[test]
+    fn reports_failure_when_records_move_to_different_partitions() {
+        for failing in [0, 1] {
+            let cluster = Cluster::start(1, &[-1, -1, 1]);
+            let mut producer = producer(&cluster);
+            {
+                let mut state = cluster.state();
+                state.set_leaders(&[1, 1, -1]);
+                state
+                    .produce_results
+                    .insert(failing, [Some(KafkaCode::InvalidTimestamp)].into());
+            }
+            // Both records move from partition 2, one of them is stored.
+            assert_eq!(
+                send_all(&mut producer, &keyless()),
+                [(1 - failing, Ok(0)), (2, Err(KafkaCode::InvalidTimestamp))]
+            );
+        }
+    }
+
+    #[test]
+    fn send_returns_error_of_moved_record() {
+        let cluster = Cluster::start(1, &[1, 1]);
+        let mut producer = producer(&cluster);
+        let record = Record::from_value(TOPIC, "x");
+        producer.send(&record).unwrap(); // the next one goes to partition 1
+        {
+            let mut state = cluster.state();
+            state.set_leaders(&[1, -1]);
+            state
+                .produce_results
+                .insert(0, [Some(KafkaCode::MessageSizeTooLarge)].into());
+        }
+        assert!(matches!(
+            producer.send(&record),
+            Err(Error::Kafka(KafkaCode::MessageSizeTooLarge))
+        ));
+    }
+
+    #[test]
+    fn reports_leader_not_available_for_partition_without_leader() {
+        let cluster = Cluster::start(1, &[-1]);
+        for record in [
+            Record::from_value(TOPIC, "x"),
+            Record::from_value(TOPIC, "x").with_partition(0),
+        ] {
+            assert!(matches!(
+                producer(&cluster).send(&record),
+                Err(Error::Kafka(KafkaCode::LeaderNotAvailable))
+            ));
+        }
+        assert_eq!(cluster.state().requests(PRODUCE), 0);
     }
 }
